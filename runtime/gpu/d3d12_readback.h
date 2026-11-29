@@ -73,6 +73,7 @@ public:
         uint64_t timeouts = 0;        // held signals that passed the diagnostic timeout
         uint64_t signals_held = 0;    // queue signals parked behind a read-back
         uint64_t signals_pending = 0; // parked now
+        uint64_t preparation_failures = 0; // reservations canceled before any packet was issued
         bool holding = false;         // signals are held (enabled and not given up)
         // Non-blocking readback ring telemetry (G84).
         uint64_t pending = 0;              // in-flight readbacks (issued - completed, clamped >= 0)
@@ -83,6 +84,52 @@ public:
         std::array<uint64_t, kKindCount> completed_by_kind{};
         std::array<uint64_t, kKindCount> bytes_by_kind{};
     };
+
+    // Prepared without the device submit lock; registered as one batch in stream order.
+    struct SubmissionIssue {
+        uint64_t guest_va = 0;
+        uint64_t bytes = 0;
+        ReadbackKind kind = ReadbackKind::Buffer;
+        uint32_t tag = 0;
+        std::function<void()> on_complete;
+        uint32_t seq = 0;
+        uint64_t destination = 0;
+        bool patch_destination = false;
+    };
+
+    // A submission reserves its fence dependency before CPU-side preparation, then binds it to
+    // packet-order sequences at emission. A signal racing the preparation must still wait.
+    struct SubmissionTicket {
+        bool registered = false; // protected by State::mutex_
+        bool handed_off = false; // protected by State::mutex_
+        std::atomic<bool> failed{false};
+        uint64_t first_seq = 0;
+        uint64_t last_seq = 0;
+    };
+    std::shared_ptr<SubmissionTicket> reserve_submission();
+    // Conservatively poison the timeline if preparation fails before a ticket can be reserved.
+    void fail_unreserved_submission();
+    // Cancels only an unregistered reservation. Caller must surface the failure. With holding
+    // enabled, dependent and subsequent signals remain held without a guest-visible outcome.
+    bool cancel_submission(const std::shared_ptr<SubmissionTicket>& ticket);
+
+    // Does not wait for the gate or invoke completion callbacks. The caller must release the
+    // device submit lock and wait_for_registration() before retrying a false result. `retired`
+    // keeps discarded closures alive until the caller is outside that lock.
+    bool try_issue_submission(const std::shared_ptr<SubmissionTicket>& ticket, std::vector<SubmissionIssue>& issues,
+                              std::vector<std::function<void()>>& retired);
+    // Complete only after every packet in this batch has been handed to the sink.
+    void finish_submission(const std::shared_ptr<SubmissionTicket>& ticket);
+    // Called while holding the submit lock: atomically poison the timeline without acquiring gate locks.
+    void fail_handoff(const std::shared_ptr<SubmissionTicket>& ticket) noexcept;
+    void retire_failed_handoff(const std::shared_ptr<SubmissionTicket>& ticket);
+    void wait_for_registration();
+    // Test-only fault injection: throw after N entries have been appended during the next batch.
+    void fail_submission_after_for_testing(size_t count);
+    // Test-only fault injection: throw while reserving the next submission ticket.
+    void fail_reservation_for_testing();
+    void fail_list_array_for_testing();
+    void check_list_array_for_testing();
 
     // `hold`: park queue signals behind outstanding read-backs (a consumer answers).
     ReadbackGate(bool hold, std::chrono::milliseconds timeout, size_t ring_capacity = kDefaultRingCapacity);
@@ -158,6 +205,7 @@ private:
         std::chrono::steady_clock::time_point at;
         std::function<void()> release;
         bool warned = false;
+        std::vector<std::shared_ptr<SubmissionTicket>> tickets;
     };
     struct PendingRange {
         uint64_t seq = 0;
@@ -190,19 +238,31 @@ private:
         uint64_t signals_held_ = 0;
         uint64_t pending_high_water_ = 0;
         uint64_t ring_overflows_ = 0;
+        uint64_t preparation_failures_ = 0;
+        bool preparation_failed_ = false; // sticky no-allocation barrier for later signals
+        std::atomic<bool> handoff_failed_{false};
+        std::atomic<uint64_t> completion_limit_{UINT64_MAX};
+        bool fail_reservation_ = false;
+        std::atomic<bool> fail_list_array_{false};
+        size_t fail_submission_after_ = SIZE_MAX;
         std::array<uint64_t, kKindCount> issued_by_kind_{};
         std::array<uint64_t, kKindCount> completed_by_kind_{};
         std::array<uint64_t, kKindCount> bytes_by_kind_{};
         std::vector<ReadbackSlot> ring_;          // fixed-size metadata ring indexed by seq % ring_capacity_
         std::deque<PendingRange> ranges_;         // issued, not yet marked written
+        std::vector<std::shared_ptr<SubmissionTicket>> preparing_; // not yet numbered submissions
         std::deque<ReadbackSlot> completed_ring_; // bounded FIFO of newly completed slots for drain_completed_slots
         std::deque<Parked> parked_;
 
         State(bool hold, std::chrono::milliseconds timeout, size_t ring_capacity)
             : timeout_(timeout), ring_capacity_(ring_capacity), hold_(hold), ring_(ring_capacity) {}
     };
+    static void discard_failed_parked(State& st, std::unique_lock<std::mutex>& lock,
+                                      const std::shared_ptr<SubmissionTicket>& ticket);
     static uint64_t peek_completed_locked(const State& st);
     static uint64_t completed_locked(State& st);
+    static ReadbackSlot issue_slot_locked(State& st, uint64_t done, uint64_t guest_va, uint64_t bytes,
+                                           ReadbackKind kind, uint32_t tag, std::function<void()> on_complete);
     static size_t poll_state(State& st);
     void start_poller_locked();
     ReadbackSlot issue_slot_impl(uint64_t guest_va, uint64_t bytes, ReadbackKind kind, uint32_t tag,

@@ -150,6 +150,7 @@ const char* work_name(Work w) {
     case Work::FlushPrecollectCalls: return "flush_precollect_calls";
     case Work::FlushPrecollectBytes: return "flush_precollect_bytes";
     case Work::FlushPrecollectNs: return "flush_precollect_ns";
+    case Work::ReadbackPreparationFailures: return "readback_preparation_failures";
     case Work::Count: break;
     }
     return "?";
@@ -1574,14 +1575,39 @@ void CommandQueue::ExecuteCommandListsX(com::CallContext& ctx) {
         device_->count(xbox::Counter::ExecutesWithToken);
     }
     std::vector<uint64_t> pointers;
-    if (count > kMaxListsPerExecute || !read_n(lists, count, &pointers)) {
-        device_->note_bad_argument("ExecuteCommandLists: unreadable list array " + hex(lists));
-        return;
+    try {
+        device_->readbacks().check_list_array_for_testing();
+        if (count > kMaxListsPerExecute || !read_n(lists, count, &pointers)) {
+            device_->note_bad_argument("ExecuteCommandLists: unreadable list array " + hex(lists));
+            return;
+        }
+    } catch (...) {
+        // List-array allocation can fail before execute() can classify the submission.
+        try {
+            device_->readbacks().fail_unreserved_submission();
+            device_->note_bad_argument("GPU submission failed before readback classification; "
+                                       "dependent fences remain held when readback holding is enabled");
+        } catch (...) {}
+        throw;
     }
     execute(pointers);
 }
 
 void CommandQueue::execute(const std::vector<uint64_t>& lists) {
+    // Before list resolution completes, an exception can prevent us from determining whether
+    // this submission contained a readback. Conservatively hold later fences in that case.
+    struct EarlySubmissionFailure {
+        Device* device;
+        bool armed = true;
+        ~EarlySubmissionFailure() noexcept {
+            if (!armed) return;
+            try {
+                device->readbacks().fail_unreserved_submission();
+                device->note_bad_argument("GPU submission failed before readback classification; "
+                                          "dependent fences remain held when readback holding is enabled");
+            } catch (...) {}
+        }
+    } early_failure{device_.get()};
     std::vector<std::shared_ptr<com::ComObject>> pins;
     std::vector<CommandList*> resolved;
     for (uint64_t p : lists) {
@@ -1634,8 +1660,45 @@ void CommandQueue::execute(const std::vector<uint64_t>& lists) {
         parts[i].clear();
     }
     device_->begin_submission();
-    for (CommandList* list : resolved) {
-        list->issue_readbacks();  // G66: numbered (and counted) before any signal can follow them
+    const bool has_readbacks = std::any_of(resolved.begin(), resolved.end(), [](const CommandList* list) {
+        return list->readback_count() != 0;
+    });
+    struct SubmissionScope {
+        Device* device;
+        bool has_readbacks;
+        std::shared_ptr<ReadbackGate::SubmissionTicket> ticket;
+        bool handed_off = false;
+        bool ended = false;
+        void finish() noexcept {
+            if (!ended) {
+                device->end_submission();
+                ended = true;
+            }
+        }
+        ~SubmissionScope() noexcept {
+            if (has_readbacks && !handed_off) {
+                try {
+                    const bool canceled = !ticket || device->readbacks().cancel_submission(ticket);
+                    if (!canceled) device->readbacks().retire_failed_handoff(ticket);
+                    device->note_bad_argument(canceled
+                        ? "GPU readback submission preparation failed; no readback packet was issued; dependent fences remain held when readback holding is enabled"
+                        : "GPU readback submission failed after registration; outstanding fences remain held");
+                } catch (...) {
+                    // Destructors must not mask the original submission failure.
+                }
+            }
+            finish();
+        }
+    } submission{device_.get(), has_readbacks};
+    early_failure.armed = false;
+    // Reserve before the potentially long flush: a concurrent queue signal must not pass work
+    // whose readbacks have entered ExecuteCommandLists but have not been numbered yet.
+    submission.ticket = has_readbacks ? device_->readbacks().reserve_submission() : nullptr;
+    if (has_readbacks) {
+        // Earlier completed readbacks can run retile callbacks that write guest memory. Reconcile
+        // them before both buffer flushing and deferred-copy snapshots, as the old issue path did.
+        // This is outside submit_mutex_: callbacks may need device locks or submit unrelated work.
+        device_->readbacks().poll();
     }
     // #663: the flush's collect of the OS write bits stays in force for the append below (ends with
     // the submission), so the bound-texture takes there read stamps instead of calling the OS each.
@@ -1668,9 +1731,14 @@ void CommandQueue::execute(const std::vector<uint64_t>& lists) {
     }
     {
         const os::ThreadSpan part_span(os::SpanKind::D3dSubmit);
-        device_->submit_parts(ordered);
+        if (has_readbacks) {
+            device_->submit_readback_lists(parts, resolved, submission.ticket);
+        } else {
+            device_->submit_parts(ordered);
+        }
     }
-    device_->end_submission();  // after the submit: its texture writes are in the executor's stream
+    submission.handed_off = true;
+    submission.finish();  // after the submit: texture writes are in the executor's stream
     for (CommandList* list : resolved) {
         list->apply_immediate_writes();
     }
@@ -1679,6 +1747,59 @@ void CommandQueue::execute(const std::vector<uint64_t>& lists) {
                                    d3d::state_diagnostic_name(d.code) + " (resource " + std::to_string(d.resource_id) +
                                    ")");
     }
+}
+
+void Device::submit_readback_lists(const std::vector<CommandEncoder>& parts,
+                                   const std::vector<CommandList*>& lists,
+                                   const std::shared_ptr<ReadbackGate::SubmissionTicket>& ticket) {
+    std::vector<ReadbackGate::SubmissionIssue> issues;
+    size_t count = 0;
+    for (const CommandList* list : lists) count += list->readback_count();
+    issues.reserve(count);
+    for (CommandList* list : lists) list->prepare_readbacks(issues);
+    std::vector<std::function<void()>> retired;
+    retired.reserve(count);
+
+    for (;;) {
+        os::lock_with_span(submit_mutex_, os::SpanKind::D3dLock);
+        std::unique_lock<std::mutex> lock(submit_mutex_, std::adopt_lock);
+        if (!readbacks().try_issue_submission(ticket, issues, retired)) {
+            // A completion callback can need a device lock. Never wait for it while holding the
+            // submit lock: it may itself be trying to submit work.
+            lock.unlock();
+            readbacks().wait_for_registration();
+            continue;
+        }
+        try {
+            if (!frame_open_) {
+                CommandEncoder begin;
+                begin.begin_frame();
+                write_sink_locked(begin.data(), begin.size());
+                frame_open_ = true;
+            }
+            emit_next_submission_locked();
+            emit_locked(parts[0].data(), parts[0].size());
+            size_t cursor = 0;
+            for (size_t i = 0; i < lists.size(); ++i) {
+                emit_locked(parts[i + 1].data(), parts[i + 1].size());
+                // Patch immediately before emission, so repeated occurrences of the same closed list
+                // carry their own sequence and scratch destination.
+                lists[i]->patch_readbacks(issues, cursor);
+                emit_locked(lists[i]->encoder().data(), lists[i]->encoder().size());
+            }
+            submissions_.fetch_add(1, std::memory_order_relaxed);
+        } catch (...) {
+            // Publish failure before unlocking, so no later readback can overtake the gap.
+            readbacks().fail_handoff(ticket);
+            throw;
+        }
+        lock.unlock();
+        readbacks().finish_submission(ticket);
+        break;
+    }
+    // Retired captures must destruct without the submit lock. Completion reconciliation already
+    // ran before the submission snapshots; do not force another guest write after those snapshots.
+    retired.clear();
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -3036,11 +3157,13 @@ void CommandList::record_readback(GpuOpcode opcode, const void* payload, uint32_
     readbacks_.push_back(r);
 }
 
-void CommandList::issue_readbacks() {
+void CommandList::prepare_readbacks(std::vector<ReadbackGate::SubmissionIssue>& issues) {
     for (const ReadbackRecord& r : readbacks_) {
         if (!r.retile) {
-            const uint32_t seq = device_->readbacks().issue(r.guest_va, r.bytes);
-            encoder_.patch(r.seq_offset, &seq, sizeof(seq));
+            ReadbackGate::SubmissionIssue issue;
+            issue.guest_va = r.guest_va;
+            issue.bytes = r.bytes;
+            issues.push_back(std::move(issue));
             continue;
         }
         // Backlog 8: the bytes land in a scratch buffer of this execution (pre-filled with a sentinel
@@ -3049,13 +3172,15 @@ void CommandList::issue_readbacks() {
         auto scratch = std::make_shared<std::vector<uint8_t>>(static_cast<size_t>(r.retile_plan.linear_bytes));
         compute_readback::fill_sentinel(scratch->data(), scratch->size());
         const uint64_t dst = reinterpret_cast<uintptr_t>(scratch->data());
-        encoder_.patch(r.seq_offset + offsetof(GpuReadbackTexturePayload, dst_addr), &dst, sizeof(dst));
         const compute_readback::Plan plan = r.retile_plan;
         const uint64_t cpu_va = r.retile_cpu_va;
         Device* const dev = device_.get();
         const uint32_t tex_id = r.retile_texture_id;
-        const uint32_t seq = device_->readbacks().issue_with_completion(
-            0, 0, ReadbackKind::Texture, 0u, [scratch, plan, cpu_va, dev, tex_id]() {
+        ReadbackGate::SubmissionIssue issue;
+        issue.kind = ReadbackKind::Texture;
+        issue.destination = dst;
+        issue.patch_destination = true;
+        issue.on_complete = [scratch, plan, cpu_va, dev, tex_id]() {
                 void* host = com::guest_to_host(cpu_va, static_cast<size_t>(plan.surface_bytes));
                 if (host != nullptr &&
                     compute_readback::retile_into_guest(plan, scratch->data(), scratch->size(),
@@ -3068,8 +3193,19 @@ void CommandList::issue_readbacks() {
                 } else {
                     count_work(Work::ComputeTextureRetileDiscarded);
                 }
-            });
-        encoder_.patch(r.seq_offset, &seq, sizeof(seq));
+            };
+        issues.push_back(std::move(issue));
+    }
+}
+
+void CommandList::patch_readbacks(const std::vector<ReadbackGate::SubmissionIssue>& issues, size_t& cursor) {
+    for (const ReadbackRecord& r : readbacks_) {
+        const auto& issue = issues[cursor++];
+        encoder_.patch(r.seq_offset, &issue.seq, sizeof(issue.seq));
+        if (issue.patch_destination) {
+            encoder_.patch(r.seq_offset + offsetof(GpuReadbackTexturePayload, dst_addr), &issue.destination,
+                           sizeof(issue.destination));
+        }
     }
 }
 
