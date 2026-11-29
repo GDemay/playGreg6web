@@ -515,9 +515,20 @@ def parse_byte_range(header: str, file_size: int) -> tuple[int, int] | None:
     return bounds if status == "ok" else None
 
 
+_FILE_IDENTITY_USES_CTIME = os.name != "nt"
+
+
+def _file_identity(st: os.stat_result) -> tuple[int, int, int, int, int]:
+    """Track file replacement as well as size/time changes for cached descriptors."""
+    # On some Windows/Python versions stat() reports creation time while fstat()
+    # reports change time for st_ctime_ns. Do not compare those values there.
+    ctime_ns = st.st_ctime_ns if _FILE_IDENTITY_USES_CTIME else 0
+    return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, ctime_ns)
+
+
 def compute_etag(stat_result: os.stat_result) -> str:
-    """Return a deterministic strong ETag derived from file size and mtime_ns."""
-    return f'"{stat_result.st_size:x}-{stat_result.st_mtime_ns:x}"'
+    """Return a deterministic validator for the observed file identity and metadata."""
+    return '"' + '-'.join(f'{part:x}' for part in _file_identity(stat_result)) + '"'
 
 
 def _strip_weak_prefix(tag: str) -> str:
@@ -781,7 +792,7 @@ _ORIG_BORROWED_READ_AT = _BorrowedFileReader.read_at
 
 
 class _CachedFileHandle:
-    """Refcounted read-only file descriptor entry guarded by `(realpath, size, mtime_ns)`.
+    """Refcounted read-only file descriptor entry guarded by path and file identity.
 
     On platforms with `os.pread`, all concurrent readers share the single primary FD
     lock-free. On non-`pread` platforms (notably Windows), a bounded lazy per-entry pool
@@ -793,6 +804,7 @@ class _CachedFileHandle:
         "realpath",
         "size",
         "mtime_ns",
+        "identity",
         "key",
         "fd",
         "io_lock",
@@ -817,6 +829,7 @@ class _CachedFileHandle:
         size: int,
         mtime_ns: int,
         fd: int,
+        identity: tuple[int, int, int, int, int],
         *,
         max_concurrent_fds: int = DEFAULT_CONCURRENT_FD_POOL_SIZE,
         on_before_pool_open: Callable[[], bool] | None = None,
@@ -827,7 +840,8 @@ class _CachedFileHandle:
         self.realpath = realpath
         self.size = size
         self.mtime_ns = mtime_ns
-        self.key = (realpath, size, mtime_ns)
+        self.identity = identity
+        self.key = (realpath, identity)
         self.fd = fd
         self.io_lock = threading.Lock()
         self.refcount = 1
@@ -1003,8 +1017,7 @@ class _CachedFileHandle:
                         fstat = os.fstat(candidate_fd)
                         if (
                             stat.S_ISREG(fstat.st_mode)
-                            and fstat.st_size == self.size
-                            and fstat.st_mtime_ns == self.mtime_ns
+                            and _file_identity(fstat) == self.identity
                         ):
                             new_fd = candidate_fd
                             opened_ok = True
@@ -1077,7 +1090,7 @@ class _CachedFileHandle:
 class ReadOnlyFileHandleCache:
     """Thread-safe bounded LRU cache of read-only file descriptors for large Range assets.
 
-    Entries are validated against `(realpath, st_size, st_mtime_ns)` on every acquire;
+    Entries are validated against path and file identity on every acquire;
     stale entries are immediately retired and closed once in-flight reads release them.
     """
 
@@ -1211,7 +1224,7 @@ class ReadOnlyFileHandleCache:
         *,
         realpath: str | None = None,
     ) -> _CachedFileHandle | None:
-        """Borrow a refcounted handle matching `(realpath, st.st_size, st.st_mtime_ns)`."""
+        """Borrow a refcounted handle matching the requested file identity."""
         if self._max_entries <= 0:
             return None
         if realpath is None:
@@ -1219,7 +1232,7 @@ class ReadOnlyFileHandleCache:
                 realpath = os.path.realpath(path)
             except OSError:
                 return None
-        expected_key = (realpath, st.st_size, st.st_mtime_ns)
+        expected_key = (realpath, _file_identity(st))
         stale_fds: list[int] = []
 
         with self._lock:
@@ -1252,8 +1265,7 @@ class ReadOnlyFileHandleCache:
 
         if (
             not stat.S_ISREG(fstat.st_mode)
-            or fstat.st_size != st.st_size
-            or fstat.st_mtime_ns != st.st_mtime_ns
+            or _file_identity(fstat) != _file_identity(st)
         ):
             _close_fd_safely(fd)
             return None
@@ -1310,6 +1322,7 @@ class ReadOnlyFileHandleCache:
                         st.st_size,
                         st.st_mtime_ns,
                         fd,
+                        _file_identity(st),
                         max_concurrent_fds=self._max_concurrent_fds_per_file,
                         on_before_pool_open=self._reserve_global_pool_fd_budget,
                         on_pool_fd_opened=self._record_pool_fd_opened,
@@ -2802,7 +2815,7 @@ class PlayGta6Handler(BaseHTTPRequestHandler):
                 except (AttributeError, OSError, ValueError, io.UnsupportedOperation):
                     fstat = None
                 if fstat is not None and (
-                    fstat.st_size != st.st_size or fstat.st_mtime_ns != st.st_mtime_ns
+                    _file_identity(fstat) != _file_identity(st)
                 ):
                     if not stat.S_ISREG(fstat.st_mode):
                         self._send_empty(HTTPStatus.NOT_FOUND)
