@@ -1,0 +1,55 @@
+{
+  "kind": "Single synthetic browser Wasm64 correctness and allocation probe; no WebGPU",
+  "environment": "Chrome 158.0.8127.89, macOS 27, Apple M5, Emscripten 4.0.10, Release, OPUS OFF",
+  "baseline": "cc13c816cb0d3d39625759e6e68719365d1b2102",
+  "note": "Only one run each, sequential; timing is not a comparison. Linear memory is not RSS. No game data.",
+  "runs": [
+    {
+      "variant": "base",
+      "browser": "Chrome/158.0.8127.89",
+      "result": {
+        "bytes": 67108864,
+        "written_bytes_per_flush": 4096,
+        "flushes": 8,
+        "mapping": "fragmented",
+        "wall_ms": 1.129728,
+        "compared_bytes": 524288,
+        "new_count": 65,
+        "new_bytes": 536904744,
+        "new_max": 67108864,
+        "linear_before_prime": 15032647680,
+        "linear_after_prime": 15032647680,
+        "linear_max_after_flush": 15032647680,
+        "digest": "a81aff9e06b97d4d",
+        "correct": true
+      }
+    },
+    {
+      "variant": "candidate",
+      "browser": "Chrome/158.0.8127.89",
+      "result": {
+        "bytes": 67108864,
+        "written_bytes_per_flush": 4096,
+        "flushes": 8,
+        "mapping": "fragmented",
+        "wall_ms": 1.094912,
+        "compared_bytes": 524288,
+        "new_count": 65,
+        "new_bytes": 558120,
+        "new_max": 65536,
+        "linear_before_prime": 15032647680,
+        "linear_after_prime": 15032647680,
+        "linear_max_after_flush": 15032647680,
+        "digest": "a81aff9e06b97d4d",
+        "correct": true
+      }
+    }
+  ],
+  "source_sha256": {
+    "base_runtime": "bd19975c87d51e8a402de9163c59b1e60036c7524ebfa3c5bddc74b0d7c8614b",
+    "candidate_runtime": "4087e8eb63ecd164a29c353cc1f4f87cf45eabaad8ada5570b6ff3a92b1d678b",
+    "fixture": "808b785bf67299002a353193228f6d404ff42cdca3bd8985ec7d9d055380e75f",
+    "cmake": "38200406bd546d5dbef42b0ece45c34731b7c95afaabc07b84693ac7743ffc39"
+  },
+  "source_sha256_note": "CMake hash includes the documented browser-only test link changes."
+}

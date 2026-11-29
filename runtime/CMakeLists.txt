@@ -629,6 +629,7 @@ else()
     target_link_libraries(test_fragmented_buffer_flush PRIVATE playgta6_core)
     add_test(NAME fragmented_buffer_sparse COMMAND test_fragmented_buffer_flush 2 2 fragmented)
     add_test(NAME fragmented_buffer_unaligned_tail COMMAND test_fragmented_buffer_flush 2 2 fragmented-unaligned)
+    add_test(NAME fragmented_buffer_alias_remap COMMAND test_fragmented_buffer_flush 2 2 fragmented-alias-remap)
     add_test(NAME fragmented_buffer_dense COMMAND test_fragmented_buffer_flush 2 1 fragmented-dense)
 
     add_executable(test_d3d12_xs_exports ../tests/test_d3d12_xs_exports.cpp)

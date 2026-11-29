@@ -1,0 +1,47 @@
+# Packed sparse staging of fragmented CPU-visible buffers
+
+On a primed fragmented translated buffer, the flush reads only marked candidate pages but previously requested a temporary allocation equal to the entire resource. This change packs those pages in candidate order. First, dense, untracked, unscanned and verified paths retain the bulk/full-compare fallback. Packet offsets, ordering and bytes are unchanged in these synthetic tests.
+
+## Measurements
+
+The 64 MiB fragmented buffer workload changes one 4 KiB page per flush, causing one 64 KiB slot to be examined. Eight primed flushes on the same Apple M5, macOS 27 and Emscripten 4.0.10 binaries, first base `cc13c816cb0d3d39625759e6e68719365d1b2102` and then candidate, gave the following instrumented allocation counts in **both Node 24.19 and Chrome 158**:
+
+| Metric | Before | After | Change |
+| --- | ---: | ---: | ---: |
+| Largest C++ scalar/array `new` request | 67,108,864 B | 65,536 B | −67,043,328 B (−99.90%) |
+| Total C++ scalar/array `new` requests, 8 flushes | 536,904,744 B | 558,120 B | −536,346,624 B (−99.90%) |
+| C++ scalar/array `new` calls, 8 flushes | 65 | 65 | 0 (0%) |
+| Shadow bytes compared, 8 flushes | 524,288 B | 524,288 B | 0 B (0%) |
+| Encoded payload bytes, 8 flushes | 32,768 B | 32,768 B | 0 B (0%) |
+| Wasm linear-memory size before priming and during flushes | 15,032,647,680 B | 15,032,647,680 B | 0 B (0%) |
+
+The allocation counter covers scalar and array C++ `operator new` calls during the flush; it excludes `malloc`, aligned allocations, fixture work and GPU memory. Bytes are requested amounts, not RSS. The linear-memory size is sampled before and after priming and immediately after every flush. Wasm linear memory is monotonic, so the post-flush samples include growth by `realloc` or any other mechanism, not just C++ `new`. This is not resident memory. It was already large due to the fixture's arena, and this experiment does **not** show that linear memory shrank or that physical memory use fell. Initial priming still uses the full allocation. A separate temporary source-attribution probe reports for both variants 524,288 B of successful guest reads, 524,288 B scratch zero initialization, 32,768 B copied into upload packets and 32,768 B copied into shadow storage. It excludes allocator bookkeeping and vector reallocations. Thus no payload-copy or upload reduction is claimed. [Copy attribution](packed-sparse-wasm-copies-2026-11-29.json); [Chrome runs](packed-sparse-wasm-browser-2026-11-29.json).
+
+The seven-pair [Node/Wasm64 samples](packed-sparse-wasm-2026-11-29.json) and a separate [bounded no-build rerun](packed-sparse-wasm-control-2026-11-29.json) were collected sequentially with identical fixtures, settings and machine, but unrelated host workloads were active. In the rerun, sparse median was 0.126416→0.129436 ms/flush (ranges 0.122848–0.188120 and 0.120464–0.308620); quarter-dirty was 0.401424→0.407360 ms/flush (ranges 0.383616–0.543392 and 0.365792–0.559056). The unchanged contiguous control was 0.120392→0.120120 ms/flush (ranges 0.119576–0.126000 and 0.117824–0.125216). The apparent increases overlap the observed spread: **timing is inconclusive**, including possible regressions. Chrome was run once per variant for output/allocation evidence and is not a timing comparison. Neither run executes WebGPU, measures GPU memory, game frame time/FPS or game workloads.
+
+## Correctness and scope
+
+The fixture validates complete upload packet headers, offsets, order and bytes, with identical packet digests between variants. It covers sparse and separated dirty pages, adjacent and dense runs, initial nonzero uploads, short tails, fragmented and contiguous mappings, and verification/direct/unscanned fallbacks. The registered CTest case `fragmented_buffer_alias_remap` additionally verifies two aliased slots, a remap to distinct data, and a host-thread write after the mark snapshot delivered by the next submission. That synchronized case is not proof of all possible simultaneous writers. The Wasm64 D3D12 XS export test and concurrent window remap stress test passed. The general Wasm64 guest-window suite had the same four 7–16 GiB arena-capacity failures on base and candidate because the local test build configures a 4 GiB process arena. A complete audit of host writers and real-game mark coverage remains open.
+
+## Reproduction
+
+Build base and candidate separately with the *same* candidate version of `tests/bench_fragmented_buffer_flush.cpp` copied into each isolated scratch worktree. Use Emscripten 4.0.10 and Node 24+, and do not build during timed samples:
+
+```sh
+emcmake cmake -S runtime -B "$BUILD" -G Ninja -DCMAKE_BUILD_TYPE=Release \
+  -DPLAYGTA6_WASM_TESTS=ON -DPLAYGTA6_OPUS=OFF
+cmake --build "$BUILD" --parallel 4 --target test_fragmented_buffer_flush
+node "$BUILD/test_fragmented_buffer_flush.js" 2 2 fragmented-alias-remap
+python3 tools/bench_wasm_fragmented_flush.py --node node \
+  --before "$BASE_BUILD/test_fragmented_buffer_flush.js" \
+  --after "$CANDIDATE_BUILD/test_fragmented_buffer_flush.js" \
+  --baseline-commit cc13c816cb0d3d39625759e6e68719365d1b2102 --output samples.json
+```
+
+For the browser check, in each separate **scratch** build change the test executable's CMake link settings from `-sENVIRONMENT=node -sNODERAWFS=1` to `-sENVIRONMENT=web,worker -sNODERAWFS=0`; rebuild the same fixture and run:
+
+```sh
+node tools/browser_perf/check_wasm_fragmented_flush.cjs "$BASE_BUILD" "$CANDIDATE_BUILD" "$CHROME"
+```
+
+The browser harness serves the files with cross-origin isolation and executes the test's real Wasm64 submission path; its command sink does not submit to a GPU. `tools/instrument_packed_flush_copies.py SCRATCH_WORKTREE` temporarily edits a scratch worktree to count the named copy paths; build and run the fixture after applying it, then discard that temporary instrumentation. Do not use its timings as benchmark results.
