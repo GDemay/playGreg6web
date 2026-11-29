@@ -21,7 +21,7 @@ use super::batch::{
 use super::manifest::{
     StageInterstageMeta, collect_missing_vs_output_params_from_meta, failure_stage_from_error,
     infer_manifest_ps_mrt_types, manifest_stage_pack_key, parse_pipeline_dump_manifest,
-    prepare_manifest_stages, translate_manifest_stage,
+    prepare_manifest_stages, reject_missing_vs_output_params, translate_manifest_stage,
 };
 use super::scan::{
     collect_directory_blobs, override_to_stage, parse_filename_hint, stage_override_key,
@@ -775,31 +775,8 @@ fn stream_manifest_into_spill(
 
     if track_interstage {
         let missing_vs_params =
-            collect_missing_vs_output_params_from_meta(&manifest, &vs_interstage, &ps_interstage);
-        if !missing_vs_params.is_empty() {
-            for prepared in &unique_stages {
-                let entry = &prepared.entry;
-                if entry.stage != ShaderStage::Vertex
-                    || entry.is_mesh
-                    || !vs_interstage.contains_key(&entry.code_identity)
-                {
-                    continue;
-                }
-                let Some(extra_params) = missing_vs_params.get(&entry.code_identity) else {
-                    continue;
-                };
-                if let TranslatedStageOutcome::Translated(data) = translate_manifest_stage(
-                    entry,
-                    &canonical_parent,
-                    options,
-                    None,
-                    Some(extra_params),
-                    false,
-                ) {
-                    state.record_spilled(entry.code_identity, prepared.source_order, data, options)?;
-                }
-            }
-        }
+            collect_missing_vs_output_params_from_meta(&manifest, &vs_interstage, &ps_interstage)?;
+        reject_missing_vs_output_params(&missing_vs_params)?;
     }
 
     Ok(())
