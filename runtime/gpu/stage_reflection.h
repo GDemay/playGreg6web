@@ -98,6 +98,7 @@
 #include "abi/playgta6_abi.h"
 #include "gpu/descriptor_heap.h"
 #include "gpu/pso_cache.h"
+#include "gpu/shader_pack_index.h"
 #include "gpu/state_bridge.h"
 
 namespace playgta6::gpu {
@@ -188,10 +189,31 @@ struct ReflectedBinding {
 
 enum class ReflectedStage : uint8_t { Vertex = 1, Fragment = 2, Compute = 3 };
 
+// Inter-stage parameter semantic mapping entry from Xbox Series FSSM stage metadata (#2085):
+//   - vs_outputs (OSG1): semantic_reg -> exp param<location>
+//   - ps_inputs  (ISG1): semantic_reg -> v_interp attr<location>, with optional component mask (0..15)
+struct ReflectedStageParam {
+    uint8_t semantic_reg = 0;
+    uint32_t location = 0;
+    uint8_t mask = 0x0fu;
+    bool has_mask = false;
+};
+
+// Non-identity SPI_PS_INPUT_CNTL inter-stage @location remap: rewrite PS input @location(ps_location)
+// to read VS output @location(vs_location) for matching FSSM semantic_reg (#2085).
+struct InterstageLocationRemap {
+    uint8_t semantic_reg = 0;
+    uint32_t ps_location = 0;
+    uint32_t vs_location = 0;
+};
+
 struct StageReflection {
     ReflectedStage stage = ReflectedStage::Vertex;
     std::vector<ReflectedVertexInput> vertex_inputs;
     std::vector<ReflectedBinding> bindings;
+    // Optional FSSM inter-stage parameter semantic maps (#2085).
+    std::vector<ReflectedStageParam> vs_outputs;
+    std::vector<ReflectedStageParam> ps_inputs;
     // G66: a mesh stage translated to compute (pack key bridge::mesh_compute_pack_key): its output
     // record layout, from the optional "mesh_output": {"max_vertices", "max_primitives",
     // "vertex_words"} (see bridge::MeshOutputLayout; validated by bridge::valid_mesh_output_layout).
@@ -204,6 +226,10 @@ struct StageReflection {
     uint32_t rt_arena_mask = 0;
     // C2 "address_sources" (rt_residency.h): which root params / constants hold guest addresses.
     std::vector<rt_residency::AddressSource> address_sources;
+    // Set by shift_legacy_fragment_bindings: every @group(0) binding number of the stage was raised
+    // by this much, so the module built for the stage must be renumbered the same way
+    // (pack_key_code(key, shift)). 0 = numbered as translated.
+    uint32_t group0_binding_shift = 0;
 };
 
 // Pack key (stage identity) -> reflection.
@@ -219,6 +245,22 @@ inline constexpr uint32_t kStageReflectionMaxVersion = 3;
 
 // Parses a sidecar (see above). False + message when malformed; unknown members are ignored.
 bool parse_stage_reflection_json(std::string_view json, StageReflectionIndex* out, std::string* error);
+
+// Packs translated before the disjoint fragment numbering (#1868) number a fragment stage's
+// @group(0) bindings from 0, like every vertex stage, so a vertex and a pixel stage that read
+// different descriptors at the same binding number cannot share one pipeline layout (the join
+// reports "the stages disagree on this binding's kind or source"). This raises every @group(0)
+// binding of each such fragment stage (one with a group-0 binding below `shift`, none at or above
+// it, and the highest one plus `shift` still under kMaxGroup0Binding) by `shift` and records it in
+// StageReflection::group0_binding_shift; the stage's module must then be renumbered alike. A
+// fragment stage already numbered from `shift` (current packs) is left as it is. With `pack`, a
+// stage is a fragment stage when the pack holds its key as one (the pipeline binds it as the pixel
+// stage whatever its reflection says: std-pack sidecars carry "compute" reflections for some
+// fragment keys); without, when its reflection says so. Returns the number of stages shifted.
+inline constexpr uint32_t kLegacyFragmentBindingShift = 128;
+inline constexpr uint32_t kMaxGroup0Binding = 1000;  // WebGPU maxBindingsPerBindGroup (binding < 1000)
+size_t shift_legacy_fragment_bindings(StageReflectionIndex* index, uint32_t shift = kLegacyFragmentBindingShift,
+                                      const ShaderPackIndex* pack = nullptr);
 
 // The root parameter whose user data starts at `user_sgpr` (-1 when none does).
 inline constexpr uint32_t kGraphicsUserDataBase = 8;
@@ -288,5 +330,11 @@ bool join_pipeline_layout(const d3d::RootSignatureDesc& rs, bool compute, const 
 // `constant_default` fetch. False (one line per failed location in *report) when the classes differ.
 bool join_vertex_inputs(const StageReflection& vs, const pso::D3D12InputElementDesc* elements, uint32_t count,
                         std::vector<pso::VertexInputFetch>* out, std::string* report, JoinStats* stats = nullptr);
+
+// Compute non-identity PS->VS @location remaps by matching `ps.ps_inputs[i].semantic_reg` against
+// `vs.vs_outputs[j].semantic_reg` (SPI_PS_INPUT_CNTL, #2085). Skips unused PS inputs (`has_mask && mask == 0`)
+// and identity mappings (`ps_location == vs_location`). Results are sorted by ascending `ps_location`.
+std::vector<InterstageLocationRemap> compute_interstage_location_remaps(const StageReflection& vs,
+                                                                        const StageReflection& ps);
 
 }  // namespace playgta6::gpu

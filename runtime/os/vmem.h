@@ -293,6 +293,15 @@ public:
 
     // Bounds- and protection-checked copies (thin wrappers over memcpy on the backing).
     bool read(uint64_t addr, void* dst, size_t len) const;
+    // #663: several read()s under one acquisition of the arena lock (many small reads from a thread
+    // that would otherwise wait for the contended lock once per read). `ok` is read()'s result.
+    struct ReadRequest {
+        uint64_t addr = 0;
+        void* dst = nullptr;
+        size_t len = 0;
+        bool ok = false;
+    };
+    void read_many(ReadRequest* requests, size_t count) const;
 
     // Fault reporting reads guest memory (backtraces, the report) on the faulting thread, and that
     // thread may hold this arena's lock: a host fault inside a GuestRangeView / host_ptr_const_held
@@ -462,11 +471,14 @@ private:
     const Reservation* find_reservation_locked(uint64_t addr) const;
     bool pages_allow_locked(uint64_t addr, size_t len, bool need_write) const;
     bool range_overlaps_locked(uint64_t start, uint64_t end) const;
-    uint64_t find_free_va_locked(uint64_t granularity_size) const;
+    uint64_t find_free_va_locked(uint64_t granularity_size);
 
     static bool is_valid_protect(PageProtect protect);
 
     uint64_t default_base_ = kDefaultArenaBase;  // == space_base_
+    // Every allocation granule in [default_base_, occupied_prefix_end_) is reserved.
+    // Protected by mutex_; release rewinds it, placeholder splits keep occupancy unchanged.
+    uint64_t occupied_prefix_end_ = kDefaultArenaBase;
     uint64_t space_base_ = kDefaultArenaBase;
     uint64_t space_size_ = 0;
     uint64_t guest_base_ = 0;     // host = guest_base_ + va
@@ -568,6 +580,9 @@ public:
     WriteBatch(const WriteBatch&) = delete;
     WriteBatch& operator=(const WriteBatch&) = delete;
 };
+// This thread's resetting OS write-bit collects so far (calls, and the bytes of range they walked:
+// the kernel's cost grows with the range, written or not).
+void thread_write_watch_stats(uint64_t* calls, uint64_t* scanned_bytes);
 // Like the cursor form, but non-destructive for other readers: only for a range wholly covered by
 // tracked shared page views (never reads MEM_WRITE_WATCH). False when the range is not (or the
 // commit log was overrun): the caller must then treat everything as written. The cursor's commit

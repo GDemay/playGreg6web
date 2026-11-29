@@ -89,6 +89,8 @@ add_library(playgta6_core STATIC
     guest/export_counters.cpp
     guest/audio_probes.cpp
     guest/guest_watch.cpp
+    guest/guest_probe.cpp
+    guest/hw_watch.cpp
     guest/input_script.cpp
     guest/host_input.cpp
     guest/keymap.cpp
@@ -110,6 +112,14 @@ add_library(playgta6_core STATIC
 target_include_directories(playgta6_core PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}
 )
+
+option(PLAYGTA6_PERFORMANCE_BENCHMARKS "Build synthetic production-path performance benchmarks" OFF)
+if(PLAYGTA6_PERFORMANCE_BENCHMARKS)
+    add_executable(bench_fragmented_buffer_flush ../tests/bench_fragmented_buffer_flush.cpp)
+    target_link_libraries(bench_fragmented_buffer_flush PRIVATE playgta6_core)
+    add_executable(bench_buffer_shadows ../tests/bench_buffer_shadows.cpp)
+    target_link_libraries(bench_buffer_shadows PRIVATE playgta6_core)
+endif()
 
 # Precompiled standard headers (MSVC only, standard library only: no project or Windows headers,
 # so no TU's macro setup is affected). The ~70 core TUs spend most of their compile time parsing
@@ -432,6 +442,9 @@ else()
     add_executable(test_flush_page_index ../tests/test_flush_page_index.cpp)
     target_link_libraries(test_flush_page_index PRIVATE playgta6_core)
     add_test(NAME playgta6_flush_page_index_tests COMMAND test_flush_page_index)
+    add_executable(test_storage_reuse_lru ../tests/test_storage_reuse_lru.cpp)
+    target_include_directories(test_storage_reuse_lru PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+    add_test(NAME playgta6_storage_reuse_lru_tests COMMAND test_storage_reuse_lru)
     add_executable(test_frame_breakdown ../tests/test_frame_breakdown.cpp)
     target_link_libraries(test_frame_breakdown PRIVATE playgta6_core)
     add_test(NAME playgta6_frame_breakdown_tests COMMAND test_frame_breakdown)
@@ -454,6 +467,12 @@ else()
     add_executable(test_guest_watch ../tests/test_guest_watch.cpp)
     target_link_libraries(test_guest_watch PRIVATE playgta6_core)
     add_test(NAME playgta6_guest_watch_tests COMMAND test_guest_watch)
+    add_executable(test_hw_watch ../tests/test_hw_watch.cpp)
+    target_link_libraries(test_hw_watch PRIVATE playgta6_core)
+    add_test(NAME playgta6_hw_watch_tests COMMAND test_hw_watch)
+    add_executable(test_guest_probe ../tests/test_guest_probe.cpp)
+    target_link_libraries(test_guest_probe PRIVATE playgta6_core)
+    add_test(NAME playgta6_guest_probe_tests COMMAND test_guest_probe)
 
     add_executable(test_audio_probes ../tests/test_audio_probes.cpp)
     target_link_libraries(test_audio_probes PRIVATE playgta6_core)
@@ -468,34 +487,37 @@ else()
     add_test(NAME playgta6_guest_boot_tests COMMAND test_guest_boot)
 
     if(WIN32)
-        add_executable(test_minidump_fault ../tests/test_minidump_fault.cpp)
+        add_executable(test_minidump_fault ../tests/test_minidump_fault.cpp os/host_sleep.cpp)
         target_include_directories(test_minidump_fault PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
         add_test(NAME playgta6_minidump_fault_tests COMMAND test_minidump_fault)
         set_tests_properties(playgta6_minidump_fault_tests PROPERTIES
-            ENVIRONMENT "PG6_MINIDUMP_STACK_PY=${CMAKE_CURRENT_SOURCE_DIR}/../tools/minidump_stack.py")
+            ENVIRONMENT "PG6_MINIDUMP_STACK_PY=${CMAKE_CURRENT_SOURCE_DIR}/../tools/minidump_stack.py;PG6_MINIDUMP_NO_CDB=1")
         add_test(NAME playgta6_minidump_guest_fault_tests COMMAND test_minidump_fault --guest)
         set_tests_properties(playgta6_minidump_guest_fault_tests PROPERTIES
-            ENVIRONMENT "PG6_MINIDUMP_STACK_PY=${CMAKE_CURRENT_SOURCE_DIR}/../tools/minidump_stack.py")
+            ENVIRONMENT "PG6_MINIDUMP_STACK_PY=${CMAKE_CURRENT_SOURCE_DIR}/../tools/minidump_stack.py;PG6_MINIDUMP_NO_CDB=1")
         # A thread holding the process heap lock must not freeze the dump (#663).
         add_test(NAME playgta6_minidump_locked_heap_tests COMMAND test_minidump_fault --locked)
         # Watchdog path: every thread's stack printed and an all-thread dump.
         add_test(NAME playgta6_minidump_hang_tests COMMAND test_minidump_fault --hang)
         set_tests_properties(playgta6_minidump_hang_tests PROPERTIES
-            ENVIRONMENT "PG6_MINIDUMP_STACK_PY=${CMAKE_CURRENT_SOURCE_DIR}/../tools/minidump_stack.py")
+            ENVIRONMENT "PG6_MINIDUMP_STACK_PY=${CMAKE_CURRENT_SOURCE_DIR}/../tools/minidump_stack.py;PG6_MINIDUMP_NO_CDB=1")
 
         # End to end: host fault, watchdog hang and stuck report path (backstop) each leave a
         # parseable non-empty minidump within a time bound.
-        add_executable(test_minidump_e2e ../tests/test_minidump_e2e.cpp)
+        add_executable(test_minidump_e2e ../tests/test_minidump_e2e.cpp os/host_sleep.cpp)
         target_include_directories(test_minidump_e2e PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
         add_test(NAME playgta6_minidump_e2e_tests COMMAND test_minidump_e2e)
         set_tests_properties(playgta6_minidump_e2e_tests PROPERTIES
-            ENVIRONMENT "PG6_MINIDUMP_STACK_PY=${CMAKE_CURRENT_SOURCE_DIR}/../tools/minidump_stack.py")
+            ENVIRONMENT "PG6_MINIDUMP_STACK_PY=${CMAKE_CURRENT_SOURCE_DIR}/../tools/minidump_stack.py;PG6_MINIDUMP_NO_CDB=1")
 
         # The real playgta6_boot watchdog path (stall seam --test-stall, synthetic image): stacks, dump, report.
         add_executable(test_boot_watchdog_e2e ../tests/test_boot_watchdog_e2e.cpp)
         target_include_directories(test_boot_watchdog_e2e PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
         add_test(NAME playgta6_boot_watchdog_e2e_tests COMMAND test_boot_watchdog_e2e $<TARGET_FILE:playgta6_boot>
                  ${CMAKE_CURRENT_SOURCE_DIR}/../tools/minidump_stack.py)
+        # The tests check minidump_stack.py's own output format; a cdb on the machine (CI runners have one)
+        # would replace it with cdb's, so pin the built-in parser.
+        set_tests_properties(playgta6_boot_watchdog_e2e_tests PROPERTIES ENVIRONMENT PG6_MINIDUMP_NO_CDB=1)
     endif()
 
     add_executable(test_host_marshallers ../tests/test_host_marshallers.cpp)
@@ -529,6 +551,10 @@ else()
     add_executable(test_xma_decoder ../tests/test_xma_decoder.cpp)
     target_link_libraries(test_xma_decoder PRIVATE playgta6_core)
     add_test(NAME playgta6_xma_decoder_tests COMMAND test_xma_decoder)
+
+    add_executable(test_xma_bitreader ../tests/test_xma_bitreader.cpp os/xapu_opus.cpp)
+    target_include_directories(test_xma_bitreader PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+    add_test(NAME playgta6_xma_bitreader_tests COMMAND test_xma_bitreader)
 
     add_executable(test_audio_wav_dump ../tests/test_audio_wav_dump.cpp)
     target_link_libraries(test_audio_wav_dump PRIVATE playgta6_core)
@@ -598,6 +624,12 @@ else()
     add_executable(test_guest_window_e2e ../tests/test_guest_window_e2e.cpp)
     target_link_libraries(test_guest_window_e2e PRIVATE playgta6_core)
     add_test(NAME playgta6_guest_window_e2e_tests COMMAND test_guest_window_e2e)
+
+    add_executable(test_fragmented_buffer_flush ../tests/bench_fragmented_buffer_flush.cpp)
+    target_link_libraries(test_fragmented_buffer_flush PRIVATE playgta6_core)
+    add_test(NAME fragmented_buffer_sparse COMMAND test_fragmented_buffer_flush 2 2 fragmented)
+    add_test(NAME fragmented_buffer_unaligned_tail COMMAND test_fragmented_buffer_flush 2 2 fragmented-unaligned)
+    add_test(NAME fragmented_buffer_dense COMMAND test_fragmented_buffer_flush 2 1 fragmented-dense)
 
     add_executable(test_d3d12_xs_exports ../tests/test_d3d12_xs_exports.cpp)
     target_link_libraries(test_d3d12_xs_exports PRIVATE playgta6_core)
@@ -685,9 +717,13 @@ else()
         add_library(playgta6_native_exec STATIC
             gpu/native_exec/native_executor.cpp
             gpu/native_exec/native_window.cpp
+            gpu/native_exec/native_gpu_detiler.cpp
         )
         target_include_directories(playgta6_native_exec PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
         target_compile_definitions(playgta6_native_exec PRIVATE PG6_DAWN_COMMIT="${_pg6_dawn_commit}")
+        if(MSVC)
+            target_compile_options(playgta6_native_exec PRIVATE /bigobj)  # native_executor.cpp exceeds the default section limit (C1128)
+        endif()
         target_link_libraries(playgta6_native_exec PUBLIC dawn::webgpu_dawn PRIVATE playgta6_core)  # PRIVATE: gpu/gpu_time.cpp (the GPU-time table the boot report prints)
 
         # `playgta6_boot --window`: the live packet stream goes to the executor (gpu/native_exec/live_pump.h).
@@ -710,6 +746,17 @@ else()
         add_test(NAME test_native_executor COMMAND test_native_executor)
         set_tests_properties(test_native_executor PROPERTIES SKIP_RETURN_CODE 77)
 
+        # CreateBindGroup2 cost per packet through the executor (`bench_native_bind_groups [--groups N]`).
+        add_executable(bench_native_bind_groups ../tests/bench_native_bind_groups.cpp)
+        target_link_libraries(bench_native_bind_groups PRIVATE playgta6_native_exec playgta6_core)
+
+        # Standalone cross-GPU Dawn WGSL compute GFX10 detiler (unit checks + GPU pixel readback).
+        add_executable(test_native_gpu_detiler ../tests/test_native_gpu_detiler.cpp)
+        target_link_libraries(test_native_gpu_detiler PRIVATE playgta6_native_exec playgta6_core)
+        target_include_directories(test_native_gpu_detiler PRIVATE ../tests)
+        add_test(NAME test_native_gpu_detiler COMMAND test_native_gpu_detiler)
+        set_tests_properties(test_native_gpu_detiler PROPERTIES SKIP_RETURN_CODE 77)
+
         # The WGSL prelude (gpu/rt_bvh.h) compiled by Dawn/Tint and run on the GPU against the CPU twin.
         add_executable(test_rt_bvh_gpu ../tests/test_rt_bvh_gpu.cpp)
         target_link_libraries(test_rt_bvh_gpu PRIVATE playgta6_native_exec playgta6_core)
@@ -727,7 +774,7 @@ else()
                 DOWNLOAD_EXTRACT_TIMESTAMP TRUE
             )
             FetchContent_MakeAvailable(dxc_prebuilt)
-            foreach(_t pg6_native_exec test_native_executor test_rt_bvh_gpu playgta6_boot)
+            foreach(_t pg6_native_exec test_native_executor bench_native_bind_groups test_native_gpu_detiler test_rt_bvh_gpu playgta6_boot)
                 add_custom_command(TARGET ${_t} POST_BUILD
                     COMMAND ${CMAKE_COMMAND} -E copy_if_different
                         "${dxc_prebuilt_SOURCE_DIR}/bin/x64/dxcompiler.dll"

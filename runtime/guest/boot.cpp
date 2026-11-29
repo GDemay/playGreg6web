@@ -1,6 +1,7 @@
 #include "guest/boot.h"
 
 #include <algorithm>
+#include <cctype>
 #include <atomic>
 #include <chrono>
 #include <cinttypes>
@@ -19,6 +20,8 @@
 #include "gpu/d3d12_guest_objects.h"
 #include "gpu/d3d12_xs_exports.h"
 #include "guest/audio_probes.h"
+#include "guest/fault_gate.h"
+#include "guest/guest_probe.h"
 #include "guest/hash_registry_scan.h"
 #include "guest/streaming_drain_probe.h"
 #include "os/audio_stream_log.h"
@@ -31,6 +34,7 @@
 #include "os/thread_name.h"
 #include "os/thread_spans.h"
 #include "gpu/frame_time_hist.h"
+#include "gpu/gpu_time.h"
 #include "gpu/phase_hash_counts.h"
 #include "gpu/present_pacing.h"
 #include "gpu/present_samples.h"
@@ -80,6 +84,9 @@ uint64_t host_stage_reflection_bytes() { return g_host_stage_reflection_bytes.lo
 
 namespace {
 std::atomic<bool> g_stop_requested{false};  // request_boot_stop
+std::atomic<const char*> g_stop_fault_kind{nullptr};  // request_boot_stop_fault (string literal)
+std::mutex g_stop_fault_mutex;
+std::string g_stop_fault_message;  // under g_stop_fault_mutex
 
 using os::PageProtect;
 using os::VirtualMemoryArena;
@@ -403,7 +410,7 @@ struct BootState {
     OffThreadFaultFn off_thread_fault = nullptr;
     std::function<void(std::string_view)> report_sink;  // O36
     GuestThreadStartedFn guest_thread_started = nullptr;
-    std::atomic<bool> off_thread_fault_taken{false};
+    FaultGate fault_gate;  // first faulting thread owns capture_fault + the report; others park
     bool log_progress = true;
     std::chrono::steady_clock::time_point start;
 
@@ -501,6 +508,7 @@ struct BootState {
 
     // B2: call counters for the exports of the lifted Bink2Scarlett.dll and how its exports bound.
     ExportCounters bink;
+    ProbeSet guest_probes;     // --probe / --probe-file (guest/guest_probe.h)
     AudioProbes audio_probes;  // A4: title audio-stack call counters (main executable addresses)
     std::atomic<uint64_t> music_controller{0};  // rcx at the first music_controller_init entry (guest VA)
     GuestWatch watch;          // --watch-guest-va (guest/guest_watch.h)
@@ -534,6 +542,9 @@ thread_local uint64_t t_last_import_seq = 0;
 constexpr size_t kDispatchRing = 64;
 thread_local DispatchRecord t_dispatch_ring[kDispatchRing];
 thread_local uint64_t t_dispatch_count = 0;
+thread_local ProbeFrames t_probe_frames;  // entries of `ret` probes waiting for their exit hook
+thread_local uint64_t t_probe_dispatch_seq = 0;  // seq of the line behind t_probe_dispatch_va
+thread_local uint64_t t_probe_dispatch_va = 0;  // a --probe hit the dispatch observer logged; its entry hook skips it
 
 // Per-thread observer state: batches dispatch counter increments and owns a lock-free
 // post-present recent-import ring. Its destructor flushes pending dispatches on thread exit.
@@ -1099,7 +1110,7 @@ void finish_report();
     log_trap();
     os::log("guest boot: stopping without exception support; aborting the process");
     std::fflush(stderr);
-    std::abort();
+    abort_once();
 #endif
 }
 
@@ -1184,9 +1195,10 @@ void boot_fault_handler(const FaultInfo* info) {
                                         : info->va);
     }
     const bool other_thread = !t_running_boot;
-    if (other_thread && (b.off_thread_fault == nullptr || b.off_thread_fault_taken.exchange(true))) {
+    if (other_thread && b.off_thread_fault == nullptr) {
         return;
     }
+    b.fault_gate.claim_or_park();  // concurrent faults on other threads park behind the first
     const auto kind = static_cast<FaultKind>(info->kind);
     const bool inside = kind == FaultKind::Trap || kind == FaultKind::Unimplemented ||
                         kind == FaultKind::DivideError;
@@ -1207,8 +1219,23 @@ void boot_fault_handler(const FaultInfo* info) {
     stop_boot();
 }
 
+// request_boot_stop_fault: the run ends as a fault of the host-side kind, not as a clean bound.
+void stop_on_host_failure(GuestState* state, const char* kind, uint64_t target) {
+    BootState& b = boot();
+    b.fault_gate.claim_or_park();
+    t_observer.flush_dispatches();
+    capture_fault(kind, state, target, 0);
+    {
+        std::lock_guard<std::mutex> lock(g_stop_fault_mutex);
+        b.message = std::string(kind) + ": " + g_stop_fault_message;
+    }
+    b.status = BootStatus::Fault;
+    stop_boot();
+}
+
 void stop_on_limit(GuestState* state, const char* kind, uint64_t target) {
     BootState& b = boot();
+    b.fault_gate.claim_or_park();
     t_observer.flush_dispatches();
     capture_fault(kind, state, target, 0);
     char message[160];
@@ -1456,6 +1483,133 @@ void setup_audio_probes(BootState& b) {
     b.audio_probes.configure(std::move(probes));
 }
 
+// `--probe` / `--probe-file`: resolve the specs against the loaded modules (a main-executable link VA
+// is rebased onto the image, `module+off` onto that module) and open the JSONL file. A spec that
+// does not resolve is reported and skipped.
+void setup_guest_probes(BootState& b, const BootConfig& config) {
+    b.guest_probes.clear();
+    if (config.probe_specs.empty()) {
+        return;
+    }
+    constexpr uint64_t kLinkBase = 0x140000000ull;
+    std::vector<ProbeSpec> specs;
+    for (const std::string& text : config.probe_specs) {
+        ProbeSpec s;
+        std::string err;
+        if (!parse_probe_spec(text, &s, &err)) {
+            logf("[probe] ignoring '%s': %s", text.c_str(), err.c_str());
+            continue;
+        }
+        if (!s.module.empty()) {
+            const ModuleState* found = nullptr;
+            for (const ModuleState& m : b.modules) {
+                std::string a = m.name, z = s.module;
+                std::transform(a.begin(), a.end(), a.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+                std::transform(z.begin(), z.end(), z.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+                if (m.loaded && m.image.base != 0 && a == z) {
+                    found = &m;
+                    break;
+                }
+            }
+            if (found == nullptr) {
+                logf("[probe] ignoring '%s': module %s is not loaded", text.c_str(), s.module.c_str());
+                continue;
+            }
+            s.addr += found->image.base;
+        } else if (s.addr >= kLinkBase && !b.modules.empty() && b.modules[0].loaded && b.modules[0].image.base != 0) {
+            s.addr = b.modules[0].image.base + (s.addr - kLinkBase);
+        }
+        // A `caller=` link VA of the main executable is rebased the same way.
+        if (!b.modules.empty() && b.modules[0].loaded && b.modules[0].image.base != 0) {
+            for (uint64_t& c : s.callers) {
+                if (c >= kLinkBase) {
+                    c = b.modules[0].image.base + (c - kLinkBase);
+                }
+            }
+        }
+        specs.push_back(std::move(s));
+    }
+    b.guest_probes.configure(std::move(specs), config.probe_out);
+    for (size_t i = 0; i < b.guest_probes.size(); ++i) {
+        logf("[probe] %s at 0x%" PRIx64 " -> %s",
+             b.guest_probes.spec(i).name.empty() ? "probe" : b.guest_probes.spec(i).name.c_str(),
+             b.guest_probes.address(i), config.probe_out.empty() ? "(counters only)" : config.probe_out.c_str());
+    }
+}
+
+// One `--probe` hit: counted always, logged (as a JSONL line) under the rate limits. `entry` is the
+// `__playgta6_probe_hit` entry counter, otherwise the dispatch observer. Reads go through the
+// arena's checked copy with the diagnostic-read scope (never blocks on the arena lock).
+void guest_probe_hit(BootState& b, GuestState* state, long idx, uint64_t va, bool entry) {
+    if (idx < 0) {
+        return;
+    }
+    const bool wants_ret = b.guest_probes.spec(static_cast<size_t>(idx)).ret;
+    if (entry) {
+        if (t_probe_dispatch_va == va) {
+            t_probe_dispatch_va = 0;  // the dispatch observer already logged this execution
+            if (wants_ret) {
+                t_probe_frames.push(idx, va, state->gpr[GuestReg::Rsp], t_probe_dispatch_seq);
+            }
+            t_probe_dispatch_seq = 0;
+            return;
+        }
+    } else {
+        t_probe_dispatch_va = va;
+        t_probe_dispatch_seq = 0;
+    }
+    VirtualMemoryArena* arena = b.arena;
+    const ProbeReadFn read = [arena](uint64_t a, void* dst, size_t n) {
+        if (arena == nullptr) {
+            return false;
+        }
+        VirtualMemoryArena::DiagnosticReads scope;
+        return arena->read(a, dst, n);
+    };
+    const ProbeSpec& spec = b.guest_probes.spec(static_cast<size_t>(idx));
+    const bool filtered = (!spec.callers.empty() && !probe_caller_matches(spec, state->gpr, read)) ||
+                          (!spec.when.empty() && !probe_when_matches(spec, state->gpr, read));
+    if (filtered) {
+        b.guest_probes.count_filtered(static_cast<size_t>(idx), entry);
+    }
+    if (filtered || !b.guest_probes.count_hit(static_cast<size_t>(idx), entry)) {
+        if (entry && wants_ret) {
+            t_probe_frames.push(idx, va, state->gpr[GuestReg::Rsp], 0);  // exit still counted, unlogged entry
+        }
+        return;
+    }
+    ProbeHit hit;
+    hit.t_ms = elapsed_ms();
+    hit.thread = t_active != nullptr ? t_active->thread_id : 0u;
+    hit.source = entry ? "entry" : "dispatch";
+    for (int i = 0; i < 16; ++i) {
+        hit.regs[i] = state->gpr[i];
+    }
+    const uint64_t seq = b.guest_probes.log_hit(static_cast<size_t>(idx), hit, read);
+    if (entry && wants_ret) {
+        t_probe_frames.push(idx, va, state->gpr[GuestReg::Rsp], seq);
+    } else if (!entry) {
+        t_probe_dispatch_seq = seq;
+    }
+}
+
+// Exit of a function listed in `--probe-functions` (the lifter calls `__playgta6_probe_exit` on each
+// return path): pairs it with the entry frame of this thread and logs the return value.
+void guest_probe_exit(BootState& b, GuestState* state, uint64_t va) {
+    const long idx = b.guest_probes.find(va);
+    if (idx < 0 || !b.guest_probes.spec(static_cast<size_t>(idx)).ret || state->unwind_pending != 0) {
+        return;  // a context restore passing through returns no value (its frame is dropped later)
+    }
+    ProbeFrames::Frame frame;
+    const bool paired = t_probe_frames.pop(va, state->gpr[GuestReg::Rsp], &frame);
+    if (paired && frame.entry_seq == 0) {
+        b.guest_probes.count_exit_only(static_cast<size_t>(idx));  // its entry line was rate limited
+        return;
+    }
+    b.guest_probes.log_exit(static_cast<size_t>(idx), t_active != nullptr ? t_active->thread_id : 0u, elapsed_ms(),
+                            paired ? frame.entry_seq : 0, paired, state->gpr[GuestReg::Rax], state->xmm[0]);
+}
+
 // First call of a counted Bink2Scarlett.dll export: BinkOpenWithOptions is the BINK_OPEN milestone
 // (the import-name milestone cannot see a guest-to-guest call), the others are logged.
 void bink_first_call(BootState& b, size_t index) {
@@ -1485,6 +1639,9 @@ void boot_dispatch_observer(GuestState* state, uint64_t target) {
         if (first && bink_index >= 0) {
             bink_first_call(b, static_cast<size_t>(bink_index));
         }
+    }
+    if (b.guest_probes.active()) {
+        guest_probe_hit(b, state, b.guest_probes.find(target), target, false);
     }
     if (b.audio_probes.active()) {
         const uint64_t args[AudioProbes::kArgs] = {state->gpr[GuestReg::Rcx], state->gpr[GuestReg::Rdx],
@@ -1649,6 +1806,9 @@ void boot_dispatch_observer(GuestState* state, uint64_t target) {
     }
     if (g_stop_requested.load(std::memory_order_relaxed)) {
         t_observer.flush_dispatches();
+        if (const char* kind = g_stop_fault_kind.load(std::memory_order_acquire)) {
+            stop_on_host_failure(state, kind, target);
+        }
         stop_on_limit(state, "stop_requested", target);
     }
     if (b.max_dispatches != 0) {
@@ -1809,6 +1969,7 @@ void boot_unresolved_thunk(void* raw_state) {
         return;
     }
     if (running && t_running_boot) {
+        b.fault_gate.claim_or_park();
         t_observer.flush_dispatches();
         capture_fault("unresolved_import", state, return_address, state->rip);
         b.fault.import_index = index;
@@ -1820,7 +1981,8 @@ void boot_unresolved_thunk(void* raw_state) {
     }
     // Another guest thread during a boot: reported like any other off-thread fault (the hook
     // writes the report and parks the thread), once.
-    if (running && b.off_thread_fault != nullptr && !b.off_thread_fault_taken.exchange(true)) {
+    if (running && b.off_thread_fault != nullptr) {
+        b.fault_gate.claim_or_park();
         t_observer.flush_dispatches();
         capture_fault("unresolved_import", state, return_address, state->rip);
         b.fault.import_index = index;
@@ -1838,7 +2000,7 @@ void boot_unresolved_thunk(void* raw_state) {
     std::snprintf(message, sizeof(message), "[trap] UNRESOLVED_IMPORT %s called outside the boot thread",
                   index >= 0 ? import_label(b.imports[static_cast<size_t>(index)].import).c_str() : "?");
     os::log(message);
-    std::abort();
+    abort_once();
 }
 
 const char* crt_exit_kind_id(int32_t kind) {
@@ -2750,6 +2912,7 @@ std::string build_report() {
         o += ordered.empty() ? "]},\n" : "\n  ]},\n";
 
         o += bink_json() + ",\n";
+        o += "  \"guest_probes\": " + b.guest_probes.to_json() + ",\n";
         o += "  \"audio_probes\": " + b.audio_probes.to_json() + ",\n";
         o += "  \"audio_stream_log\": " + os::audio_stream_log::log().to_json() + ",\n";
         o += "  \"music_controller\": " + music_controller_json(b) + ",\n";
@@ -2998,6 +3161,8 @@ std::string build_report() {
         o += "  \"texture_budget\": {\"budget_mb\": " + std::to_string(tb.budget_bytes >> 20) +
              ", \"used_mb\": " + std::to_string(tb.used_bytes >> 20) +
              ", \"peak_used_mb\": " + std::to_string(tb.peak_used_bytes >> 20) +
+             ", \"pending_mb\": " + std::to_string(tb.pending_bytes >> 20) +
+             ", \"pending_textures\": " + std::to_string(tb.pending_textures) +
              ", \"base_cap\": " + std::to_string(tb.base_cap) + ", \"current_cap\": " + std::to_string(tb.current_cap) +
              ", \"cap_changes\": " + std::to_string(tb.cap_changes) +
              ", \"textures_capped\": " + std::to_string(tb.textures_capped) +
@@ -3750,6 +3915,16 @@ bool request_exit(int32_t exit_code) {
 
 void request_boot_stop() { g_stop_requested.store(true, std::memory_order_relaxed); }
 
+void request_boot_stop_fault(const char* kind, const std::string& message) {
+    {
+        std::lock_guard<std::mutex> lock(g_stop_fault_mutex);
+        g_stop_fault_message = message;
+    }
+    const char* expected = nullptr;
+    g_stop_fault_kind.compare_exchange_strong(expected, kind, std::memory_order_acq_rel);  // the first one wins
+    g_stop_requested.store(true, std::memory_order_release);
+}
+
 bool report_host_fault(const char* kind, uint64_t host_address, uint64_t host_pc) {
     BootState& b = boot();
     if (!b.active) {
@@ -4117,10 +4292,20 @@ static void record_present() {
     fs.spans = os::this_thread_spans();
     fs.process_cpu_ns = os::process_cpu_ns();
     if (const FrameCounterSource src = g_frame_counter_source.load(std::memory_order_acquire)) {
-        src(&fs.executor_ns, &fs.submitted_bytes);
+        FrameCounters fc;
+        src(&fc);
+        fs.executor_ns = fc.executor_ns;
+        fs.submitted_bytes = fc.submitted_bytes;
+        fs.executor_encode_ns = fc.executor_encode_ns;
+        fs.executor_bind_groups_ns = fc.executor_bind_groups_ns;
+        fs.executor_textures_ns = fc.executor_textures_ns;
+        fs.executor_events_ns = fc.executor_events_ns;
     }
+    gpu::d3d12_guest::gpu_time_table().measured_totals(&fs.gpu_frames, &fs.gpu_ns);
     fs.texture_uploads = d3d::work_total(d3d::Work::TextureUploads);
     fs.resources_created = resources;
+    fs.bind_groups_created =
+        d3d::work_total(d3d::Work::BindGroupsCreated) + d3d::work_total(d3d::Work::BindGroupsRefreshCreated);
     fs.shadow_compared_bytes = d3d::work_total(d3d::Work::ShadowComparedBytes);
     fs.shadow_full_bytes = d3d::work_total(d3d::Work::ShadowFullCompareBytes);
     {
@@ -4274,6 +4459,7 @@ void reset_boot() {
     b.bink_exports_lifted = 0;
     b.bink_exports_shim = 0;
     b.audio_probes.clear();
+    b.guest_probes.clear();
     b.music_controller = 0;
     os::audio_stream_log::log().reset();
     os::audio_stream_log::log().set_sources(&boot_elapsed_ms, &boot_present_count);
@@ -4381,7 +4567,21 @@ BootResult run_boot(const BootConfig& config) {
     os::guest_window::set_write_marks_verified(config.verify_window_marks);
     gpu::present_pacer().set_enabled(config.present_pacing);
     gpu::present_pacer().set_honor_interval(config.present_honor_interval);
-    gpu::texture_budget().set_budget_bytes(uint64_t{config.gpu_memory_budget_mb} << 20);
+    {
+        // No budget configured: 60% of the GPU's dedicated memory (textures share it with buffers, render
+        // targets, Dawn's descriptor heaps and the desktop; without a budget the in-world scene grew to
+        // 7.2 GB of textures on a 12 GB card and the device was lost in CreateDescriptorHeap, E_OUTOFMEMORY).
+        uint64_t budget = uint64_t{config.gpu_memory_budget_mb} << 20;
+        if (budget == 0) {
+            const uint64_t vram = os::dedicated_video_memory_bytes();
+            budget = vram / 10 * 6;
+            if (budget != 0) {
+                std::fprintf(stderr, "[gpu] texture budget: %llu MiB (60%% of %llu MiB dedicated video memory)\n",
+                             static_cast<unsigned long long>(budget >> 20), static_cast<unsigned long long>(vram >> 20));
+            }
+        }
+        gpu::texture_budget().set_budget_bytes(budget);
+    }
     gpu::texture_budget().set_base_cap(config.texture_size_cap);
     gpu::d3d12_state::set_bind_group_slot_budget(config.bind_group_slot_budget);
     gpu::d3d12_guest::xbox::set_present_max_interval(config.present_max_interval);
@@ -4427,7 +4627,7 @@ BootResult run_boot(const BootConfig& config) {
         std::lock_guard<std::mutex> lock(b.arena_mutex);
         b.arena_log_limit = config.arena_log_limit;
     }
-    b.off_thread_fault_taken = false;
+    b.fault_gate.reset();
     b.arena = config.arena != nullptr ? config.arena : os::win32::get_vmem_arena();
     // One arena everywhere: O16 bridge objects and lazily created guest threads live in it too.
     com::set_guest_memory(config.arena);
@@ -4648,6 +4848,7 @@ BootResult run_boot(const BootConfig& config) {
     // lifted/shim classification of Bink2Scarlett.dll's exports is only meaningful from here on.
     setup_bink_counters(b);
     setup_audio_probes(b);
+    setup_guest_probes(b, config);
     // R11 unwinder: every image's .pdata (RtlLookupFunctionEntry, exception dispatch, backtraces),
     // unless after_load (R12's register_program_modules) registered it already.
     for (ModuleState& m : b.modules) {
@@ -4761,6 +4962,9 @@ extern "C" void __playgta6_probe_hit(playgta6::GuestState* state, uint64_t va) {
                       state->gpr[playgta6::GuestReg::Rcx], state->gpr[playgta6::GuestReg::Rdx]);
         playgta6::os::log(std::string(head) + watch_snapshot(b));  // longer than logf's buffer
     }
+    if (b.guest_probes.active()) {
+        guest_probe_hit(b, state, b.guest_probes.find(va), va, true);
+    }
     if (!b.audio_probes.active()) {
         return;
     }
@@ -4771,6 +4975,14 @@ extern "C" void __playgta6_probe_hit(playgta6::GuestState* state, uint64_t va) {
     audio_probe_event(b, idx, args, true);
     if (first && idx >= 0 && b.log_progress) {
         playgta6::os::log(("[audio-probe] first entry of " + b.audio_probes.name(static_cast<size_t>(idx))).c_str());
+    }
+}
+
+extern "C" void __playgta6_probe_exit(playgta6::GuestState* state, uint64_t va) {
+    using namespace playgta6::guest;
+    BootState& b = boot();
+    if (b.guest_probes.active()) {
+        guest_probe_exit(b, state, va);
     }
 }
 

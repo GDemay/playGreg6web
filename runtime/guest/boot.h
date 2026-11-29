@@ -10,6 +10,7 @@
 
 #include "abi/playgta6_abi.h"
 #include "guest/export_thunks.h"
+#include "guest/guest_probe.h"
 #include "guest/guest_watch.h"
 #include "guest/guest_runtime.h"
 #include "guest/memory_model.h"
@@ -464,6 +465,10 @@ struct BootConfig {
     // checked writes are logged, with a snapshot of their contents at each `--probe-functions`
     // entry and at the fault (guest/guest_watch.h). Empty: off.
     std::vector<WatchRange> watch_guest_va;
+    // `--probe` specs (guest/guest_probe.h) and the JSONL file their hits are written to (empty: the
+    // report's "guest_probes" counters only). Empty specs: off.
+    std::vector<std::string> probe_specs;
+    std::string probe_out;
     // Non-empty: append every distinct (call site, target) pair of guest code the run dispatched
     // through the indirect-call path to this file (guest/indirect_targets.h), at the end of the
     // run and at a fault. Feed it back with `playgta6-recomp build-program --seed-targets`.
@@ -602,6 +607,11 @@ bool report_host_fault(const char* kind, uint64_t host_address, uint64_t host_pc
 // and the harness writes the normal report. Sticky until the process ends.
 void request_boot_stop();
 
+// Like request_boot_stop, for a host-side failure the run cannot continue past (e.g. the native
+// executor's unrecoverable GPU device loss): the boot stops at its next dispatch with status fault,
+// fault kind `kind` (a string literal) and `message`, instead of a clean stop_requested bound.
+void request_boot_stop_fault(const char* kind, const std::string& message);
+
 // Called on the faulting thread at the end of capturing a fault record (guest traps, unresolved
 // imports, indirect misses ...) with the fault_record JSON object, so the harness can write a
 // minidump while that thread's stack is still live. Null clears it.
@@ -626,9 +636,17 @@ uint64_t boot_present_count();
 using ReportExtension = std::string (*)();
 void set_report_extension(ReportExtension extension);
 // Whole-process counters the report's `frame_breakdown` samples at every present, from outside the
-// guest library (the live executor): time inside the executor, packet bytes handed to it. nullptr
-// (the default) samples zeros.
-using FrameCounterSource = void (*)(uint64_t* executor_ns, uint64_t* submitted_bytes);
+// guest library (the live executor): time inside the executor (and its split), packet bytes handed
+// to it. nullptr (the default) samples zeros.
+struct FrameCounters {
+    uint64_t executor_ns = 0;
+    uint64_t submitted_bytes = 0;
+    uint64_t executor_encode_ns = 0;       // of executor_ns: command encoding + queue submit
+    uint64_t executor_bind_groups_ns = 0;  // ... bind group creation
+    uint64_t executor_textures_ns = 0;     // ... texture creation
+    uint64_t executor_events_ns = 0;       // ... callbacks / housekeeping after each batch
+};
+using FrameCounterSource = void (*)(FrameCounters* out);
 void set_frame_counter_source(FrameCounterSource source);
 // Build metadata (a JSON object: source commit, dirty flag, recomp hash, profile, executor) the report
 // carries as `build`. Set once before boot by the harness / wasm entry; empty means no block.

@@ -6,1661 +6,288 @@
 // compute pass overwrites `instanceCount` (0 = culled) of per-draw records in place, and
 // the render pass then consumes them through drawIndirect / drawIndexedIndirect.
 //
-// All records are little-endian u32 fields (baseVertex is i32), 4-byte aligned, as required
-// by the WebGPU spec for indirect buffers.
+// Command-signature layouts, record/batch codec, validation, and buffer planning live in
+// web/workers/indirect_command_codec.js (`PlayGta6IndirectCommandCodec`). Cross-GPU WGSL
+// indirect-argument clamp compute shaders, layout builders, parameter packing, and
+// GpuIndirectClampPass live in web/workers/indirect_clamp_shaders.js
+// (`PlayGta6IndirectClampShaders`).
 
 (function (root) {
-  const U32_MAX = 0xffffffff;
-  const I32_MIN = -0x80000000;
-  const I32_MAX = 0x7fffffff;
-  const INDIRECT_OFFSET_ALIGNMENT = 4;
-  const DEFAULT_MAX_COMPUTE_WORKGROUPS_PER_DIMENSION = 65535;
-  const DEFAULT_MAX_INDIRECT_BATCH_COUNT = 4096;
-  const DEFAULT_CLAMP_WORKGROUP_SIZE = 64;
-  const CLAMP_PARAMS_UNIFORM_BYTES = 48; // 12 x u32
-  const CLAMP_PARAMS_SLOT_STRIDE = 256; // WebGPU minUniformBufferOffsetAlignment
-  const DISPATCH_MESH_CLAMP_OUTPUT_BYTES = 28; // 12B dispatch + 16B drawIndirect pair (G66 #1537)
-  const DEFAULT_CLAMP_PARAMS_SLOTS = 64;
-  const DEFAULT_CLAMP_OUTPUT_BYTES = 65536; // 64 KiB managed clamped indirect ring
-
-  function createEmptyStats() {
-    return {
-      indirectDrawsEncoded: 0,
-      indirectIndexedDrawsEncoded: 0,
-      indirectDispatchesEncoded: 0,
-      boundsRejectedCount: 0,
-      zeroBatchSkips: 0,
-      batchLimitRejectedCount: 0,
-      batchClampedCount: 0,
-      indirectDraws: 0,
-      indirectIndexedDraws: 0,
-      indirectDispatches: 0,
-      clampedOrSkippedInvalid: 0,
-      maxMultiDrawCount: 0,
-      validatedIndirectDraws: 0,
-      skippedOutOfBoundsDraws: 0,
-      skippedMisalignedDraws: 0,
-      skippedZeroCountDraws: 0,
-      batchesDispatched: 0,
-      commandsValidated: 0,
-      zeroCountElided: 0,
-      outOfBoundsElided: 0,
-      gpuClampPassesEncoded: 0,
-      gpuClampCommandsClamped: 0,
-      gpuClampPipelinesCreated: 0,
-      gpuClampPipelineCacheHits: 0,
-      gpuClampFirstInstanceZeroed: 0,
-      gpuClampCountBuffersBound: 0,
-      meshOrchestrationsEncoded: 0,
-      meshIndirectDispatches: 0,
-      meshZeroCountElided: 0,
-    };
-  }
-
-  let moduleStats = createEmptyStats();
-
-  function recordStat(field, delta = 1, instanceStats = null) {
-    if (!delta) {
-      return;
+  function resolveSiblingModule(globalKey, relPath) {
+    if (typeof globalThis !== 'undefined' && globalThis[globalKey]) {
+      return globalThis[globalKey];
     }
-    moduleStats[field] += delta;
-    if (instanceStats) {
-      instanceStats[field] += delta;
+    if (root && root[globalKey]) {
+      return root[globalKey];
     }
-  }
-
-  function recordMaxStat(field, value, instanceStats = null) {
-    if (value > moduleStats[field]) {
-      moduleStats[field] = value;
-    }
-    if (instanceStats && value > instanceStats[field]) {
-      instanceStats[field] = value;
-    }
-  }
-
-  function recordEncodedKind(kind, count, instanceStats = null) {
-    if (!count) {
-      return;
-    }
-    moduleStats.validatedIndirectDraws += count;
-    if (instanceStats) {
-      instanceStats.validatedIndirectDraws += count;
-    }
-    if (kind === INDIRECT_KIND.DRAW) {
-      moduleStats.indirectDrawsEncoded += count;
-      moduleStats.indirectDraws += count;
-      if (instanceStats) {
-        instanceStats.indirectDrawsEncoded += count;
-        instanceStats.indirectDraws += count;
-      }
-    } else if (kind === INDIRECT_KIND.DRAW_INDEXED) {
-      moduleStats.indirectIndexedDrawsEncoded += count;
-      moduleStats.indirectIndexedDraws += count;
-      if (instanceStats) {
-        instanceStats.indirectIndexedDrawsEncoded += count;
-        instanceStats.indirectIndexedDraws += count;
-      }
-    } else if (kind === INDIRECT_KIND.DISPATCH) {
-      moduleStats.indirectDispatchesEncoded += count;
-      moduleStats.indirectDispatches += count;
-      if (instanceStats) {
-        instanceStats.indirectDispatchesEncoded += count;
-        instanceStats.indirectDispatches += count;
-      }
-    }
-  }
-
-  function recordBoundsRejection(instanceStats = null) {
-    moduleStats.boundsRejectedCount += 1;
-    moduleStats.clampedOrSkippedInvalid += 1;
-    if (instanceStats) {
-      instanceStats.boundsRejectedCount += 1;
-      instanceStats.clampedOrSkippedInvalid += 1;
-    }
-  }
-
-  function isOutOfBoundsRangeStatus(status) {
-    return (
-      status === RANGE_OUT_OF_BOUNDS ||
-      status === RANGE_INVALID_OFFSET ||
-      status === RANGE_INVALID_OPT_BUFFER_SIZE ||
-      status === RANGE_INVALID_BUFFER_SIZE
-    );
-  }
-
-  function recordRangeRejection(status, instanceStats = null, skippedCount = 1, elided = false) {
-    recordBoundsRejection(instanceStats);
-    const delta = skippedCount > 0 ? skippedCount : 1;
-    if (status === RANGE_MISALIGNED_OFFSET) {
-      recordStat('skippedMisalignedDraws', delta, instanceStats);
-    } else if (isOutOfBoundsRangeStatus(status)) {
-      recordStat('skippedOutOfBoundsDraws', delta, instanceStats);
-      if (elided) {
-        recordStat('outOfBoundsElided', delta, instanceStats);
-      }
-    }
-  }
-
-  function recordBatchClamped(instanceStats = null) {
-    moduleStats.batchClampedCount += 1;
-    moduleStats.clampedOrSkippedInvalid += 1;
-    if (instanceStats) {
-      instanceStats.batchClampedCount += 1;
-      instanceStats.clampedOrSkippedInvalid += 1;
-    }
-  }
-
-  function recordBatchLimitRejected(instanceStats = null) {
-    moduleStats.boundsRejectedCount += 1;
-    moduleStats.batchLimitRejectedCount += 1;
-    moduleStats.clampedOrSkippedInvalid += 1;
-    if (instanceStats) {
-      instanceStats.boundsRejectedCount += 1;
-      instanceStats.batchLimitRejectedCount += 1;
-      instanceStats.clampedOrSkippedInvalid += 1;
-    }
-  }
-
-  /**
-   * Return a sanitized numeric snapshot of module-level indirect execution telemetry.
-   *
-   * @returns {{
-   *   indirectDrawsEncoded: number,
-   *   indirectIndexedDrawsEncoded: number,
-   *   indirectDispatchesEncoded: number,
-   *   boundsRejectedCount: number,
-   *   zeroBatchSkips: number,
-   *   batchLimitRejectedCount: number,
-   *   batchClampedCount: number,
-   *   indirectDraws: number,
-   *   indirectIndexedDraws: number,
-   *   indirectDispatches: number,
-   *   clampedOrSkippedInvalid: number,
-   *   maxMultiDrawCount: number,
-   *   validatedIndirectDraws: number,
-   *   skippedOutOfBoundsDraws: number,
-   *   skippedMisalignedDraws: number,
-   *   skippedZeroCountDraws: number,
-   *   batchesDispatched: number,
-   *   commandsValidated: number,
-   *   zeroCountElided: number,
-   *   outOfBoundsElided: number
-   * }}
-   */
-  function getStats() {
-    return {
-      indirectDrawsEncoded: moduleStats.indirectDrawsEncoded,
-      indirectIndexedDrawsEncoded: moduleStats.indirectIndexedDrawsEncoded,
-      indirectDispatchesEncoded: moduleStats.indirectDispatchesEncoded,
-      boundsRejectedCount: moduleStats.boundsRejectedCount,
-      zeroBatchSkips: moduleStats.zeroBatchSkips,
-      batchLimitRejectedCount: moduleStats.batchLimitRejectedCount,
-      batchClampedCount: moduleStats.batchClampedCount,
-      indirectDraws: moduleStats.indirectDraws,
-      indirectIndexedDraws: moduleStats.indirectIndexedDraws,
-      indirectDispatches: moduleStats.indirectDispatches,
-      clampedOrSkippedInvalid: moduleStats.clampedOrSkippedInvalid,
-      maxMultiDrawCount: moduleStats.maxMultiDrawCount,
-      validatedIndirectDraws: moduleStats.validatedIndirectDraws,
-      skippedOutOfBoundsDraws: moduleStats.skippedOutOfBoundsDraws,
-      skippedMisalignedDraws: moduleStats.skippedMisalignedDraws,
-      skippedZeroCountDraws: moduleStats.skippedZeroCountDraws,
-      batchesDispatched: moduleStats.batchesDispatched,
-      commandsValidated: moduleStats.commandsValidated,
-      zeroCountElided: moduleStats.zeroCountElided,
-      outOfBoundsElided: moduleStats.outOfBoundsElided,
-      gpuClampPassesEncoded: moduleStats.gpuClampPassesEncoded,
-      gpuClampCommandsClamped: moduleStats.gpuClampCommandsClamped,
-      gpuClampPipelinesCreated: moduleStats.gpuClampPipelinesCreated,
-      gpuClampPipelineCacheHits: moduleStats.gpuClampPipelineCacheHits,
-      gpuClampFirstInstanceZeroed: moduleStats.gpuClampFirstInstanceZeroed,
-      gpuClampCountBuffersBound: moduleStats.gpuClampCountBuffersBound,
-      meshOrchestrationsEncoded: moduleStats.meshOrchestrationsEncoded,
-      meshIndirectDispatches: moduleStats.meshIndirectDispatches,
-      meshZeroCountElided: moduleStats.meshZeroCountElided,
-    };
-  }
-
-  /**
-   * Reset module-level indirect execution telemetry counters to zero.
-   */
-  function resetStats() {
-    moduleStats = createEmptyStats();
-  }
-
-  // WebGPU GPUBufferUsage bitmask values with headless/Node fallbacks.
-  const BUFFER_USAGE = Object.freeze({
-    COPY_SRC:
-      typeof GPUBufferUsage !== 'undefined' && typeof GPUBufferUsage.COPY_SRC === 'number'
-        ? GPUBufferUsage.COPY_SRC
-        : 0x0004,
-    COPY_DST:
-      typeof GPUBufferUsage !== 'undefined' && typeof GPUBufferUsage.COPY_DST === 'number'
-        ? GPUBufferUsage.COPY_DST
-        : 0x0008,
-    UNIFORM:
-      typeof GPUBufferUsage !== 'undefined' && typeof GPUBufferUsage.UNIFORM === 'number'
-        ? GPUBufferUsage.UNIFORM
-        : 0x0040,
-    STORAGE:
-      typeof GPUBufferUsage !== 'undefined' && typeof GPUBufferUsage.STORAGE === 'number'
-        ? GPUBufferUsage.STORAGE
-        : 0x0080,
-    INDIRECT:
-      typeof GPUBufferUsage !== 'undefined' && typeof GPUBufferUsage.INDIRECT === 'number'
-        ? GPUBufferUsage.INDIRECT
-        : 0x0100,
-  });
-
-  const SHADER_STAGE_COMPUTE =
-    typeof GPUShaderStage !== 'undefined' && typeof GPUShaderStage.COMPUTE === 'number'
-      ? GPUShaderStage.COMPUTE
-      : 0x0004;
-
-  const INDIRECT_KIND = Object.freeze({
-    DRAW: 'draw',
-    DRAW_INDEXED: 'drawIndexed',
-    DISPATCH: 'dispatch',
-  });
-
-  const INDIRECT_CLAMP_KIND = Object.freeze({
-    DRAW: 'draw',
-    DRAW_INDEXED: 'drawIndexed',
-    DISPATCH: 'dispatch',
-    DISPATCH_MESH: 'dispatchMesh',
-  });
-
-  // Field layouts: byte offsets in the record. `signed` marks i32 fields.
-  const DRAW_INDIRECT_LAYOUT = Object.freeze({
-    byteSize: 16,
-    fields: Object.freeze({
-      vertexCount: Object.freeze({ offset: 0, signed: false }),
-      instanceCount: Object.freeze({ offset: 4, signed: false }),
-      firstVertex: Object.freeze({ offset: 8, signed: false }),
-      firstInstance: Object.freeze({ offset: 12, signed: false }),
-    }),
-  });
-  const DRAW_INDEXED_INDIRECT_LAYOUT = Object.freeze({
-    byteSize: 20,
-    fields: Object.freeze({
-      indexCount: Object.freeze({ offset: 0, signed: false }),
-      instanceCount: Object.freeze({ offset: 4, signed: false }),
-      firstIndex: Object.freeze({ offset: 8, signed: false }),
-      baseVertex: Object.freeze({ offset: 12, signed: true }),
-      firstInstance: Object.freeze({ offset: 16, signed: false }),
-    }),
-  });
-  const DISPATCH_INDIRECT_LAYOUT = Object.freeze({
-    byteSize: 12,
-    fields: Object.freeze({
-      x: Object.freeze({ offset: 0, signed: false }),
-      y: Object.freeze({ offset: 4, signed: false }),
-      z: Object.freeze({ offset: 8, signed: false }),
-    }),
-  });
-
-  const LAYOUTS = Object.freeze({
-    [INDIRECT_KIND.DRAW]: DRAW_INDIRECT_LAYOUT,
-    [INDIRECT_KIND.DRAW_INDEXED]: DRAW_INDEXED_INDIRECT_LAYOUT,
-    [INDIRECT_KIND.DISPATCH]: DISPATCH_INDIRECT_LAYOUT,
-  });
-
-  const DRAW_INDIRECT_BYTES = DRAW_INDIRECT_LAYOUT.byteSize;
-  const DRAW_INDEXED_INDIRECT_BYTES = DRAW_INDEXED_INDIRECT_LAYOUT.byteSize;
-  const DISPATCH_INDIRECT_BYTES = DISPATCH_INDIRECT_LAYOUT.byteSize;
-
-  // WGSL structs that alias the indirect buffer in a culling compute shader.
-  // A struct of N u32/i32 members has size 4N and alignment 4, so `array<T>` has stride 4N:
-  // 16 for DrawIndirectArgs and 20 (NOT 16 or 32) for DrawIndexedIndirectArgs. Slot `i` lives
-  // at byte offset `i * stride`, so `args[i].instance_count` is at `i * 20 + 4`.
-  const WGSL_STRUCTS = Object.freeze({
-    [INDIRECT_KIND.DRAW]: [
-      'struct DrawIndirectArgs {',
-      '  vertex_count: u32,',
-      '  instance_count: u32,',
-      '  first_vertex: u32,',
-      '  first_instance: u32,',
-      '}',
-    ].join('\n'),
-    [INDIRECT_KIND.DRAW_INDEXED]: [
-      'struct DrawIndexedIndirectArgs {',
-      '  index_count: u32,',
-      '  instance_count: u32,',
-      '  first_index: u32,',
-      '  base_vertex: i32,',
-      '  first_instance: u32,',
-      '}',
-    ].join('\n'),
-    [INDIRECT_KIND.DISPATCH]: [
-      'struct DispatchIndirectArgs {',
-      '  x: u32,',
-      '  y: u32,',
-      '  z: u32,',
-      '}',
-    ].join('\n'),
-  });
-
-  /**
-   * Error raised for arguments that WebGPU would reject (or that cannot be encoded).
-   * `code` is a stable machine-readable identifier.
-   */
-  class IndirectDrawError extends Error {
-    /**
-     * @param {string} code
-     * @param {string} message
-     */
-    constructor(code, message) {
-      super(message);
-      this.name = 'IndirectDrawError';
-      this.code = code;
-    }
-  }
-
-  function assertNonNegativeInteger(value, name) {
-    if (!Number.isInteger(value) || value < 0) {
-      throw new RangeError(`${name} must be a non-negative integer, got ${value}`);
-    }
-  }
-
-  function assertPositiveInteger(value, name) {
-    if (!Number.isInteger(value) || value < 1) {
-      throw new RangeError(`${name} must be a positive integer, got ${value}`);
-    }
-  }
-
-  function layoutFor(kind) {
-    const layout = LAYOUTS[kind];
-    if (!layout) {
-      throw new TypeError(`unknown indirect kind '${kind}'`);
-    }
-    return layout;
-  }
-
-  /**
-   * Byte size of one indirect record of `kind` (16 / 20 / 12).
-   *
-   * @param {string} kind One of INDIRECT_KIND.
-   * @returns {number}
-   */
-  function recordByteSize(kind) {
-    return layoutFor(kind).byteSize;
-  }
-
-  /**
-   * WGSL source of the struct aliasing a record of `kind`.
-   *
-   * @param {string} kind One of INDIRECT_KIND.
-   * @returns {string}
-   */
-  function wgslStructSource(kind) {
-    layoutFor(kind);
-    return WGSL_STRUCTS[kind];
-  }
-
-  /**
-   * WGSL array stride (bytes) for `array<Struct>` of `kind`; equals the record size.
-   *
-   * @param {string} kind
-   * @returns {number}
-   */
-  function wgslArrayStride(kind) {
-    return layoutFor(kind).byteSize;
-  }
-
-  function checkField(kind, name, value, signed) {
-    if (!Number.isInteger(value)) {
-      throw new TypeError(`${kind}.${name} must be an integer, got ${value}`);
-    }
-    const min = signed ? I32_MIN : 0;
-    const max = signed ? I32_MAX : U32_MAX;
-    if (value < min || value > max) {
-      throw new RangeError(`${kind}.${name} must be in [${min}, ${max}], got ${value}`);
-    }
-  }
-
-  /**
-   * Validate field types and ranges of a record and apply defaults. Only `firstVertex`,
-   * `firstIndex`, `baseVertex` and `firstInstance` default to 0; counts are required.
-   *
-   * @param {string} kind One of INDIRECT_KIND.
-   * @param {object} record
-   * @returns {object} A new object with every field present.
-   */
-  function normalizeRecord(kind, record) {
-    const layout = layoutFor(kind);
-    if (record === null || typeof record !== 'object') {
-      throw new TypeError(`${kind} record must be an object`);
-    }
-    const defaults = { firstVertex: 0, firstIndex: 0, baseVertex: 0, firstInstance: 0 };
-    const out = {};
-    for (const [name, spec] of Object.entries(layout.fields)) {
-      let value = record[name];
-      if (value === undefined && name in defaults) {
-        value = defaults[name];
-      }
-      checkField(kind, name, value, spec.signed);
-      out[name] = value;
-    }
-    return out;
-  }
-
-  function toDataView(target, byteOffset, byteLength, label) {
-    let view;
-    if (target instanceof DataView) {
-      view = target;
-    } else if (ArrayBuffer.isView(target)) {
-      view = new DataView(target.buffer, target.byteOffset, target.byteLength);
-    } else if (target instanceof ArrayBuffer) {
-      view = new DataView(target);
-    } else {
-      throw new TypeError(`${label} expects an ArrayBuffer, DataView, or typed array`);
-    }
-    assertNonNegativeInteger(byteOffset, 'byteOffset');
-    if (byteOffset + byteLength > view.byteLength) {
-      throw new RangeError(
-        `${label}: ${byteLength} bytes at offset ${byteOffset} exceed target of ${view.byteLength} bytes`
-      );
-    }
-    return view;
-  }
-
-  /**
-   * Encode one record of `kind` into `target` at `byteOffset` (little-endian).
-   *
-   * @param {string} kind One of INDIRECT_KIND.
-   * @param {object} record
-   * @param {ArrayBuffer|DataView|ArrayBufferView} target
-   * @param {number} [byteOffset=0]
-   * @returns {number} Bytes written.
-   */
-  function encodeRecord(kind, record, target, byteOffset = 0) {
-    const layout = layoutFor(kind);
-    const values = normalizeRecord(kind, record);
-    const view = toDataView(target, byteOffset, layout.byteSize, `encode ${kind}`);
-    for (const [name, spec] of Object.entries(layout.fields)) {
-      if (spec.signed) {
-        view.setInt32(byteOffset + spec.offset, values[name], true);
-      } else {
-        view.setUint32(byteOffset + spec.offset, values[name], true);
-      }
-    }
-    return layout.byteSize;
-  }
-
-  /**
-   * Decode one record of `kind` from `source` at `byteOffset`.
-   *
-   * @param {string} kind One of INDIRECT_KIND.
-   * @param {ArrayBuffer|DataView|ArrayBufferView} source
-   * @param {number} [byteOffset=0]
-   * @returns {object}
-   */
-  function decodeRecord(kind, source, byteOffset = 0) {
-    const layout = layoutFor(kind);
-    const view = toDataView(source, byteOffset, layout.byteSize, `decode ${kind}`);
-    const out = {};
-    for (const [name, spec] of Object.entries(layout.fields)) {
-      out[name] = spec.signed
-        ? view.getInt32(byteOffset + spec.offset, true)
-        : view.getUint32(byteOffset + spec.offset, true);
-    }
-    return out;
-  }
-
-  /**
-   * Encode a `drawIndirect` record (16 bytes) into a new Uint8Array.
-   *
-   * @param {{vertexCount:number, instanceCount:number, firstVertex?:number, firstInstance?:number}} record
-   * @returns {Uint8Array}
-   */
-  function encodeDrawIndirect(record) {
-    const bytes = new Uint8Array(DRAW_INDIRECT_BYTES);
-    encodeRecord(INDIRECT_KIND.DRAW, record, bytes);
-    return bytes;
-  }
-
-  /**
-   * Encode a `drawIndexedIndirect` record (20 bytes, i32 baseVertex) into a new Uint8Array.
-   *
-   * @param {{indexCount:number, instanceCount:number, firstIndex?:number, baseVertex?:number, firstInstance?:number}} record
-   * @returns {Uint8Array}
-   */
-  function encodeDrawIndexedIndirect(record) {
-    const bytes = new Uint8Array(DRAW_INDEXED_INDIRECT_BYTES);
-    encodeRecord(INDIRECT_KIND.DRAW_INDEXED, record, bytes);
-    return bytes;
-  }
-
-  /**
-   * Encode a `dispatchWorkgroupsIndirect` record (12 bytes) into a new Uint8Array.
-   *
-   * @param {{x:number, y:number, z:number}} record
-   * @returns {Uint8Array}
-   */
-  function encodeDispatchIndirect(record) {
-    const bytes = new Uint8Array(DISPATCH_INDIRECT_BYTES);
-    encodeRecord(INDIRECT_KIND.DISPATCH, record, bytes);
-    return bytes;
-  }
-
-  /**
-   * Decode a 16-byte drawIndirect record.
-   * @param {ArrayBuffer|DataView|ArrayBufferView} source
-   * @param {number} [byteOffset=0]
-   * @returns {object}
-   */
-  function decodeDrawIndirect(source, byteOffset = 0) {
-    return decodeRecord(INDIRECT_KIND.DRAW, source, byteOffset);
-  }
-
-  /**
-   * Decode a 20-byte drawIndexedIndirect record.
-   * @param {ArrayBuffer|DataView|ArrayBufferView} source
-   * @param {number} [byteOffset=0]
-   * @returns {object}
-   */
-  function decodeDrawIndexedIndirect(source, byteOffset = 0) {
-    return decodeRecord(INDIRECT_KIND.DRAW_INDEXED, source, byteOffset);
-  }
-
-  /**
-   * Decode a 12-byte dispatchWorkgroupsIndirect record.
-   * @param {ArrayBuffer|DataView|ArrayBufferView} source
-   * @param {number} [byteOffset=0]
-   * @returns {object}
-   */
-  function decodeDispatchIndirect(source, byteOffset = 0) {
-    return decodeRecord(INDIRECT_KIND.DISPATCH, source, byteOffset);
-  }
-
-  /**
-   * Encode N records of `kind` at `stride` bytes apart.
-   *
-   * `firstInstance != 0` requires the `indirect-first-instance` feature. By default this
-   * throws IndirectDrawError('FIRST_INSTANCE_UNSUPPORTED') naming the record index; with
-   * `patchFirstInstance: true` the field is written as 0 and the index is reported instead.
-   *
-   * @param {string} kind One of INDIRECT_KIND.
-   * @param {object[]} records
-   * @param {object} [options]
-   * @param {number} [options.stride] Byte distance between records (>= record size, multiple of 4).
-   * @param {boolean} [options.indirectFirstInstance=false] Device has `indirect-first-instance`.
-   * @param {boolean} [options.patchFirstInstance=false] Patch firstInstance to 0 instead of throwing.
-   * @param {Uint8Array} [options.out] Destination; allocated when omitted.
-   * @param {number} [options.outOffset=0] Byte offset into `out`.
-   * @param {number} [options.maxIndirectBatchCount=4096] Maximum records allowed per batch.
-   * @param {boolean} [options.clampBatch=false] Clamp oversized batches instead of throwing.
-   * @returns {{bytes: Uint8Array, stride: number, patched: number[]}} `patched` lists record indices.
-   */
-  function encodeBatch(kind, records, options = {}) {
-    const layout = layoutFor(kind);
-    if (!Array.isArray(records)) {
-      throw new TypeError('records must be an array');
-    }
-    const stride = options.stride === undefined ? layout.byteSize : options.stride;
-    if (!Number.isInteger(stride) || stride < layout.byteSize || stride % INDIRECT_OFFSET_ALIGNMENT !== 0) {
-      recordBoundsRejection(null);
-      throw new RangeError(
-        `stride must be a multiple of 4 and >= ${layout.byteSize} for ${kind}, got ${stride}`
-      );
-    }
-    const outOffset = options.outOffset || 0;
-    if (!Number.isInteger(outOffset) || outOffset < 0) {
-      recordBoundsRejection(null);
-      throw new RangeError(`outOffset must be a non-negative integer, got ${outOffset}`);
-    }
-    const batch = resolveBatchCount(records.length, options, null);
-    if (batch.count === 0) {
-      recordStat('zeroBatchSkips');
-      const bytes = options.out || new Uint8Array(0);
-      if (!(bytes instanceof Uint8Array)) {
-        throw new TypeError('out must be a Uint8Array');
-      }
-      return { bytes, stride, patched: [] };
-    }
-    const total = stride * (batch.count - 1) + layout.byteSize;
-    const bytes = options.out || new Uint8Array(total);
-    if (!(bytes instanceof Uint8Array)) {
-      throw new TypeError('out must be a Uint8Array');
-    }
-    if (!Number.isSafeInteger(outOffset + total) || outOffset + total > bytes.byteLength) {
-      recordBoundsRejection(null);
-      throw new RangeError(
-        `encodeBatch ${kind}: ${total} bytes at offset ${outOffset} exceed target of ${bytes.byteLength} bytes`
-      );
-    }
-    const patched = [];
-    for (let i = 0; i < batch.count; i += 1) {
-      let rec = records[i];
-      if ('firstInstance' in layout.fields) {
-        const normalized = normalizeRecord(kind, rec);
-        if (normalized.firstInstance !== 0 && !options.indirectFirstInstance) {
-          if (!options.patchFirstInstance) {
-            throw new IndirectDrawError(
-              'FIRST_INSTANCE_UNSUPPORTED',
-              `record ${i}: firstInstance=${normalized.firstInstance} requires the ` +
-                `'indirect-first-instance' feature`
-            );
-          }
-          rec = { ...normalized, firstInstance: 0 };
-          patched.push(i);
+    if (typeof importScripts === 'function') {
+      try {
+        importScripts(relPath);
+        if (typeof globalThis !== 'undefined' && globalThis[globalKey]) {
+          return globalThis[globalKey];
         }
+        if (root && root[globalKey]) {
+          return root[globalKey];
+        }
+      } catch (_err) {
+        // Optional sibling worker script unavailable in isolated environments.
       }
-      encodeRecord(kind, rec, bytes, outOffset + i * stride);
     }
-    return { bytes, stride, patched };
-  }
-
-  // Fast-path validation status codes (zero allocation on hot paths).
-  const RANGE_OK = 0;
-  const RANGE_INVALID_OFFSET = 1;
-  const RANGE_INVALID_RECORD_SIZE = 2;
-  const RANGE_NOT_INDIRECT = 3;
-  const RANGE_DESTROYED_BUFFER = 4;
-  const RANGE_MISALIGNED_OFFSET = 5;
-  const RANGE_INVALID_OPT_BUFFER_SIZE = 6;
-  const RANGE_INVALID_BUFFER_SIZE = 7;
-  const RANGE_OUT_OF_BOUNDS = 8;
-
-  const RANGE_CODE_TO_REASON = Object.freeze([
-    null,
-    'INVALID_OFFSET',
-    'INVALID_RECORD_SIZE',
-    'NOT_INDIRECT',
-    'DESTROYED_BUFFER',
-    'MISALIGNED_OFFSET',
-    'OUT_OF_BOUNDS',
-    'OUT_OF_BOUNDS',
-    'OUT_OF_BOUNDS',
-  ]);
-
-  function isNonNegSafeIntFast(value) {
-    if (typeof value !== 'number') {
-      return false;
-    }
-    if (value >= 0 && value <= 0x7fffffff) {
-      return (value | 0) === value;
-    }
-    return value > 0x7fffffff && Number.isSafeInteger(value);
-  }
-
-  function isPosSafeIntFast(value) {
-    if (typeof value !== 'number') {
-      return false;
-    }
-    if (value >= 1 && value <= 0x7fffffff) {
-      return (value | 0) === value;
-    }
-    return value > 0x7fffffff && Number.isSafeInteger(value);
-  }
-
-  function isAligned4Fast(value) {
-    return value <= 0x7fffffff ? (value & 3) === 0 : value % INDIRECT_OFFSET_ALIGNMENT === 0;
-  }
-
-  /**
-   * Resolve effective known buffer byte size without allocating.
-   * Returns:
-   *  - `>= 0`: known effective byte size
-   *  - `-1`: unknown size (neither buffer.size nor explicitBufferSize set)
-   *  - `-2`: invalid explicitBufferSize
-   *  - `-3`: invalid buffer.size
-   */
-  function resolveEffectiveBufferSizeFast(buffer, explicitBufferSize) {
-    const hasOpt = explicitBufferSize !== undefined && explicitBufferSize !== null;
-    const hasBuf = Boolean(buffer && buffer.size !== undefined && buffer.size !== null);
-    if (hasOpt && !isNonNegSafeIntFast(explicitBufferSize)) {
-      return -2;
-    }
-    if (hasBuf && !isNonNegSafeIntFast(buffer.size)) {
-      return -3;
-    }
-    if (hasOpt && hasBuf) {
-      return buffer.size < explicitBufferSize ? buffer.size : explicitBufferSize;
-    }
-    if (hasOpt) {
-      return explicitBufferSize;
-    }
-    if (hasBuf) {
-      return buffer.size;
-    }
-    return -1;
-  }
-
-  /**
-   * Zero-allocation fast-path range validation for WebGPU indirect buffers.
-   * Checks offset type/non-negativity, recordSize, INDIRECT usage, destroyed state,
-   * 4-byte offset alignment, and buffer bounds whenever size is known.
-   *
-   * @returns {number} One of RANGE_* codes (`0` = valid).
-   */
-  function fastCheckIndirectRange(buffer, offset, recordSize, explicitBufferSize) {
-    if (!isNonNegSafeIntFast(offset)) {
-      return RANGE_INVALID_OFFSET;
-    }
-    if (!isPosSafeIntFast(recordSize)) {
-      return RANGE_INVALID_RECORD_SIZE;
-    }
-    if (!buffer || typeof buffer !== 'object') {
-      return RANGE_NOT_INDIRECT;
-    }
-    if (buffer.destroyed === true) {
-      return RANGE_DESTROYED_BUFFER;
-    }
-    if ((buffer.usage & BUFFER_USAGE.INDIRECT) === 0) {
-      return RANGE_NOT_INDIRECT;
-    }
-    if (!isAligned4Fast(offset)) {
-      return RANGE_MISALIGNED_OFFSET;
-    }
-    const effectiveSize = resolveEffectiveBufferSizeFast(buffer, explicitBufferSize);
-    if (effectiveSize === -2) {
-      return RANGE_INVALID_OPT_BUFFER_SIZE;
-    }
-    if (effectiveSize === -3) {
-      return RANGE_INVALID_BUFFER_SIZE;
-    }
-    if (effectiveSize >= 0) {
-      const end = offset + recordSize;
-      if (end > effectiveSize || (end > 0x7fffffff && !Number.isSafeInteger(end))) {
-        return RANGE_OUT_OF_BOUNDS;
+    if (typeof require === 'function') {
+      try {
+        const mod = require(relPath);
+        if (mod) return mod;
+      } catch (_err) {
+        // Optional sibling module unavailable in isolated environments.
       }
-    } else if (offset + recordSize > 0x7fffffff && !Number.isSafeInteger(offset + recordSize)) {
-      return RANGE_OUT_OF_BOUNDS;
-    }
-    return RANGE_OK;
-  }
-
-  function throwForRangeCode(code, buffer, offset, recordSize, explicitBufferSize) {
-    if (code === RANGE_INVALID_OFFSET) {
-      throw new RangeError(`indirectOffset must be a non-negative integer, got ${offset}`);
-    }
-    if (code === RANGE_INVALID_RECORD_SIZE) {
-      throw new RangeError(`recordSize must be a positive integer, got ${recordSize}`);
-    }
-    if (code === RANGE_DESTROYED_BUFFER) {
-      throw new IndirectDrawError('DESTROYED_BUFFER', 'indirect buffer is destroyed');
-    }
-    if (code === RANGE_NOT_INDIRECT) {
-      throw new IndirectDrawError('NOT_INDIRECT', 'indirect buffer lacks INDIRECT usage');
-    }
-    if (code === RANGE_MISALIGNED_OFFSET) {
-      throw new IndirectDrawError(
-        'MISALIGNED_OFFSET',
-        `indirectOffset ${offset} is not a multiple of ${INDIRECT_OFFSET_ALIGNMENT}`
-      );
-    }
-    if (code === RANGE_INVALID_OPT_BUFFER_SIZE) {
-      throw new IndirectDrawError(
-        'OUT_OF_BOUNDS',
-        `bufferSize must be a non-negative integer, got ${explicitBufferSize}`
-      );
-    }
-    if (code === RANGE_INVALID_BUFFER_SIZE) {
-      throw new IndirectDrawError(
-        'OUT_OF_BOUNDS',
-        `buffer.size must be a non-negative integer, got ${buffer && buffer.size}`
-      );
-    }
-    const effectiveSize = resolveEffectiveBufferSizeFast(buffer, explicitBufferSize);
-    throw new IndirectDrawError(
-      'OUT_OF_BOUNDS',
-      `indirect record at ${offset}+${recordSize} exceeds buffer size ${effectiveSize >= 0 ? effectiveSize : 'MAX_SAFE_INTEGER'}`
-    );
-  }
-
-  /**
-   * Non-throwing, zero-allocation fast-path predicate checking whether an indirect
-   * buffer range satisfies WebGPU alignment, usage, liveness, and bounds rules.
-   *
-   * @param {{usage:number, size?:number, destroyed?:boolean}} buffer
-   * @param {number} offset
-   * @param {number} recordSize
-   * @param {object} [options]
-   * @param {number} [options.bufferSize]
-   * @returns {boolean}
-   */
-  function isValidIndirectRange(buffer, offset, recordSize, options) {
-    const explicitSize = options !== undefined && options !== null ? options.bufferSize : undefined;
-    return fastCheckIndirectRange(buffer, offset, recordSize, explicitSize) === RANGE_OK;
-  }
-
-  function resolveOutTarget(options, out) {
-    if (out !== undefined && out !== null && typeof out === 'object') {
-      return out;
-    }
-    if (
-      options !== undefined &&
-      options !== null &&
-      typeof options === 'object' &&
-      options.out !== undefined &&
-      options.out !== null &&
-      typeof options.out === 'object'
-    ) {
-      return options.out;
     }
     return null;
   }
 
-  /**
-   * Non-throwing range validation returning structured status without mutating telemetry.
-   * Supports an optional pre-allocated `out` scratch object (via `options.out` or 5th arg)
-   * to avoid per-draw allocations on hot paths.
-   *
-   * @param {{usage:number, size?:number, destroyed?:boolean}} buffer
-   * @param {number} offset
-   * @param {number} recordSize
-   * @param {object} [options]
-   * @param {number} [options.bufferSize]
-   * @param {object} [options.out]
-   * @param {object} [out]
-   * @returns {{ok:boolean, code:string|null, offset:number, recordSize:number, bufferSize:number|null}}
-   */
-  function checkIndirectRange(buffer, offset, recordSize, options, out) {
-    const explicitSize = options !== undefined && options !== null ? options.bufferSize : undefined;
-    const status = fastCheckIndirectRange(buffer, offset, recordSize, explicitSize);
-    const effectiveSize = resolveEffectiveBufferSizeFast(buffer, explicitSize);
-    const outTarget = resolveOutTarget(options, out);
-    const ok = status === RANGE_OK;
-    const code = RANGE_CODE_TO_REASON[status];
-    const bufferSize = effectiveSize >= 0 ? effectiveSize : null;
-    if (outTarget !== null) {
-      outTarget.ok = ok;
-      outTarget.code = code;
-      outTarget.offset = offset;
-      outTarget.recordSize = recordSize;
-      outTarget.bufferSize = bufferSize;
-      return outTarget;
+  function bindExtractedFn(mod, globalKey, fnName) {
+    if (mod && typeof mod[fnName] === 'function') {
+      return mod[fnName];
     }
-    return {
-      ok,
-      code,
-      offset,
-      recordSize,
-      bufferSize,
+    return function deferredExtractedHelper() {
+      const live =
+        (typeof globalThis !== 'undefined' && globalThis[globalKey]) ||
+        (root && root[globalKey]) ||
+        null;
+      if (live && typeof live[fnName] === 'function') {
+        return live[fnName].apply(live, arguments);
+      }
+      throw new Error(`${globalKey}.${fnName} is unavailable; load sibling worker helper scripts`);
     };
   }
 
-  /**
-   * Return true when a CPU-side indirect record encodes zero primitives or zero workgroups
-   * and can be safely elided without issuing a WebGPU pass call.
-   *
-   * @param {string} kind One of INDIRECT_KIND ('draw' | 'drawIndexed' | 'dispatch').
-   * @param {object} record
-   * @returns {boolean}
-   */
-  function isZeroCountRecord(kind, record) {
-    layoutFor(kind);
-    if (!record || typeof record !== 'object') {
-      return false;
+  function bindExtractedClass(mod, globalKey, className) {
+    if (mod && typeof mod[className] === 'function') {
+      return mod[className];
     }
-    if (kind === INDIRECT_KIND.DRAW) {
-      return record.vertexCount === 0 || record.instanceCount === 0;
-    }
-    if (kind === INDIRECT_KIND.DRAW_INDEXED) {
-      return record.indexCount === 0 || record.instanceCount === 0;
-    }
-    return record.x === 0 || record.y === 0 || record.z === 0;
-  }
-
-  function prepareShadowSource(source) {
-    if (source === undefined || source === null) {
-      return null;
-    }
-    if (
-      source instanceof Uint8Array ||
-      source instanceof Uint32Array ||
-      source instanceof Int32Array ||
-      source instanceof DataView
-    ) {
-      return source;
-    }
-    if (ArrayBuffer.isView(source)) {
-      return new DataView(source.buffer, source.byteOffset, source.byteLength);
-    }
-    if (source instanceof ArrayBuffer) {
-      return new DataView(source);
-    }
-    return null;
-  }
-
-  /**
-   * Zero-allocation zero-count check against a CPU shadow buffer at `byteOffset`.
-   * Checks uint32 == 0 directly on Uint8Array / Uint32Array / Int32Array / DataView
-   * without allocating temporary DataView wrappers.
-   */
-  function isZeroCountShadowAt(kind, source, byteOffset) {
-    if (source === null || source === undefined) {
-      return false;
-    }
-    const layout = LAYOUTS[kind];
-    if (!layout || byteOffset < 0) {
-      return false;
-    }
-    const recordSize = layout.byteSize;
-    if (source instanceof Uint8Array) {
-      if (byteOffset + recordSize > source.byteLength) {
-        return false;
-      }
-      if ((source[byteOffset] | source[byteOffset + 1] | source[byteOffset + 2] | source[byteOffset + 3]) === 0) {
-        return true;
-      }
-      if ((source[byteOffset + 4] | source[byteOffset + 5] | source[byteOffset + 6] | source[byteOffset + 7]) === 0) {
-        return true;
-      }
-      if (kind === INDIRECT_KIND.DISPATCH) {
-        return (
-          (source[byteOffset + 8] | source[byteOffset + 9] | source[byteOffset + 10] | source[byteOffset + 11]) === 0
-        );
-      }
-      return false;
-    }
-    if (source instanceof Uint32Array || source instanceof Int32Array) {
-      if (byteOffset + recordSize > source.byteLength) {
-        return false;
-      }
-      if (isAligned4Fast(byteOffset)) {
-        const idx = byteOffset <= 0x7fffffff ? byteOffset >>> 2 : byteOffset / 4;
-        if (source[idx] === 0 || source[idx + 1] === 0) {
-          return true;
+    return class DeferredExtractedClass {
+      constructor() {
+        const live =
+          (typeof globalThis !== 'undefined' && globalThis[globalKey]) ||
+          (root && root[globalKey]) ||
+          null;
+        if (live && typeof live[className] === 'function') {
+          return Reflect.construct(live[className], arguments, new.target === DeferredExtractedClass ? live[className] : new.target);
         }
-        return kind === INDIRECT_KIND.DISPATCH && source[idx + 2] === 0;
+        throw new Error(`${globalKey}.${className} is unavailable; load sibling worker helper scripts`);
       }
-    }
-    const view = source instanceof DataView ? source : prepareShadowSource(source);
-    if (!view || byteOffset + recordSize > view.byteLength) {
-      return false;
-    }
-    if (kind === INDIRECT_KIND.DRAW || kind === INDIRECT_KIND.DRAW_INDEXED) {
-      return view.getUint32(byteOffset, true) === 0 || view.getUint32(byteOffset + 4, true) === 0;
-    }
-    return (
-      view.getUint32(byteOffset, true) === 0 ||
-      view.getUint32(byteOffset + 4, true) === 0 ||
-      view.getUint32(byteOffset + 8, true) === 0
-    );
+    };
   }
 
-  function hasZeroCountOption(kind, options) {
-    if (!options || typeof options !== 'object') {
-      return false;
-    }
-    if (options.drawCount === 0) {
-      return true;
-    }
-    const rec = options.record !== undefined ? options.record : options.args;
-    if (rec && typeof rec === 'object' && isZeroCountRecord(kind, rec)) {
-      return true;
-    }
-    if (kind === INDIRECT_KIND.DRAW) {
-      if (options.vertexCount === 0 || options.instanceCount === 0) {
-        return true;
-      }
-    } else if (kind === INDIRECT_KIND.DRAW_INDEXED) {
-      if (options.indexCount === 0 || options.instanceCount === 0) {
-        return true;
-      }
-    } else if (kind === INDIRECT_KIND.DISPATCH) {
-      if (options.x === 0 || options.y === 0 || options.z === 0) {
-        return true;
-      }
-    }
-    return false;
-  }
+  const commandCodec = resolveSiblingModule('PlayGta6IndirectCommandCodec', './indirect_command_codec.js');
+  const clampShaders = resolveSiblingModule('PlayGta6IndirectClampShaders', './indirect_clamp_shaders.js');
 
-  function writeValidationResult(
-    target,
-    ok,
-    code,
-    kind,
-    offset,
-    recordSize,
-    requiredStrideBytes,
-    bufferSize,
-    zeroCount
+  if (
+    commandCodec &&
+    commandCodec._telemetry &&
+    clampShaders &&
+    typeof clampShaders._attachTelemetry === 'function'
   ) {
-    if (target !== null) {
-      target.ok = ok;
-      target.valid = ok;
-      target.code = code;
-      target.reason = code;
-      target.kind = kind;
-      target.offset = offset;
-      target.recordSize = recordSize;
-      target.requiredStrideBytes = requiredStrideBytes;
-      target.bufferSize = bufferSize;
-      target.zeroCount = zeroCount;
-      return target;
-    }
-    return {
-      ok,
-      valid: ok,
-      code,
-      reason: code,
-      kind,
-      offset,
-      recordSize,
-      requiredStrideBytes,
-      bufferSize,
-      zeroCount,
-    };
+    clampShaders._attachTelemetry(commandCodec._telemetry);
   }
 
-  /**
-   * Non-throwing strict validation for an indirect argument buffer draw/dispatch:
-   * checks `offset >= 0`, `offset % 4 === 0`, `INDIRECT` usage, liveness, and
-   * `offset + requiredStrideBytes <= bufferSize` (16B drawIndirect, 20B drawIndexedIndirect,
-   * 12B dispatchWorkgroupsIndirect), plus zero-count detection. Does not mutate telemetry.
-   * Supports an optional pre-allocated `out` scratch result object (via `options.out` or 5th arg)
-   * for zero-allocation hot-path validation.
-   *
-   * @param {string} kind One of INDIRECT_KIND ('draw' | 'drawIndexed' | 'dispatch').
-   * @param {{usage:number, size?:number, destroyed?:boolean}} buffer
-   * @param {number} [offset=0]
-   * @param {object} [options]
-   * @param {number} [options.bufferSize]
-   * @param {number} [options.stride]
-   * @param {number} [options.requiredStrideBytes]
-   * @param {number} [options.count]
-   * @param {object} [options.record]
-   * @param {object} [options.args]
-   * @param {ArrayBuffer|DataView|ArrayBufferView} [options.shadowData]
-   * @param {object} [options.out]
-   * @param {object} [out]
-   * @returns {{
-   *   ok: boolean,
-   *   valid: boolean,
-   *   code: string | null,
-   *   reason: string | null,
-   *   kind: string,
-   *   offset: number,
-   *   recordSize: number,
-   *   requiredStrideBytes: number,
-   *   bufferSize: number | null,
-   *   zeroCount: boolean
-   * }}
-   */
-  function validateIndirectBufferArgs(kind, buffer, offset = 0, options, out) {
-    const layout = LAYOUTS[kind];
-    const hasOpts = options !== undefined && options !== null && typeof options === 'object';
-    const outTarget = resolveOutTarget(options, out);
-    const explicitSize = hasOpts ? options.bufferSize : undefined;
-    const effectiveSize = resolveEffectiveBufferSizeFast(buffer, explicitSize);
-    const knownBufferSize = effectiveSize >= 0 ? effectiveSize : null;
+  const U32_MAX = commandCodec ? commandCodec.U32_MAX : 0xffffffff;
+  const INDIRECT_OFFSET_ALIGNMENT = commandCodec ? commandCodec.INDIRECT_OFFSET_ALIGNMENT : 4;
+  const DEFAULT_MAX_COMPUTE_WORKGROUPS_PER_DIMENSION = commandCodec
+    ? commandCodec.DEFAULT_MAX_COMPUTE_WORKGROUPS_PER_DIMENSION
+    : 65535;
+  const DEFAULT_MAX_INDIRECT_BATCH_COUNT = commandCodec
+    ? commandCodec.DEFAULT_MAX_INDIRECT_BATCH_COUNT
+    : 4096;
+  const DEFAULT_CLAMP_WORKGROUP_SIZE = clampShaders ? clampShaders.DEFAULT_CLAMP_WORKGROUP_SIZE : 64;
+  const CLAMP_PARAMS_UNIFORM_BYTES = clampShaders ? clampShaders.CLAMP_PARAMS_UNIFORM_BYTES : 48;
+  const CLAMP_PARAMS_SLOT_STRIDE = clampShaders ? clampShaders.CLAMP_PARAMS_SLOT_STRIDE : 256;
+  const DISPATCH_MESH_CLAMP_OUTPUT_BYTES = clampShaders
+    ? clampShaders.DISPATCH_MESH_CLAMP_OUTPUT_BYTES
+    : 28;
+  const MAX_DIRTY_RANGE_POOL_SIZE = 64;
 
-    if (!layout) {
-      return writeValidationResult(
-        outTarget,
-        false,
-        'UNKNOWN_KIND',
-        kind,
-        offset,
-        0,
-        0,
-        knownBufferSize,
-        false
-      );
-    }
-
-    const recordSize = layout.byteSize;
-    const requiredStrideBytes =
-      hasOpts && options.requiredStrideBytes !== undefined
-        ? options.requiredStrideBytes
-        : hasOpts && options.stride !== undefined
-          ? options.stride
-          : recordSize;
-
-    if (
-      !isPosSafeIntFast(requiredStrideBytes) ||
-      requiredStrideBytes < recordSize ||
-      !isAligned4Fast(requiredStrideBytes)
-    ) {
-      return writeValidationResult(
-        outTarget,
-        false,
-        'INVALID_STRIDE',
-        kind,
-        offset,
-        recordSize,
-        isPosSafeIntFast(requiredStrideBytes) ? requiredStrideBytes : 0,
-        knownBufferSize,
-        false
-      );
-    }
-
-    if (hasOpts && options.count === 0) {
-      if (!isNonNegSafeIntFast(offset)) {
-        return writeValidationResult(
-          outTarget,
-          false,
-          'INVALID_OFFSET',
-          kind,
-          offset,
-          recordSize,
-          requiredStrideBytes,
-          knownBufferSize,
-          true
-        );
-      }
-      if (!isAligned4Fast(offset)) {
-        return writeValidationResult(
-          outTarget,
-          false,
-          'MISALIGNED_OFFSET',
-          kind,
-          offset,
-          recordSize,
-          requiredStrideBytes,
-          knownBufferSize,
-          true
-        );
-      }
-      return writeValidationResult(
-        outTarget,
-        true,
-        'ZERO_COUNT',
-        kind,
-        offset,
-        recordSize,
-        requiredStrideBytes,
-        knownBufferSize,
-        true
-      );
-    }
-
-    const status = fastCheckIndirectRange(buffer, offset, requiredStrideBytes, explicitSize);
-    if (status !== RANGE_OK) {
-      return writeValidationResult(
-        outTarget,
-        false,
-        RANGE_CODE_TO_REASON[status],
-        kind,
-        offset,
-        recordSize,
-        requiredStrideBytes,
-        knownBufferSize,
-        false
-      );
-    }
-
-    const zeroCount =
-      hasOpts &&
-      options.elideZeroCount !== false &&
-      (hasZeroCountOption(kind, options) || isZeroCountShadowAt(kind, options.shadowData, offset));
-
-    return writeValidationResult(
-      outTarget,
-      true,
-      zeroCount ? 'ZERO_COUNT' : null,
-      kind,
-      offset,
-      recordSize,
-      requiredStrideBytes,
-      knownBufferSize,
-      zeroCount
-    );
-  }
-
-  /**
-   * Hot-path zero-allocation indirect draw/indexed-draw argument validator.
-   * Accepts either `(kind, buffer, offset, options, out)` or `(buffer, offset, optionsOrIndexed, out)`.
-   * Preserves 100% of W269 bounds/alignment/liveness/zero-count checks without mutating telemetry.
-   * When `out` (or `options.out`) is provided, populates and returns `out` with zero heap allocations.
-   */
-  function validateIndirectDrawArgs(kindOrBuffer, bufferOrOffset, offsetOrOptions, optionsOrOut, outArg) {
-    if (typeof kindOrBuffer === 'string') {
-      return validateIndirectBufferArgs(
-        kindOrBuffer,
-        bufferOrOffset,
-        offsetOrOptions === undefined ? 0 : offsetOrOptions,
-        optionsOrOut,
-        outArg
-      );
-    }
-    const buffer = kindOrBuffer;
-    const offset = bufferOrOffset === undefined ? 0 : bufferOrOffset;
-    if (typeof offsetOrOptions === 'boolean') {
-      return validateIndirectBufferArgs(
-        offsetOrOptions ? INDIRECT_KIND.DRAW_INDEXED : INDIRECT_KIND.DRAW,
-        buffer,
-        offset,
-        undefined,
-        optionsOrOut
-      );
-    }
-    const options = offsetOrOptions;
-    const kind =
-      options !== undefined && options !== null && typeof options === 'object'
-        ? options.kind !== undefined
-          ? options.kind
-          : options.indexed
-            ? INDIRECT_KIND.DRAW_INDEXED
-            : INDIRECT_KIND.DRAW
-        : INDIRECT_KIND.DRAW;
-    return validateIndirectBufferArgs(kind, buffer, offset, options, optionsOrOut);
-  }
-
-  function maxRecordsFittingBuffer(bufferSize, firstOffset, stride, recordSize) {
-    if (firstOffset < 0 || firstOffset >= bufferSize) {
-      return 0;
-    }
-    const remaining = bufferSize - firstOffset;
-    if (remaining < recordSize) {
-      return 0;
-    }
-    return 1 + Math.floor((remaining - recordSize) / stride);
-  }
-
-  function resolveBatchCount(requestedCount, options, statsTarget) {
-    if (!isNonNegSafeIntFast(requestedCount)) {
-      recordBoundsRejection(statsTarget);
-      throw new RangeError(`count must be a non-negative integer, got ${requestedCount}`);
-    }
-    const maxIndirectBatchCount =
-      options && options.maxIndirectBatchCount !== undefined
-        ? options.maxIndirectBatchCount
-        : DEFAULT_MAX_INDIRECT_BATCH_COUNT;
-    assertPositiveInteger(maxIndirectBatchCount, 'maxIndirectBatchCount');
-    if (requestedCount === 0) {
-      return { count: 0, requestedCount: 0, clamped: false, maxIndirectBatchCount };
-    }
-    if (requestedCount > maxIndirectBatchCount) {
-      if (options && options.clampBatch) {
-        recordBatchClamped(statsTarget);
-        return {
-          count: maxIndirectBatchCount,
-          requestedCount,
-          clamped: true,
-          maxIndirectBatchCount,
-        };
-      }
-      recordBatchLimitRejected(statsTarget);
-      throw new IndirectDrawError(
-        'BATCH_LIMIT_EXCEEDED',
-        `indirect batch count ${requestedCount} exceeds maxIndirectBatchCount ${maxIndirectBatchCount}`
-      );
-    }
-    return { count: requestedCount, requestedCount, clamped: false, maxIndirectBatchCount };
-  }
-
-  /**
-   * Validate an indirect buffer range as WebGPU does for draw/dispatch indirect calls:
-   * INDIRECT usage, non-destroyed, offset multiple of 4, and offset + recordSize <= bufferSize
-   * whenever `buffer.size` or `options.bufferSize` is known.
-   *
-   * @param {{usage:number, size?:number, destroyed?:boolean}} buffer A GPUBuffer (or fake with usage/size).
-   * @param {number} offset
-   * @param {number} recordSize
-   * @param {object} [options]
-   * @param {number} [options.bufferSize] Optional explicit buffer byte length.
-   * @throws {IndirectDrawError} With code NOT_INDIRECT, DESTROYED_BUFFER, MISALIGNED_OFFSET or OUT_OF_BOUNDS.
-   */
-  function validateIndirectRange(buffer, offset, recordSize, options) {
-    const explicitSize = options !== undefined && options !== null ? options.bufferSize : undefined;
-    const status = fastCheckIndirectRange(buffer, offset, recordSize, explicitSize);
-    if (status === RANGE_OK) {
-      return;
-    }
-    const statsTarget = options !== undefined && options !== null ? options._statsTarget || null : null;
-    recordRangeRejection(status, statsTarget, 1);
-    throwForRangeCode(status, buffer, offset, recordSize, explicitSize);
-  }
-
-  /**
-   * Compute a non-throwing, validated/clamped stepping plan for a D3D12 `ExecuteIndirect`
-   * style indirect draw/dispatch batch (`count >= 1`, arbitrary 4-byte-aligned `stride >= recordSize`).
-   * Does not issue GPU commands or mutate telemetry.
-   *
-   * @param {{usage:number, size?:number, destroyed?:boolean}} buffer
-   * @param {object} options
-   * @param {string} [options.kind] INDIRECT_KIND ('draw' | 'drawIndexed' | 'dispatch').
-   * @param {boolean} [options.indexed=false] Used when neither `kind` nor `recordSize` is set.
-   * @param {number} [options.recordSize] Explicit record byte size (16 / 20 / 12).
-   * @param {number} [options.count=1] Requested command count.
-   * @param {number} [options.firstSlot=0]
-   * @param {number} [options.baseOffset=0]
-   * @param {number} [options.stride] Byte stride between commands (>= recordSize, multiple of 4).
-   * @param {number} [options.bufferSize] Optional explicit buffer byte length.
-   * @param {number} [options.maxIndirectBatchCount=4096]
-   * @param {boolean} [options.clampBatch=true] Clamp count to maxIndirectBatchCount.
-   * @param {boolean} [options.clampToBuffer=true] Clamp count to records fitting in bufferSize.
-   * @returns {{
-   *   valid: boolean,
-   *   reason: string | null,
-   *   requestedCount: number,
-   *   effectiveCount: number,
-   *   clamped: boolean,
-   *   clampedReason: string | null,
-   *   recordSize: number,
-   *   stride: number,
-   *   firstOffset: number,
-   *   lastOffset: number,
-   *   requiredBytes: number,
-   *   bufferSize: number | null
-   * }}
-   */
-  function computeIndirectBatchStepPlan(buffer, options) {
-    const opts = options && typeof options === 'object' ? options : {};
-    let recordSize;
-    if (opts.recordSize !== undefined) {
-      recordSize = opts.recordSize;
-    } else if (opts.kind !== undefined) {
-      const layout = LAYOUTS[opts.kind];
-      recordSize = layout ? layout.byteSize : -1;
-    } else {
-      recordSize = opts.indexed ? DRAW_INDEXED_INDIRECT_BYTES : DRAW_INDIRECT_BYTES;
-    }
-
-    const requestedCount = opts.count !== undefined ? opts.count : opts.maxCommandCount !== undefined ? opts.maxCommandCount : 1;
-    const firstSlot = opts.firstSlot === undefined ? 0 : opts.firstSlot;
-    const baseOffset = opts.baseOffset === undefined ? 0 : opts.baseOffset;
-    const stride = opts.stride === undefined ? recordSize : opts.stride;
-    const clampBatch = opts.clampBatch !== false;
-    const clampToBuffer = opts.clampToBuffer !== false;
-    const maxBatch =
-      opts.maxIndirectBatchCount === undefined
-        ? DEFAULT_MAX_INDIRECT_BATCH_COUNT
-        : opts.maxIndirectBatchCount;
-    const explicitSize = opts.bufferSize;
-    const effectiveSize = resolveEffectiveBufferSizeFast(buffer, explicitSize);
-    const knownBufferSize = effectiveSize >= 0 ? effectiveSize : null;
-
-    const fail = (reason) => ({
-      valid: false,
-      reason,
-      requestedCount: isNonNegSafeIntFast(requestedCount) ? requestedCount : 0,
-      effectiveCount: 0,
-      clamped: false,
-      clampedReason: null,
-      recordSize: isPosSafeIntFast(recordSize) ? recordSize : 0,
-      stride: isPosSafeIntFast(stride) ? stride : 0,
-      firstOffset: isNonNegSafeIntFast(baseOffset) ? baseOffset : 0,
-      lastOffset: 0,
-      requiredBytes: 0,
-      bufferSize: knownBufferSize,
-    });
-
-    if (!isPosSafeIntFast(recordSize)) {
-      return fail('INVALID_RECORD_SIZE');
-    }
-    if (!isNonNegSafeIntFast(firstSlot)) {
-      return fail('INVALID_OFFSET');
-    }
-    if (!isNonNegSafeIntFast(baseOffset)) {
-      return fail('INVALID_OFFSET');
-    }
-    if (!isPosSafeIntFast(stride) || stride < recordSize || !isAligned4Fast(stride)) {
-      return fail('INVALID_STRIDE');
-    }
-    if (!isPosSafeIntFast(maxBatch)) {
-      return fail('INVALID_BATCH_LIMIT');
-    }
-    if (!isNonNegSafeIntFast(requestedCount)) {
-      return fail('INVALID_COUNT');
-    }
-    if (!buffer || typeof buffer !== 'object') {
-      return fail('NOT_INDIRECT');
-    }
-    if (buffer.destroyed === true) {
-      return fail('DESTROYED_BUFFER');
-    }
-    if ((buffer.usage & BUFFER_USAGE.INDIRECT) === 0) {
-      return fail('NOT_INDIRECT');
-    }
-    if (effectiveSize === -2 || effectiveSize === -3) {
-      return fail('OUT_OF_BOUNDS');
-    }
-
-    const firstOffset = baseOffset + firstSlot * stride;
-    if (!isNonNegSafeIntFast(firstOffset)) {
-      return fail('OUT_OF_BOUNDS');
-    }
-    if (!isAligned4Fast(firstOffset)) {
-      return fail('MISALIGNED_OFFSET');
-    }
-
-    if (requestedCount === 0) {
-      return {
-        valid: true,
-        reason: null,
-        requestedCount: 0,
-        effectiveCount: 0,
-        clamped: false,
-        clampedReason: null,
-        recordSize,
-        stride,
-        firstOffset,
-        lastOffset: firstOffset,
-        requiredBytes: 0,
-        bufferSize: knownBufferSize,
-      };
-    }
-
-    let effectiveCount = requestedCount;
-    let clampedByBatch = false;
-    let clampedByBuffer = false;
-
-    if (effectiveCount > maxBatch) {
-      if (!clampBatch) {
-        return fail('BATCH_LIMIT_EXCEEDED');
-      }
-      effectiveCount = maxBatch;
-      clampedByBatch = true;
-    }
-
-    if (effectiveSize >= 0) {
-      const maxFit = maxRecordsFittingBuffer(effectiveSize, firstOffset, stride, recordSize);
-      if (effectiveCount > maxFit) {
-        if (!clampToBuffer || maxFit === 0) {
-          return fail('OUT_OF_BOUNDS');
-        }
-        effectiveCount = maxFit;
-        clampedByBuffer = true;
-      }
-    }
-
-    const requiredBytes = stride * (effectiveCount - 1) + recordSize;
-    const endByte = firstOffset + requiredBytes;
-    if (!Number.isSafeInteger(endByte) || (effectiveSize >= 0 && endByte > effectiveSize)) {
-      return fail('OUT_OF_BOUNDS');
-    }
-
-    const clamped = clampedByBatch || clampedByBuffer;
-    const clampedReason =
-      clampedByBatch && clampedByBuffer
-        ? 'CLAMPED_TO_BATCH_LIMIT_AND_BUFFER'
-        : clampedByBatch
-          ? 'CLAMPED_TO_BATCH_LIMIT'
-          : clampedByBuffer
-            ? 'CLAMPED_TO_BUFFER'
-            : null;
-
-    return {
-      valid: true,
-      reason: clampedReason,
-      requestedCount,
-      effectiveCount,
-      clamped,
-      clampedReason,
-      recordSize,
-      stride,
-      firstOffset,
-      lastOffset: firstOffset + (effectiveCount - 1) * stride,
-      requiredBytes,
-      bufferSize: knownBufferSize,
-    };
-  }
-
-  /**
-   * Validate an indirect batch's stride, offset alignment, buffer bounds, and
-   * `maxIndirectBatchCount` guardrail without issuing pass commands.
-   *
-   * @param {{usage:number, size?:number, destroyed?:boolean}} buffer Indirect buffer.
-   * @param {object} options
-   * @param {string} [options.kind] INDIRECT_KIND.
-   * @param {boolean} [options.indexed=false] Used when neither `kind` nor `recordSize` is set.
-   * @param {number} [options.recordSize] Explicit record byte size (16 / 20 / 12).
-   * @param {number} options.count Number of indirect records in the batch.
-   * @param {number} [options.firstSlot=0]
-   * @param {number} [options.baseOffset=0]
-   * @param {number} [options.stride] Bytes between slots (>= recordSize, multiple of 4).
-   * @param {number} [options.bufferSize] Optional explicit buffer byte length.
-   * @param {number} [options.maxIndirectBatchCount=4096]
-   * @param {boolean} [options.clampBatch=false] Clamp oversized batches instead of throwing.
-   * @returns {{count:number, requestedCount:number, clamped:boolean, recordSize:number, stride:number, firstOffset:number, requiredBytes:number}}
-   */
-  function validateIndirectBatch(buffer, options) {
-    if (!options || typeof options !== 'object') {
-      throw new TypeError('options must be an object');
-    }
-    const statsTarget = options._statsTarget || null;
-    const recordSize =
-      options.recordSize !== undefined
-        ? options.recordSize
-        : options.kind !== undefined
-          ? recordByteSize(options.kind)
-          : options.indexed
-            ? DRAW_INDEXED_INDIRECT_BYTES
-            : DRAW_INDIRECT_BYTES;
-    if (!isPosSafeIntFast(recordSize)) {
-      recordBoundsRejection(statsTarget);
-      throw new RangeError(`recordSize must be a positive integer, got ${recordSize}`);
-    }
-    const stride = options.stride === undefined ? recordSize : options.stride;
-    const firstSlot = options.firstSlot || 0;
-    const baseOffset = options.baseOffset || 0;
-    if (!isNonNegSafeIntFast(firstSlot)) {
-      recordBoundsRejection(statsTarget);
-      throw new RangeError(`firstSlot must be a non-negative integer, got ${firstSlot}`);
-    }
-    if (!isNonNegSafeIntFast(baseOffset)) {
-      recordBoundsRejection(statsTarget);
-      throw new RangeError(`baseOffset must be a non-negative integer, got ${baseOffset}`);
-    }
-    if (!isPosSafeIntFast(stride) || stride < recordSize || !isAligned4Fast(stride)) {
-      recordBoundsRejection(statsTarget);
-      throw new RangeError(`stride must be a multiple of 4 and >= ${recordSize}, got ${stride}`);
-    }
-    const batch = resolveBatchCount(options.count, options, statsTarget);
-    const firstOffset = baseOffset + firstSlot * stride;
-    if (batch.count === 0) {
-      return {
-        count: 0,
-        requestedCount: batch.requestedCount,
-        clamped: false,
-        recordSize,
-        stride,
-        firstOffset,
-        requiredBytes: 0,
-      };
-    }
-    const requiredBytes = stride * (batch.count - 1) + recordSize;
-    validateIndirectRange(buffer, firstOffset, requiredBytes, {
-      bufferSize: options.bufferSize,
-      _statsTarget: statsTarget,
-    });
-    return {
-      count: batch.count,
-      requestedCount: batch.requestedCount,
-      clamped: batch.clamped,
-      recordSize,
-      stride,
-      firstOffset,
-      requiredBytes,
-    };
-  }
-
-  /**
-   * Validate dispatch counts against `maxComputeWorkgroupsPerDimension`.
-   *
-   * @param {{x:number, y?:number, z?:number}} counts
-   * @param {number} [limit=65535] device.limits.maxComputeWorkgroupsPerDimension
-   * @returns {{x:number, y:number, z:number}}
-   * @throws {IndirectDrawError} With code DISPATCH_LIMIT.
-   */
-  function validateDispatchCounts(counts, limit = DEFAULT_MAX_COMPUTE_WORKGROUPS_PER_DIMENSION) {
-    assertPositiveInteger(limit, 'maxComputeWorkgroupsPerDimension');
-    const out = {
-      x: counts.x,
-      y: counts.y === undefined ? 1 : counts.y,
-      z: counts.z === undefined ? 1 : counts.z,
-    };
-    for (const axis of ['x', 'y', 'z']) {
-      checkField('dispatch', axis, out[axis], false);
-      if (out[axis] > limit) {
-        throw new IndirectDrawError(
-          'DISPATCH_LIMIT',
-          `dispatch ${axis}=${out[axis]} exceeds maxComputeWorkgroupsPerDimension ${limit}`
-        );
-      }
-    }
-    return out;
-  }
-
-  /**
-   * Plan the dispatches needed to cover `itemCount` items with `workgroupSize` items per
-   * workgroup. When the workgroup count exceeds `limit` the work is split into several 1D
-   * dispatches of at most `limit` workgroups. The shader must add `firstItem` (pass it in a
-   * uniform) to `global_invocation_id.x` to address its items.
-   *
-   * @param {number} itemCount
-   * @param {number} workgroupSize Items per workgroup (product of @workgroup_size).
-   * @param {number} [limit=65535] device.limits.maxComputeWorkgroupsPerDimension
-   * @returns {{x:number, y:number, z:number, firstWorkgroup:number, firstItem:number}[]}
-   *   Empty when `itemCount` is 0.
-   */
-  function planDispatches(itemCount, workgroupSize, limit = DEFAULT_MAX_COMPUTE_WORKGROUPS_PER_DIMENSION) {
-    assertNonNegativeInteger(itemCount, 'itemCount');
-    assertPositiveInteger(workgroupSize, 'workgroupSize');
-    assertPositiveInteger(limit, 'maxComputeWorkgroupsPerDimension');
-    const total = Math.ceil(itemCount / workgroupSize);
-    const plan = [];
-    for (let first = 0; first < total; first += limit) {
-      plan.push({
-        x: Math.min(limit, total - first),
-        y: 1,
-        z: 1,
-        firstWorkgroup: first,
-        firstItem: first * workgroupSize,
+  const BUFFER_USAGE = commandCodec
+    ? commandCodec.BUFFER_USAGE
+    : Object.freeze({
+        COPY_SRC: 0x0004,
+        COPY_DST: 0x0008,
+        UNIFORM: 0x0040,
+        STORAGE: 0x0080,
+        INDIRECT: 0x0100,
       });
-    }
-    return plan;
+
+  const INDIRECT_KIND = commandCodec
+    ? commandCodec.INDIRECT_KIND
+    : Object.freeze({
+        DRAW: 'draw',
+        DRAW_INDEXED: 'drawIndexed',
+        DISPATCH: 'dispatch',
+      });
+
+  const INDIRECT_CLAMP_KIND = clampShaders
+    ? clampShaders.INDIRECT_CLAMP_KIND
+    : Object.freeze({
+        DRAW: 'draw',
+        DRAW_INDEXED: 'drawIndexed',
+        DISPATCH: 'dispatch',
+        DISPATCH_MESH: 'dispatchMesh',
+      });
+
+  const DRAW_INDIRECT_LAYOUT = commandCodec ? commandCodec.DRAW_INDIRECT_LAYOUT : Object.freeze({ byteSize: 16, fields: Object.freeze({}) });
+  const DRAW_INDEXED_INDIRECT_LAYOUT = commandCodec
+    ? commandCodec.DRAW_INDEXED_INDIRECT_LAYOUT
+    : Object.freeze({ byteSize: 20, fields: Object.freeze({}) });
+  const DISPATCH_INDIRECT_LAYOUT = commandCodec
+    ? commandCodec.DISPATCH_INDIRECT_LAYOUT
+    : Object.freeze({ byteSize: 12, fields: Object.freeze({}) });
+  const LAYOUTS = commandCodec
+    ? commandCodec.LAYOUTS
+    : Object.freeze({
+        [INDIRECT_KIND.DRAW]: DRAW_INDIRECT_LAYOUT,
+        [INDIRECT_KIND.DRAW_INDEXED]: DRAW_INDEXED_INDIRECT_LAYOUT,
+        [INDIRECT_KIND.DISPATCH]: DISPATCH_INDIRECT_LAYOUT,
+      });
+
+  const DRAW_INDIRECT_BYTES = commandCodec ? commandCodec.DRAW_INDIRECT_BYTES : 16;
+  const DRAW_INDEXED_INDIRECT_BYTES = commandCodec ? commandCodec.DRAW_INDEXED_INDIRECT_BYTES : 20;
+  const DISPATCH_INDIRECT_BYTES = commandCodec ? commandCodec.DISPATCH_INDIRECT_BYTES : 12;
+
+  const RANGE_OK = commandCodec ? commandCodec.RANGE_OK : 0;
+  const RANGE_INVALID_OFFSET = commandCodec ? commandCodec.RANGE_INVALID_OFFSET : 1;
+  const RANGE_NOT_INDIRECT = commandCodec ? commandCodec.RANGE_NOT_INDIRECT : 3;
+  const RANGE_DESTROYED_BUFFER = commandCodec ? commandCodec.RANGE_DESTROYED_BUFFER : 4;
+  const RANGE_MISALIGNED_OFFSET = commandCodec ? commandCodec.RANGE_MISALIGNED_OFFSET : 5;
+  const RANGE_INVALID_OPT_BUFFER_SIZE = commandCodec ? commandCodec.RANGE_INVALID_OPT_BUFFER_SIZE : 6;
+  const RANGE_INVALID_BUFFER_SIZE = commandCodec ? commandCodec.RANGE_INVALID_BUFFER_SIZE : 7;
+  const RANGE_OUT_OF_BOUNDS = commandCodec ? commandCodec.RANGE_OUT_OF_BOUNDS : 8;
+  const RANGE_CODE_TO_REASON = commandCodec
+    ? commandCodec.RANGE_CODE_TO_REASON
+    : Object.freeze([
+        null,
+        'INVALID_OFFSET',
+        'INVALID_RECORD_SIZE',
+        'NOT_INDIRECT',
+        'DESTROYED_BUFFER',
+        'MISALIGNED_OFFSET',
+        'OUT_OF_BOUNDS',
+        'OUT_OF_BOUNDS',
+        'OUT_OF_BOUNDS',
+      ]);
+
+  const IndirectDrawError = bindExtractedClass(commandCodec, 'PlayGta6IndirectCommandCodec', 'IndirectDrawError');
+  const assertNonNegativeInteger = bindExtractedFn(commandCodec, 'PlayGta6IndirectCommandCodec', 'assertNonNegativeInteger');
+  const assertPositiveInteger = bindExtractedFn(commandCodec, 'PlayGta6IndirectCommandCodec', 'assertPositiveInteger');
+  const isNonNegSafeIntFast = bindExtractedFn(commandCodec, 'PlayGta6IndirectCommandCodec', 'isNonNegSafeIntFast');
+  const isPosSafeIntFast = bindExtractedFn(commandCodec, 'PlayGta6IndirectCommandCodec', 'isPosSafeIntFast');
+  const isAligned4Fast = bindExtractedFn(commandCodec, 'PlayGta6IndirectCommandCodec', 'isAligned4Fast');
+  const layoutFor = bindExtractedFn(commandCodec, 'PlayGta6IndirectCommandCodec', 'layoutFor');
+  const recordByteSize = bindExtractedFn(commandCodec, 'PlayGta6IndirectCommandCodec', 'recordByteSize');
+  const wgslStructSource = bindExtractedFn(commandCodec, 'PlayGta6IndirectCommandCodec', 'wgslStructSource');
+  const wgslArrayStride = bindExtractedFn(commandCodec, 'PlayGta6IndirectCommandCodec', 'wgslArrayStride');
+  const checkField = bindExtractedFn(commandCodec, 'PlayGta6IndirectCommandCodec', 'checkField');
+  const normalizeRecord = bindExtractedFn(commandCodec, 'PlayGta6IndirectCommandCodec', 'normalizeRecord');
+  const writeU32BytesLE = bindExtractedFn(commandCodec, 'PlayGta6IndirectCommandCodec', 'writeU32BytesLE');
+  const encodeRecord = bindExtractedFn(commandCodec, 'PlayGta6IndirectCommandCodec', 'encodeRecord');
+  const decodeRecord = bindExtractedFn(commandCodec, 'PlayGta6IndirectCommandCodec', 'decodeRecord');
+  const encodeDrawIndirect = bindExtractedFn(commandCodec, 'PlayGta6IndirectCommandCodec', 'encodeDrawIndirect');
+  const encodeDrawIndexedIndirect = bindExtractedFn(commandCodec, 'PlayGta6IndirectCommandCodec', 'encodeDrawIndexedIndirect');
+  const encodeDispatchIndirect = bindExtractedFn(commandCodec, 'PlayGta6IndirectCommandCodec', 'encodeDispatchIndirect');
+  const encodeDrawIndirectInto = bindExtractedFn(commandCodec, 'PlayGta6IndirectCommandCodec', 'encodeDrawIndirectInto');
+  const encodeDrawIndexedIndirectInto = bindExtractedFn(commandCodec, 'PlayGta6IndirectCommandCodec', 'encodeDrawIndexedIndirectInto');
+  const encodeDispatchIndirectInto = bindExtractedFn(commandCodec, 'PlayGta6IndirectCommandCodec', 'encodeDispatchIndirectInto');
+  const decodeDrawIndirect = bindExtractedFn(commandCodec, 'PlayGta6IndirectCommandCodec', 'decodeDrawIndirect');
+  const decodeDrawIndexedIndirect = bindExtractedFn(commandCodec, 'PlayGta6IndirectCommandCodec', 'decodeDrawIndexedIndirect');
+  const decodeDispatchIndirect = bindExtractedFn(commandCodec, 'PlayGta6IndirectCommandCodec', 'decodeDispatchIndirect');
+  const encodeBatch = bindExtractedFn(commandCodec, 'PlayGta6IndirectCommandCodec', 'encodeBatch');
+  const resolveEffectiveBufferSizeFast = bindExtractedFn(commandCodec, 'PlayGta6IndirectCommandCodec', 'resolveEffectiveBufferSizeFast');
+  const fastCheckIndirectRange = bindExtractedFn(commandCodec, 'PlayGta6IndirectCommandCodec', 'fastCheckIndirectRange');
+  const throwForRangeCode = bindExtractedFn(commandCodec, 'PlayGta6IndirectCommandCodec', 'throwForRangeCode');
+  const isValidIndirectRange = bindExtractedFn(commandCodec, 'PlayGta6IndirectCommandCodec', 'isValidIndirectRange');
+  const resolveOutTarget = bindExtractedFn(commandCodec, 'PlayGta6IndirectCommandCodec', 'resolveOutTarget');
+  const checkIndirectRange = bindExtractedFn(commandCodec, 'PlayGta6IndirectCommandCodec', 'checkIndirectRange');
+  const isZeroCountRecord = bindExtractedFn(commandCodec, 'PlayGta6IndirectCommandCodec', 'isZeroCountRecord');
+  const prepareShadowSource = bindExtractedFn(commandCodec, 'PlayGta6IndirectCommandCodec', 'prepareShadowSource');
+  const isZeroCountShadowAt = bindExtractedFn(commandCodec, 'PlayGta6IndirectCommandCodec', 'isZeroCountShadowAt');
+  const hasZeroCountOption = bindExtractedFn(commandCodec, 'PlayGta6IndirectCommandCodec', 'hasZeroCountOption');
+  const validateIndirectBufferArgs = bindExtractedFn(commandCodec, 'PlayGta6IndirectCommandCodec', 'validateIndirectBufferArgs');
+  const validateIndirectDrawArgs = bindExtractedFn(commandCodec, 'PlayGta6IndirectCommandCodec', 'validateIndirectDrawArgs');
+  const maxRecordsFittingBuffer = bindExtractedFn(commandCodec, 'PlayGta6IndirectCommandCodec', 'maxRecordsFittingBuffer');
+  const resolveBatchCountInto = bindExtractedFn(commandCodec, 'PlayGta6IndirectCommandCodec', 'resolveBatchCountInto');
+  const validateIndirectRange = bindExtractedFn(commandCodec, 'PlayGta6IndirectCommandCodec', 'validateIndirectRange');
+  const computeIndirectBatchStepPlanInto = bindExtractedFn(commandCodec, 'PlayGta6IndirectCommandCodec', 'computeIndirectBatchStepPlanInto');
+  const computeIndirectBatchStepPlan = bindExtractedFn(commandCodec, 'PlayGta6IndirectCommandCodec', 'computeIndirectBatchStepPlan');
+  const validateIndirectBatch = bindExtractedFn(commandCodec, 'PlayGta6IndirectCommandCodec', 'validateIndirectBatch');
+  const validateDispatchCounts = bindExtractedFn(commandCodec, 'PlayGta6IndirectCommandCodec', 'validateDispatchCounts');
+  const planDispatches = bindExtractedFn(commandCodec, 'PlayGta6IndirectCommandCodec', 'planDispatches');
+  const encodeDispatches = bindExtractedFn(commandCodec, 'PlayGta6IndirectCommandCodec', 'encodeDispatches');
+  const encodeDispatchForItems = bindExtractedFn(commandCodec, 'PlayGta6IndirectCommandCodec', 'encodeDispatchForItems');
+
+  const createEmptyStats = bindExtractedFn(commandCodec, 'PlayGta6IndirectCommandCodec', 'createEmptyStats');
+  const recordStat = bindExtractedFn(commandCodec, 'PlayGta6IndirectCommandCodec', 'recordStat');
+  const recordMaxStat = bindExtractedFn(commandCodec, 'PlayGta6IndirectCommandCodec', 'recordMaxStat');
+  const recordEncodedKind = bindExtractedFn(commandCodec, 'PlayGta6IndirectCommandCodec', 'recordEncodedKind');
+  const recordBoundsRejection = bindExtractedFn(commandCodec, 'PlayGta6IndirectCommandCodec', 'recordBoundsRejection');
+  const recordRangeRejection = bindExtractedFn(commandCodec, 'PlayGta6IndirectCommandCodec', 'recordRangeRejection');
+  const recordBatchClamped = bindExtractedFn(commandCodec, 'PlayGta6IndirectCommandCodec', 'recordBatchClamped');
+  const recordBatchLimitRejected = bindExtractedFn(commandCodec, 'PlayGta6IndirectCommandCodec', 'recordBatchLimitRejected');
+  const getStats = bindExtractedFn(commandCodec, 'PlayGta6IndirectCommandCodec', 'getStats');
+  const resetStats = bindExtractedFn(commandCodec, 'PlayGta6IndirectCommandCodec', 'resetStats');
+
+  const deviceSupportsIndirectFirstInstance = bindExtractedFn(
+    clampShaders,
+    'PlayGta6IndirectClampShaders',
+    'deviceSupportsIndirectFirstInstance'
+  );
+  const resolveMaxComputeWorkgroups = bindExtractedFn(
+    clampShaders,
+    'PlayGta6IndirectClampShaders',
+    'resolveMaxComputeWorkgroups'
+  );
+  const generateIndirectClampWgsl = bindExtractedFn(
+    clampShaders,
+    'PlayGta6IndirectClampShaders',
+    'generateIndirectClampWgsl'
+  );
+  const getOrCreateIndirectClampPipeline = bindExtractedFn(
+    clampShaders,
+    'PlayGta6IndirectClampShaders',
+    'getOrCreateIndirectClampPipeline'
+  );
+  const encodeClampedIndirectPass = bindExtractedFn(
+    clampShaders,
+    'PlayGta6IndirectClampShaders',
+    'encodeClampedIndirectPass'
+  );
+  const GpuIndirectClampPass = bindExtractedClass(
+    clampShaders,
+    'PlayGta6IndirectClampShaders',
+    'GpuIndirectClampPass'
+  );
+
+  function compareDirtyRangeStart(a, b) {
+    return a.start - b.start;
   }
 
-  /**
-   * Encode planned dispatches onto a compute pass encoder via `dispatchWorkgroups`.
-   *
-   * @param {{dispatchWorkgroups: Function}} pass
-   * @param {{x:number,y:number,z:number}[]} plan From planDispatches.
-   * @param {(dispatch: object, index: number) => void} [beforeEach] Hook to update the offset uniform.
-   * @returns {number} Number of dispatches issued.
-   */
-  function encodeDispatches(pass, plan, beforeEach) {
-    plan.forEach((dispatch, index) => {
-      if (beforeEach) {
-        beforeEach(dispatch, index);
-      }
-      pass.dispatchWorkgroups(dispatch.x, dispatch.y, dispatch.z);
-    });
-    return plan.length;
-  }
-
-  /**
-   * Encode a validated 12-byte `dispatchWorkgroupsIndirect` record for `itemCount` items
-   * (e.g. to seed a buffer a previous compute pass will refine).
-   *
-   * @param {number} itemCount
-   * @param {number} workgroupSize
-   * @param {number} [limit=65535]
-   * @returns {Uint8Array}
-   * @throws {IndirectDrawError} DISPATCH_LIMIT when the count does not fit one dimension.
-   */
-  function encodeDispatchForItems(itemCount, workgroupSize, limit = DEFAULT_MAX_COMPUTE_WORKGROUPS_PER_DIMENSION) {
-    assertNonNegativeInteger(itemCount, 'itemCount');
-    assertPositiveInteger(workgroupSize, 'workgroupSize');
-    const counts = validateDispatchCounts({ x: Math.ceil(itemCount / workgroupSize), y: 1, z: 1 }, limit);
-    return encodeDispatchIndirect(counts);
-  }
+  const _tmpBatchCount = {
+    count: 0,
+    requestedCount: 0,
+    clamped: false,
+    maxIndirectBatchCount: DEFAULT_MAX_INDIRECT_BATCH_COUNT,
+  };
+  const _tmpStepPlan = {
+    valid: false,
+    reason: null,
+    requestedCount: 0,
+    effectiveCount: 0,
+    clamped: false,
+    clampedReason: null,
+    recordSize: 0,
+    stride: 0,
+    firstOffset: 0,
+    lastOffset: 0,
+    requiredBytes: 0,
+    bufferSize: null,
+  };
 
   function visibleAt(mask, i) {
     if (mask === undefined || mask === null) {
@@ -1990,10 +617,22 @@
    * @param {boolean} [options.skipInvalid=false] Skip invalid ranges/args instead of throwing.
    * @returns {{calls:number, draws:number, skipped:number, native:boolean}}
    */
-  function encodeMultiDraw(pass, buffer, options) {
+  function writeMultiDrawResult(target, calls, draws, skipped, native) {
+    if (target !== null) {
+      target.calls = calls;
+      target.draws = draws;
+      target.skipped = skipped;
+      target.native = native;
+      return target;
+    }
+    return { calls, draws, skipped, native };
+  }
+
+  function encodeMultiDraw(pass, buffer, options, out) {
     if (!options || typeof options !== 'object') {
       throw new TypeError('options must be an object');
     }
+    const outTarget = resolveOutTarget(options, out);
     const statsTarget = options._statsTarget || null;
     const indexed = Boolean(options.indexed);
     const kind = indexed ? INDIRECT_KIND.DRAW_INDEXED : INDIRECT_KIND.DRAW;
@@ -2015,14 +654,14 @@
     if (!isNonNegSafeIntFast(firstSlot)) {
       recordRangeRejection(RANGE_INVALID_OFFSET, statsTarget, reqCountFallback);
       if (skipInvalid) {
-        return { calls: 0, draws: 0, skipped: isNonNegSafeIntFast(options.count) ? options.count : 0, native };
+        return writeMultiDrawResult(outTarget, 0, 0, isNonNegSafeIntFast(options.count) ? options.count : 0, native);
       }
       throw new RangeError(`firstSlot must be a non-negative integer, got ${firstSlot}`);
     }
     if (!isNonNegSafeIntFast(baseOffset)) {
       recordRangeRejection(RANGE_INVALID_OFFSET, statsTarget, reqCountFallback);
       if (skipInvalid) {
-        return { calls: 0, draws: 0, skipped: isNonNegSafeIntFast(options.count) ? options.count : 0, native };
+        return writeMultiDrawResult(outTarget, 0, 0, isNonNegSafeIntFast(options.count) ? options.count : 0, native);
       }
       throw new RangeError(`baseOffset must be a non-negative integer, got ${baseOffset}`);
     }
@@ -2033,12 +672,13 @@
         recordBoundsRejection(statsTarget);
       }
       if (skipInvalid) {
-        return { calls: 0, draws: 0, skipped: isNonNegSafeIntFast(options.count) ? options.count : 0, native };
+        return writeMultiDrawResult(outTarget, 0, 0, isNonNegSafeIntFast(options.count) ? options.count : 0, native);
       }
       throw new RangeError(`stride must be a multiple of 4 and >= ${recordSize}, got ${stride}`);
     }
 
-    let batch;
+    let batchCount;
+    let batchClamped = false;
     if (skipInvalid) {
       const requested = options.count;
       const maxBatch =
@@ -2047,32 +687,35 @@
           : DEFAULT_MAX_INDIRECT_BATCH_COUNT;
       if (!isNonNegSafeIntFast(requested) || !isPosSafeIntFast(maxBatch)) {
         recordBoundsRejection(statsTarget);
-        return { calls: 0, draws: 0, skipped: 0, native };
+        return writeMultiDrawResult(outTarget, 0, 0, 0, native);
       }
       if (requested > maxBatch) {
         if (options.clampBatch) {
           recordBatchClamped(statsTarget);
-          batch = { count: maxBatch, requestedCount: requested, clamped: true };
+          batchCount = maxBatch;
+          batchClamped = true;
         } else {
           recordBatchLimitRejected(statsTarget);
-          return { calls: 0, draws: 0, skipped: requested, native };
+          return writeMultiDrawResult(outTarget, 0, 0, requested, native);
         }
       } else {
-        batch = { count: requested, requestedCount: requested, clamped: false };
+        batchCount = requested;
       }
     } else {
-      batch = resolveBatchCount(options.count, options, statsTarget);
+      const batch = resolveBatchCountInto(_tmpBatchCount, options.count, options, statsTarget);
+      batchCount = batch.count;
+      batchClamped = batch.clamped;
     }
 
-    if (batch.count === 0) {
+    if (batchCount === 0) {
       recordStat('zeroBatchSkips', 1, statsTarget);
       recordStat('skippedZeroCountDraws', 1, statsTarget);
-      return { calls: 0, draws: 0, skipped: 0, native };
+      return writeMultiDrawResult(outTarget, 0, 0, 0, native);
     }
 
     const firstOffset = baseOffset + firstSlot * stride;
     const explicitSize = options.bufferSize;
-    let effectiveCount = batch.count;
+    let effectiveCount = batchCount;
     let clampedSkipped = 0;
 
     if (clampToBuffer) {
@@ -2080,7 +723,7 @@
       if (baseStatus !== RANGE_OK && baseStatus !== RANGE_OUT_OF_BOUNDS) {
         recordRangeRejection(baseStatus, statsTarget, effectiveCount, skipInvalid);
         if (skipInvalid) {
-          return { calls: 0, draws: 0, skipped: effectiveCount, native };
+          return writeMultiDrawResult(outTarget, 0, 0, effectiveCount, native);
         }
         throwForRangeCode(baseStatus, buffer, firstOffset, recordSize, explicitSize);
       }
@@ -2092,7 +735,7 @@
           effectiveCount = maxFit;
           recordStat('skippedOutOfBoundsDraws', clampedSkipped, statsTarget);
           recordStat('outOfBoundsElided', clampedSkipped, statsTarget);
-          if (!batch.clamped) {
+          if (!batchClamped) {
             if (maxFit === 0) {
               recordBoundsRejection(statsTarget);
             } else {
@@ -2101,7 +744,7 @@
           }
           if (effectiveCount === 0) {
             recordStat('commandsValidated', clampedSkipped, statsTarget);
-            return { calls: 0, draws: 0, skipped: clampedSkipped, native };
+            return writeMultiDrawResult(outTarget, 0, 0, clampedSkipped, native);
           }
         }
       }
@@ -2118,7 +761,7 @@
         recordRangeRejection(status, statsTarget, effectiveCount, skipInvalid);
         recordStat('commandsValidated', effectiveCount + clampedSkipped, statsTarget);
         if (skipInvalid) {
-          return { calls: 0, draws: 0, skipped: effectiveCount + clampedSkipped, native };
+          return writeMultiDrawResult(outTarget, 0, 0, effectiveCount + clampedSkipped, native);
         }
         throwForRangeCode(status, buffer, firstOffset, spanBytes, explicitSize);
       }
@@ -2128,7 +771,7 @@
         recordStat('commandsValidated', effectiveCount + clampedSkipped, statsTarget);
         recordStat('batchesDispatched', 1, statsTarget);
         recordMaxStat('maxMultiDrawCount', effectiveCount, statsTarget);
-        return { calls: 1, draws: effectiveCount, skipped: clampedSkipped, native: true };
+        return writeMultiDrawResult(outTarget, 1, effectiveCount, clampedSkipped, true);
       }
       for (let i = 0, offset = firstOffset; i < effectiveCount; i += 1, offset += stride) {
         pass[method](buffer, offset);
@@ -2137,7 +780,7 @@
       recordStat('commandsValidated', effectiveCount + clampedSkipped, statsTarget);
       recordStat('batchesDispatched', 1, statsTarget);
       recordMaxStat('maxMultiDrawCount', effectiveCount, statsTarget);
-      return { calls: effectiveCount, draws: effectiveCount, skipped: clampedSkipped, native: false };
+      return writeMultiDrawResult(outTarget, effectiveCount, effectiveCount, clampedSkipped, false);
     }
 
     // Visibility-masked and/or CPU shadow zero-count elision path: validate bounds atomically
@@ -2154,7 +797,7 @@
       }
       if (maxVisIdx === -1) {
         recordStat('commandsValidated', effectiveCount + clampedSkipped, statsTarget);
-        return { calls: 0, draws: 0, skipped: effectiveCount + clampedSkipped, native };
+        return writeMultiDrawResult(outTarget, 0, 0, effectiveCount + clampedSkipped, native);
       }
     }
 
@@ -2164,7 +807,7 @@
       recordRangeRejection(status, statsTarget, effectiveCount, skipInvalid);
       recordStat('commandsValidated', effectiveCount + clampedSkipped, statsTarget);
       if (skipInvalid) {
-        return { calls: 0, draws: 0, skipped: effectiveCount + clampedSkipped, native };
+        return writeMultiDrawResult(outTarget, 0, 0, effectiveCount + clampedSkipped, native);
       }
       throwForRangeCode(status, buffer, maxVisOffset, recordSize, explicitSize);
     }
@@ -2230,37 +873,29 @@
       recordStat('batchesDispatched', 1, statsTarget);
       recordMaxStat('maxMultiDrawCount', draws, statsTarget);
     }
-    return { calls, draws, skipped, native };
+    return writeMultiDrawResult(outTarget, calls, draws, skipped, native);
   }
 
-  /**
-   * Issue `dispatchWorkgroupsIndirect` for `count` consecutive slots on a compute pass encoder,
-   * validating offset alignment, stride, buffer bounds, and `maxIndirectBatchCount` before
-   * invoking WebGPU pass commands.
-   *
-   * @param {{dispatchWorkgroupsIndirect: Function}} pass GPUComputePassEncoder.
-   * @param {{usage:number, size?:number, destroyed?:boolean}} buffer Indirect buffer.
-   * @param {object} options
-   * @param {number} options.count
-   * @param {number} [options.firstSlot=0]
-   * @param {number} [options.baseOffset=0]
-   * @param {number} [options.stride=12] Bytes between slots (>= 12, multiple of 4).
-   * @param {number} [options.bufferSize] Optional explicit buffer byte length.
-   * @param {ArrayLike<boolean|number>} [options.visibility] CPU mask indexed from `firstSlot`; falsy skips.
-   * @param {number} [options.maxIndirectBatchCount=4096] Maximum dispatches allowed per batch.
-   * @param {boolean} [options.clampBatch=false] Clamp oversized batches instead of throwing.
-   * @param {boolean} [options.clampToBuffer=false] Clamp count to records fitting within known buffer size.
-   * @param {boolean} [options.skipInvalid=false] Skip invalid ranges/args instead of throwing.
-   * @returns {{calls:number, dispatches:number, skipped:number, clamped:boolean}}
-   */
-  function encodeMultiDispatchIndirect(pass, buffer, options) {
+  function writeMultiDispatchResult(target, calls, dispatches, skipped, clamped) {
+    if (target !== null) {
+      target.calls = calls;
+      target.dispatches = dispatches;
+      target.skipped = skipped;
+      target.clamped = clamped;
+      return target;
+    }
+    return { calls, dispatches, skipped, clamped };
+  }
+
+  function encodeMultiDispatchIndirect(pass, buffer, options, out) {
     const hasOpts = options !== undefined && options !== null && typeof options === 'object';
+    const outTarget = resolveOutTarget(options, out);
     const skipInvalid = hasOpts && Boolean(options.skipInvalid);
     const statsTarget = hasOpts ? options._statsTarget || null : null;
     if (!pass || typeof pass.dispatchWorkgroupsIndirect !== 'function') {
       if (skipInvalid) {
         recordBoundsRejection(statsTarget);
-        return { calls: 0, dispatches: 0, skipped: 0, clamped: false };
+        return writeMultiDispatchResult(outTarget, 0, 0, 0, false);
       }
       throw new TypeError('pass must implement dispatchWorkgroupsIndirect');
     }
@@ -2277,24 +912,26 @@
     if (!isNonNegSafeIntFast(firstSlot)) {
       recordRangeRejection(RANGE_INVALID_OFFSET, statsTarget, reqCountFallback);
       if (skipInvalid) {
-        return {
-          calls: 0,
-          dispatches: 0,
-          skipped: isNonNegSafeIntFast(options.count) ? options.count : 0,
-          clamped: false,
-        };
+        return writeMultiDispatchResult(
+          outTarget,
+          0,
+          0,
+          isNonNegSafeIntFast(options.count) ? options.count : 0,
+          false
+        );
       }
       throw new RangeError(`firstSlot must be a non-negative integer, got ${firstSlot}`);
     }
     if (!isNonNegSafeIntFast(baseOffset)) {
       recordRangeRejection(RANGE_INVALID_OFFSET, statsTarget, reqCountFallback);
       if (skipInvalid) {
-        return {
-          calls: 0,
-          dispatches: 0,
-          skipped: isNonNegSafeIntFast(options.count) ? options.count : 0,
-          clamped: false,
-        };
+        return writeMultiDispatchResult(
+          outTarget,
+          0,
+          0,
+          isNonNegSafeIntFast(options.count) ? options.count : 0,
+          false
+        );
       }
       throw new RangeError(`baseOffset must be a non-negative integer, got ${baseOffset}`);
     }
@@ -2305,17 +942,19 @@
         recordBoundsRejection(statsTarget);
       }
       if (skipInvalid) {
-        return {
-          calls: 0,
-          dispatches: 0,
-          skipped: isNonNegSafeIntFast(options.count) ? options.count : 0,
-          clamped: false,
-        };
+        return writeMultiDispatchResult(
+          outTarget,
+          0,
+          0,
+          isNonNegSafeIntFast(options.count) ? options.count : 0,
+          false
+        );
       }
       throw new RangeError(`stride must be a multiple of 4 and >= ${recordSize}, got ${stride}`);
     }
 
-    let batch;
+    let batchCount;
+    let clamped = false;
     if (skipInvalid) {
       const requested = options.count;
       const maxBatch =
@@ -2324,33 +963,35 @@
           : DEFAULT_MAX_INDIRECT_BATCH_COUNT;
       if (!isNonNegSafeIntFast(requested) || !isPosSafeIntFast(maxBatch)) {
         recordBoundsRejection(statsTarget);
-        return { calls: 0, dispatches: 0, skipped: 0, clamped: false };
+        return writeMultiDispatchResult(outTarget, 0, 0, 0, false);
       }
       if (requested > maxBatch) {
         if (options.clampBatch) {
           recordBatchClamped(statsTarget);
-          batch = { count: maxBatch, requestedCount: requested, clamped: true };
+          batchCount = maxBatch;
+          clamped = true;
         } else {
           recordBatchLimitRejected(statsTarget);
-          return { calls: 0, dispatches: 0, skipped: requested, clamped: false };
+          return writeMultiDispatchResult(outTarget, 0, 0, requested, false);
         }
       } else {
-        batch = { count: requested, requestedCount: requested, clamped: false };
+        batchCount = requested;
       }
     } else {
-      batch = resolveBatchCount(options.count, options, statsTarget);
+      const batch = resolveBatchCountInto(_tmpBatchCount, options.count, options, statsTarget);
+      batchCount = batch.count;
+      clamped = batch.clamped;
     }
 
-    if (batch.count === 0) {
+    if (batchCount === 0) {
       recordStat('zeroBatchSkips', 1, statsTarget);
       recordStat('skippedZeroCountDraws', 1, statsTarget);
-      return { calls: 0, dispatches: 0, skipped: 0, clamped: false };
+      return writeMultiDispatchResult(outTarget, 0, 0, 0, false);
     }
 
     const firstOffset = baseOffset + firstSlot * stride;
     const explicitSize = options.bufferSize;
-    let effectiveCount = batch.count;
-    let clamped = batch.clamped;
+    let effectiveCount = batchCount;
     let clampedSkipped = 0;
 
     if (clampToBuffer) {
@@ -2358,7 +999,7 @@
       if (baseStatus !== RANGE_OK && baseStatus !== RANGE_OUT_OF_BOUNDS) {
         recordRangeRejection(baseStatus, statsTarget, effectiveCount, skipInvalid);
         if (skipInvalid) {
-          return { calls: 0, dispatches: 0, skipped: effectiveCount, clamped };
+          return writeMultiDispatchResult(outTarget, 0, 0, effectiveCount, clamped);
         }
         throwForRangeCode(baseStatus, buffer, firstOffset, recordSize, explicitSize);
       }
@@ -2380,7 +1021,7 @@
           clamped = true;
           if (effectiveCount === 0) {
             recordStat('commandsValidated', clampedSkipped, statsTarget);
-            return { calls: 0, dispatches: 0, skipped: clampedSkipped, clamped: true };
+            return writeMultiDispatchResult(outTarget, 0, 0, clampedSkipped, true);
           }
         }
       }
@@ -2397,12 +1038,7 @@
         recordRangeRejection(status, statsTarget, effectiveCount, skipInvalid);
         recordStat('commandsValidated', effectiveCount + clampedSkipped, statsTarget);
         if (skipInvalid) {
-          return {
-            calls: 0,
-            dispatches: 0,
-            skipped: effectiveCount + clampedSkipped,
-            clamped,
-          };
+          return writeMultiDispatchResult(outTarget, 0, 0, effectiveCount + clampedSkipped, clamped);
         }
         throwForRangeCode(status, buffer, firstOffset, spanBytes, explicitSize);
       }
@@ -2413,12 +1049,7 @@
       recordStat('commandsValidated', effectiveCount + clampedSkipped, statsTarget);
       recordStat('batchesDispatched', 1, statsTarget);
       recordMaxStat('maxMultiDrawCount', effectiveCount, statsTarget);
-      return {
-        calls: effectiveCount,
-        dispatches: effectiveCount,
-        skipped: clampedSkipped,
-        clamped,
-      };
+      return writeMultiDispatchResult(outTarget, effectiveCount, effectiveCount, clampedSkipped, clamped);
     }
 
     const visibility = hasVisibility ? options.visibility : null;
@@ -2433,7 +1064,7 @@
       }
       if (maxVisIdx === -1) {
         recordStat('commandsValidated', effectiveCount + clampedSkipped, statsTarget);
-        return { calls: 0, dispatches: 0, skipped: effectiveCount + clampedSkipped, clamped };
+        return writeMultiDispatchResult(outTarget, 0, 0, effectiveCount + clampedSkipped, clamped);
       }
     }
 
@@ -2443,12 +1074,7 @@
       recordRangeRejection(status, statsTarget, effectiveCount, skipInvalid);
       recordStat('commandsValidated', effectiveCount + clampedSkipped, statsTarget);
       if (skipInvalid) {
-        return {
-          calls: 0,
-          dispatches: 0,
-          skipped: effectiveCount + clampedSkipped,
-          clamped,
-        };
+        return writeMultiDispatchResult(outTarget, 0, 0, effectiveCount + clampedSkipped, clamped);
       }
       throwForRangeCode(status, buffer, maxVisOffset, recordSize, explicitSize);
     }
@@ -2479,7 +1105,7 @@
       recordStat('batchesDispatched', 1, statsTarget);
       recordMaxStat('maxMultiDrawCount', dispatches, statsTarget);
     }
-    return { calls: dispatches, dispatches, skipped, clamped };
+    return writeMultiDispatchResult(outTarget, dispatches, dispatches, skipped, clamped);
   }
 
   /**
@@ -2711,17 +1337,19 @@
       );
     }
 
-    const plan = computeIndirectBatchStepPlan(buffer, {
-      kind,
-      count: requestedCount,
+    const plan = computeIndirectBatchStepPlanInto(
+      _tmpStepPlan,
+      buffer,
+      recordSize,
+      requestedCount,
       firstSlot,
-      baseOffset: argOffset,
+      argOffset,
       stride,
-      bufferSize: explicitSize,
-      maxIndirectBatchCount: maxBatch,
+      explicitSize,
+      maxBatch,
       clampBatch,
-      clampToBuffer,
-    });
+      clampToBuffer
+    );
 
     if (!plan.valid) {
       const skippedCount = plan.requestedCount > 0 ? plan.requestedCount : 1;
@@ -3808,8 +2436,46 @@
       this.nextSlot = 0;
       this.live = new Set();
       this.dirty = [];
+      this._dirtyRangePool = [];
+      this._dirtyUnsorted = false;
+      this._encodeDrawsOpts = {
+        indexed: kind === INDIRECT_KIND.DRAW_INDEXED,
+        firstSlot: 0,
+        count: 0,
+        baseOffset: 0,
+        stride: this.stride,
+        bufferSize: undefined,
+        visibility: undefined,
+        shadowData: undefined,
+        elideZeroCount: undefined,
+        useNative: false,
+        maxIndirectBatchCount: maxIndirectBatchCount,
+        clampBatch: this.clampBatch,
+        clampToBuffer: false,
+        skipInvalid: false,
+        out: undefined,
+        _statsTarget: null,
+      };
+      this._executeDrawsOpts = {
+        firstSlot: 0,
+        count: 0,
+        stride: this.stride,
+        bufferSize: undefined,
+        visibility: undefined,
+        shadowData: undefined,
+        elideZeroCount: undefined,
+        useNative: false,
+        maxIndirectBatchCount: maxIndirectBatchCount,
+        clampBatch: true,
+        clampToBuffer: true,
+        strict: false,
+        out: undefined,
+        _statsTarget: null,
+      };
       this.destroyed = false;
       this._stats = createEmptyStats();
+      this._encodeDrawsOpts._statsTarget = this._stats;
+      this._executeDrawsOpts._statsTarget = this._stats;
     }
 
     _createBuffer(capacity) {
@@ -3895,7 +2561,7 @@
 
     /**
      * Write CPU args for a slot (staged; call flush() to upload). Applies the
-     * `indirect-first-instance` policy configured on the buffer.
+     * `indirect-first-instance` policy configured on the buffer with zero heap allocations.
      *
      * @param {number} slot
      * @param {object} record
@@ -3903,58 +2569,167 @@
     setArgs(slot, record) {
       this._assertAlive();
       this._assertLive(slot);
-      const { bytes } = encodeBatch(this.kind, [record], {
-        indirectFirstInstance: this.indirectFirstInstance,
-        patchFirstInstance: this.patchFirstInstance,
-      });
-      this.shadow.set(bytes, slot * this.stride);
-      this._markDirty(slot * this.stride, this.stride);
+      if (record === null || typeof record !== 'object') {
+        throw new TypeError(`${this.kind} record must be an object`);
+      }
+      const off = slot * this.stride;
+      if (this.kind === INDIRECT_KIND.DRAW) {
+        const vertexCount = checkField(this.kind, 'vertexCount', record.vertexCount, false);
+        const instanceCount = checkField(this.kind, 'instanceCount', record.instanceCount, false);
+        const firstVertex = checkField(
+          this.kind,
+          'firstVertex',
+          record.firstVertex === undefined ? 0 : record.firstVertex,
+          false
+        );
+        let firstInstance = checkField(
+          this.kind,
+          'firstInstance',
+          record.firstInstance === undefined ? 0 : record.firstInstance,
+          false
+        );
+        if (firstInstance !== 0 && !this.indirectFirstInstance) {
+          if (!this.patchFirstInstance) {
+            throw new IndirectDrawError(
+              'FIRST_INSTANCE_UNSUPPORTED',
+              `record 0: firstInstance=${firstInstance} requires the 'indirect-first-instance' feature`
+            );
+          }
+          firstInstance = 0;
+        }
+        writeU32BytesLE(this.shadow, off, vertexCount);
+        writeU32BytesLE(this.shadow, off + 4, instanceCount);
+        writeU32BytesLE(this.shadow, off + 8, firstVertex);
+        writeU32BytesLE(this.shadow, off + 12, firstInstance);
+      } else {
+        const indexCount = checkField(this.kind, 'indexCount', record.indexCount, false);
+        const instanceCount = checkField(this.kind, 'instanceCount', record.instanceCount, false);
+        const firstIndex = checkField(
+          this.kind,
+          'firstIndex',
+          record.firstIndex === undefined ? 0 : record.firstIndex,
+          false
+        );
+        const baseVertex = checkField(
+          this.kind,
+          'baseVertex',
+          record.baseVertex === undefined ? 0 : record.baseVertex,
+          true
+        );
+        let firstInstance = checkField(
+          this.kind,
+          'firstInstance',
+          record.firstInstance === undefined ? 0 : record.firstInstance,
+          false
+        );
+        if (firstInstance !== 0 && !this.indirectFirstInstance) {
+          if (!this.patchFirstInstance) {
+            throw new IndirectDrawError(
+              'FIRST_INSTANCE_UNSUPPORTED',
+              `record 0: firstInstance=${firstInstance} requires the 'indirect-first-instance' feature`
+            );
+          }
+          firstInstance = 0;
+        }
+        writeU32BytesLE(this.shadow, off, indexCount);
+        writeU32BytesLE(this.shadow, off + 4, instanceCount);
+        writeU32BytesLE(this.shadow, off + 8, firstIndex);
+        writeU32BytesLE(this.shadow, off + 12, baseVertex);
+        writeU32BytesLE(this.shadow, off + 16, firstInstance);
+      }
+      this._markDirty(off, this.stride);
     }
 
     /**
      * Last CPU-written args of a slot (GPU-side culling edits are not reflected).
      * @param {number} slot
+     * @param {object} [out] Optional preallocated scratch target.
      * @returns {object}
      */
-    getArgs(slot) {
+    getArgs(slot, out) {
       this._assertLive(slot);
-      return decodeRecord(this.kind, this.shadow, slot * this.stride);
+      return decodeRecord(this.kind, this.shadow, slot * this.stride, out);
     }
 
     _markDirty(start, length) {
-      this.dirty.push({ start, end: start + length });
+      const end = start + length;
+      const dirty = this.dirty;
+      const len = dirty.length;
+      if (len > 0) {
+        const last = dirty[len - 1];
+        if (start >= last.start) {
+          if (start <= last.end + this.mergeGap) {
+            if (end > last.end) {
+              last.end = end;
+            }
+            return;
+          }
+        } else {
+          this._dirtyUnsorted = true;
+        }
+      }
+      let entry;
+      if (this._dirtyRangePool.length > 0) {
+        entry = this._dirtyRangePool.pop();
+        entry.start = start;
+        entry.end = end;
+      } else {
+        entry = { start, end };
+      }
+      dirty.push(entry);
     }
 
     /**
      * Upload dirty ranges with `queue.writeBuffer`, coalescing overlapping, adjacent (and,
-     * with `mergeGap`, nearby) ranges into one write each.
+     * with `mergeGap`, nearby) ranges into one write each with zero per-flush array allocations.
      *
      * @returns {number} Number of writeBuffer calls issued.
      */
     flush() {
       this._assertAlive();
-      if (this.dirty.length === 0) {
+      const dirty = this.dirty;
+      const len = dirty.length;
+      if (len === 0) {
         return 0;
       }
-      const sorted = this.dirty.sort((a, b) => a.start - b.start);
-      const merged = [];
-      for (const range of sorted) {
-        const last = merged[merged.length - 1];
-        if (last && range.start <= last.end + this.mergeGap) {
-          last.end = Math.max(last.end, range.end);
+      if (len > 1 && this._dirtyUnsorted) {
+        dirty.sort(compareDirtyRangeStart);
+      }
+      this._dirtyUnsorted = false;
+
+      // Coalesce sorted ranges in-place.
+      let writeIdx = 0;
+      let cur = dirty[0];
+      const gap = this.mergeGap;
+      for (let i = 1; i < len; i += 1) {
+        const range = dirty[i];
+        if (range.start <= cur.end + gap) {
+          if (range.end > cur.end) {
+            cur.end = range.end;
+          }
+          if (this._dirtyRangePool.length < MAX_DIRTY_RANGE_POOL_SIZE) {
+            this._dirtyRangePool.push(range);
+          }
         } else {
-          merged.push({ start: range.start, end: range.end });
+          writeIdx += 1;
+          dirty[writeIdx] = range;
+          cur = range;
         }
       }
-      this.dirty = [];
-      for (const range of merged) {
+      const mergedCount = writeIdx + 1;
+      for (let i = 0; i < mergedCount; i += 1) {
+        const range = dirty[i];
         this.device.queue.writeBuffer(
           this.buffer,
           range.start,
           this.shadow.subarray(range.start, range.end)
         );
+        if (this._dirtyRangePool.length < MAX_DIRTY_RANGE_POOL_SIZE) {
+          this._dirtyRangePool.push(range);
+        }
       }
-      return merged.length;
+      dirty.length = 0;
+      return mergedCount;
     }
 
     /**
@@ -4019,30 +2794,45 @@
      * @param {object} [options] firstSlot, count (default: all slots handed out), visibility, useNative, maxIndirectBatchCount, clampBatch.
      * @returns {{calls:number, draws:number, skipped:number, native:boolean}}
      */
-    encodeDraws(pass, options = {}) {
+    encodeDraws(pass, options, out) {
       this._assertAlive();
-      const firstSlot = options.firstSlot || 0;
+      const hasOpts = options !== undefined && options !== null && typeof options === 'object';
+      const firstSlot = hasOpts && options.firstSlot !== undefined ? options.firstSlot : 0;
       assertNonNegativeInteger(firstSlot, 'firstSlot');
-      const count = options.count === undefined ? Math.max(0, this.nextSlot - firstSlot) : options.count;
-      return encodeMultiDraw(pass, this.buffer, {
-        ...options,
-        indexed: this.kind === INDIRECT_KIND.DRAW_INDEXED,
-        firstSlot,
-        count,
-        stride: this.stride,
-        shadowData:
-          options.shadowData !== undefined
-            ? options.shadowData
-            : options.elideZeroCount === true
-              ? this.shadow
-              : undefined,
-        maxIndirectBatchCount:
-          options.maxIndirectBatchCount === undefined
-            ? this.maxIndirectBatchCount
-            : options.maxIndirectBatchCount,
-        clampBatch: options.clampBatch === undefined ? this.clampBatch : options.clampBatch,
-        _statsTarget: this._stats,
-      });
+      const count =
+        hasOpts && options.count !== undefined
+          ? options.count
+          : Math.max(0, this.nextSlot - firstSlot);
+      const o = this._encodeDrawsOpts;
+      o.indexed = this.kind === INDIRECT_KIND.DRAW_INDEXED;
+      o.firstSlot = firstSlot;
+      o.count = count;
+      o.baseOffset = hasOpts && options.baseOffset !== undefined ? options.baseOffset : 0;
+      o.stride = this.stride;
+      o.bufferSize = hasOpts ? options.bufferSize : undefined;
+      o.visibility = hasOpts ? options.visibility : undefined;
+      o.shadowData =
+        hasOpts && options.shadowData !== undefined
+          ? options.shadowData
+          : hasOpts && options.elideZeroCount === true
+            ? this.shadow
+            : undefined;
+      o.elideZeroCount = hasOpts ? options.elideZeroCount : undefined;
+      o.useNative = hasOpts && Boolean(options.useNative);
+      o.maxIndirectBatchCount =
+        hasOpts && options.maxIndirectBatchCount !== undefined
+          ? options.maxIndirectBatchCount
+          : this.maxIndirectBatchCount;
+      o.clampBatch = hasOpts && options.clampBatch !== undefined ? options.clampBatch : this.clampBatch;
+      o.clampToBuffer = hasOpts && Boolean(options.clampToBuffer);
+      o.skipInvalid = hasOpts && Boolean(options.skipInvalid);
+      o.out = out !== undefined ? out : hasOpts ? options.out : undefined;
+      o._statsTarget = this._stats;
+      const result = encodeMultiDraw(pass, this.buffer, o, o.out);
+      o.visibility = undefined;
+      o.shadowData = undefined;
+      o.out = undefined;
+      return result;
     }
 
     /**
@@ -4051,31 +2841,44 @@
      *
      * @param {object} pass GPURenderPassEncoder.
      * @param {object} [options] firstSlot, count (default: handed-out slots), visibility, useNative, maxIndirectBatchCount, clampBatch, clampToBuffer, strict, elideZeroCount.
+     * @param {object} [out] Optional preallocated scratch result object.
      */
-    executeDraws(pass, options = {}) {
+    executeDraws(pass, options, out) {
       this._assertAlive();
-      const firstSlot = options.firstSlot || 0;
+      const hasOpts = options !== undefined && options !== null && typeof options === 'object';
+      const firstSlot = hasOpts && options.firstSlot !== undefined ? options.firstSlot : 0;
       const count =
-        options.count === undefined ? Math.max(0, this.nextSlot - firstSlot) : options.count;
-      return executeIndirect(pass, this.kind, this.buffer, 0, {
-        ...options,
-        firstSlot,
-        count,
-        stride: this.stride,
-        shadowData:
-          options.shadowData !== undefined
-            ? options.shadowData
-            : options.elideZeroCount === true
-              ? this.shadow
-              : undefined,
-        maxIndirectBatchCount:
-          options.maxIndirectBatchCount === undefined
-            ? this.maxIndirectBatchCount
-            : options.maxIndirectBatchCount,
-        clampBatch: options.clampBatch === undefined ? true : options.clampBatch,
-        clampToBuffer: options.clampToBuffer === undefined ? true : options.clampToBuffer,
-        _statsTarget: this._stats,
-      });
+        hasOpts && options.count !== undefined
+          ? options.count
+          : Math.max(0, this.nextSlot - firstSlot);
+      const o = this._executeDrawsOpts;
+      o.firstSlot = firstSlot;
+      o.count = count;
+      o.stride = this.stride;
+      o.bufferSize = hasOpts ? options.bufferSize : undefined;
+      o.visibility = hasOpts ? options.visibility : undefined;
+      o.shadowData =
+        hasOpts && options.shadowData !== undefined
+          ? options.shadowData
+          : hasOpts && options.elideZeroCount === true
+            ? this.shadow
+            : undefined;
+      o.elideZeroCount = hasOpts ? options.elideZeroCount : undefined;
+      o.useNative = hasOpts && Boolean(options.useNative);
+      o.maxIndirectBatchCount =
+        hasOpts && options.maxIndirectBatchCount !== undefined
+          ? options.maxIndirectBatchCount
+          : this.maxIndirectBatchCount;
+      o.clampBatch = hasOpts && options.clampBatch !== undefined ? options.clampBatch : true;
+      o.clampToBuffer = hasOpts && options.clampToBuffer !== undefined ? options.clampToBuffer : true;
+      o.strict = hasOpts && Boolean(options.strict);
+      o.out = out !== undefined ? out : hasOpts ? options.out : undefined;
+      o._statsTarget = this._stats;
+      const result = executeIndirect(pass, this.kind, this.buffer, 0, o, o.out);
+      o.visibility = undefined;
+      o.shadowData = undefined;
+      o.out = undefined;
+      return result;
     }
 
     /**
@@ -4153,6 +2956,8 @@
      */
     resetStats() {
       this._stats = createEmptyStats();
+      this._encodeDrawsOpts._statsTarget = this._stats;
+      this._executeDrawsOpts._statsTarget = this._stats;
     }
 
     /** Destroy the GPU buffer; further use throws. Idempotent. */
@@ -4162,1301 +2967,17 @@
       }
       this.destroyed = true;
       this.buffer.destroy();
-      this.dirty = [];
+      this.dirty.length = 0;
+      this._dirtyRangePool.length = 0;
+      this._dirtyUnsorted = false;
       this.live.clear();
-      this.freeSlots = [];
+      this.freeSlots.length = 0;
     }
   }
 
   // ---------------------------------------------------------------------------
-  // W378: GPU-Clamped ExecuteIndirect Compute Pass & Mesh Compute-Then-Draw
+  // W378: Mesh Compute-Then-Draw Orchestration (delegates GPU clamp to indirect_clamp_shaders.js)
   // ---------------------------------------------------------------------------
-
-  const _deviceClampPipelineCache = new WeakMap();
-  const _deviceDefaultClampExecutors = new WeakMap();
-
-  /**
-   * Check whether a WebGPU device exposes the `indirect-first-instance` feature.
-   *
-   * @param {object | null | undefined} device
-   * @returns {boolean}
-   */
-  function deviceSupportsIndirectFirstInstance(device) {
-    if (!device || typeof device !== 'object') {
-      return false;
-    }
-    if (device.features && typeof device.features.has === 'function') {
-      return Boolean(device.features.has('indirect-first-instance'));
-    }
-    return false;
-  }
-
-  /**
-   * Resolve `maxComputeWorkgroupsPerDimension` from a WebGPU device (default 65535).
-   *
-   * @param {object | null | undefined} device
-   * @param {number} [overrideLimit]
-   * @returns {number}
-   */
-  function resolveMaxComputeWorkgroups(device, overrideLimit) {
-    if (isPosSafeIntFast(overrideLimit)) {
-      return overrideLimit;
-    }
-    const raw =
-      device &&
-      device.limits &&
-      typeof device.limits.maxComputeWorkgroupsPerDimension === 'number'
-        ? Math.floor(device.limits.maxComputeWorkgroupsPerDimension)
-        : 0;
-    return isPosSafeIntFast(raw) ? raw : DEFAULT_MAX_COMPUTE_WORKGROUPS_PER_DIMENSION;
-  }
-
-  function clampInputWordCount(kind) {
-    if (kind === INDIRECT_CLAMP_KIND.DRAW) return 4;
-    if (kind === INDIRECT_CLAMP_KIND.DRAW_INDEXED) return 5;
-    if (kind === INDIRECT_CLAMP_KIND.DISPATCH) return 3;
-    if (kind === INDIRECT_CLAMP_KIND.DISPATCH_MESH) return 3;
-    throw new TypeError(`unknown indirect clamp kind '${kind}'`);
-  }
-
-  function clampOutputWordCount(kind) {
-    if (kind === INDIRECT_CLAMP_KIND.DRAW) return 4;
-    if (kind === INDIRECT_CLAMP_KIND.DRAW_INDEXED) return 5;
-    if (kind === INDIRECT_CLAMP_KIND.DISPATCH) return 3;
-    if (kind === INDIRECT_CLAMP_KIND.DISPATCH_MESH) return 7;
-    throw new TypeError(`unknown indirect clamp kind '${kind}'`);
-  }
-
-  function clampKindNumericId(kind) {
-    if (kind === INDIRECT_CLAMP_KIND.DRAW) return 0;
-    if (kind === INDIRECT_CLAMP_KIND.DRAW_INDEXED) return 1;
-    if (kind === INDIRECT_CLAMP_KIND.DISPATCH) return 2;
-    if (kind === INDIRECT_CLAMP_KIND.DISPATCH_MESH) return 3;
-    throw new TypeError(`unknown indirect clamp kind '${kind}'`);
-  }
-
-  /**
-   * Generate a WGSL compute shader that clamps GPU-written indirect argument records
-   * (`drawIndirect` 16B, `drawIndexedIndirect` 20B, `dispatchIndirect` 12B, or
-   * `dispatchMesh` 12B -> 28B dispatch+draw pair) into a validated output indirect buffer
-   * without CPU readbacks, mirroring the G66 (#1533 / #1537) compute clamp design.
-   *
-   * @param {string} kind One of INDIRECT_CLAMP_KIND ('draw' | 'drawIndexed' | 'dispatch' | 'dispatchMesh').
-   * @param {{ workgroupSize?: number }} [options]
-   * @returns {string}
-   */
-  function generateIndirectClampWgsl(kind, options) {
-    const inWords = clampInputWordCount(kind);
-    const outWords = clampOutputWordCount(kind);
-    const wgSize =
-      options && options.workgroupSize !== undefined
-        ? options.workgroupSize
-        : DEFAULT_CLAMP_WORKGROUP_SIZE;
-    if (!Number.isInteger(wgSize) || wgSize < 1 || wgSize > 256) {
-      throw new RangeError(`workgroupSize must be an integer in [1, 256], got ${wgSize}`);
-    }
-
-    const header = [
-      'struct ClampParams {',
-      '  src_word: u32,',
-      '  stride_words: u32,',
-      '  dst_word: u32,',
-      '  command_count: u32,',
-      '  count_word: u32,',
-      '  has_count_buffer: u32,',
-      '  max_element_count: u32,',
-      '  max_instance_count: u32,',
-      '  max_group_x: u32,',
-      '  max_group_y: u32,',
-      '  max_group_z: u32,',
-      '  flags: u32,',
-      '}',
-      '@group(0) @binding(0) var<uniform> params: ClampParams;',
-      '@group(0) @binding(1) var<storage, read> src_args: array<u32>;',
-      '@group(0) @binding(2) var<storage, read> count_buf: array<u32>;',
-      '@group(0) @binding(3) var<storage, read_write> dst_args: array<u32>;',
-      '',
-      `@compute @workgroup_size(${wgSize})`,
-      'fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {',
-      '  let i = gid.x;',
-      '  if (i >= params.command_count) {',
-      '    return;',
-      '  }',
-      `  let in_words = ${inWords}u;`,
-      `  let out_words = ${outWords}u;`,
-      '  let out_base = params.dst_word + i * out_words;',
-      '  let dst_len = arrayLength(&dst_args);',
-      '  if (out_base >= dst_len || out_words > dst_len - out_base) {',
-      '    return;',
-      '  }',
-      '  var effective_count = params.command_count;',
-      '  if (params.has_count_buffer != 0u) {',
-      '    effective_count = 0u;',
-      '    if (params.count_word < arrayLength(&count_buf)) {',
-      '      effective_count = min(count_buf[params.count_word], params.command_count);',
-      '    }',
-      '  }',
-      '  let src_base = params.src_word + i * params.stride_words;',
-      '  let src_len = arrayLength(&src_args);',
-      '  let live = i < effective_count && src_base < src_len && in_words <= src_len - src_base;',
-      '  if (!live) {',
-      '    for (var k = 0u; k < out_words; k = k + 1u) {',
-      '      dst_args[out_base + k] = 0u;',
-      '    }',
-      '    return;',
-      '  }',
-    ];
-
-    let body;
-    if (kind === INDIRECT_CLAMP_KIND.DRAW) {
-      body = [
-        '  let first_vertex = src_args[src_base + 2u];',
-        '  var vertex_count = 0u;',
-        '  if (first_vertex < params.max_element_count) {',
-        '    vertex_count = min(src_args[src_base + 0u], params.max_element_count - first_vertex);',
-        '  }',
-        '  let instance_count = min(src_args[src_base + 1u], params.max_instance_count);',
-        '  var first_instance = src_args[src_base + 3u];',
-        '  if ((params.flags & 1u) != 0u) {',
-        '    first_instance = 0u;',
-        '  }',
-        '  dst_args[out_base + 0u] = vertex_count;',
-        '  dst_args[out_base + 1u] = instance_count;',
-        '  dst_args[out_base + 2u] = first_vertex;',
-        '  dst_args[out_base + 3u] = first_instance;',
-      ];
-    } else if (kind === INDIRECT_CLAMP_KIND.DRAW_INDEXED) {
-      body = [
-        '  let first_index = src_args[src_base + 2u];',
-        '  var index_count = 0u;',
-        '  if (first_index < params.max_element_count) {',
-        '    index_count = min(src_args[src_base + 0u], params.max_element_count - first_index);',
-        '  }',
-        '  let instance_count = min(src_args[src_base + 1u], params.max_instance_count);',
-        '  let base_vertex_bits = src_args[src_base + 3u];',
-        '  var first_instance = src_args[src_base + 4u];',
-        '  if ((params.flags & 1u) != 0u) {',
-        '    first_instance = 0u;',
-        '  }',
-        '  dst_args[out_base + 0u] = index_count;',
-        '  dst_args[out_base + 1u] = instance_count;',
-        '  dst_args[out_base + 2u] = first_index;',
-        '  dst_args[out_base + 3u] = base_vertex_bits;',
-        '  dst_args[out_base + 4u] = first_instance;',
-      ];
-    } else if (kind === INDIRECT_CLAMP_KIND.DISPATCH) {
-      body = [
-        '  dst_args[out_base + 0u] = min(src_args[src_base + 0u], params.max_group_x);',
-        '  dst_args[out_base + 1u] = min(src_args[src_base + 1u], params.max_group_y);',
-        '  dst_args[out_base + 2u] = min(src_args[src_base + 2u], params.max_group_z);',
-      ];
-    } else {
-      // INDIRECT_CLAMP_KIND.DISPATCH_MESH: 12B mesh dispatch -> 28B (dispatch 12B + drawIndirect 16B).
-      body = [
-        '  let gx = min(src_args[src_base + 0u], params.max_group_x);',
-        '  let gy = min(src_args[src_base + 1u], params.max_group_y);',
-        '  let gz = min(src_args[src_base + 2u], params.max_group_z);',
-        '  let total_groups = gx * gy * gz;',
-        '  var vertex_count = 0u;',
-        '  if (total_groups > 0u && params.max_element_count > 0u) {',
-        '    let max_groups_before_cap = params.max_instance_count / params.max_element_count;',
-        '    if (total_groups >= max_groups_before_cap) {',
-        '      vertex_count = params.max_instance_count;',
-        '    } else {',
-        '      vertex_count = total_groups * params.max_element_count;',
-        '    }',
-        '  }',
-        '  let inst_count = select(0u, 1u, vertex_count > 0u);',
-        '  dst_args[out_base + 0u] = gx;',
-        '  dst_args[out_base + 1u] = gy;',
-        '  dst_args[out_base + 2u] = gz;',
-        '  dst_args[out_base + 3u] = vertex_count;',
-        '  dst_args[out_base + 4u] = inst_count;',
-        '  dst_args[out_base + 5u] = 0u;',
-        '  dst_args[out_base + 6u] = 0u;',
-      ];
-    }
-
-    return header.concat(body, ['}', '']).join('\n');
-  }
-
-  /**
-   * Look up or create a cached `GPUComputePipeline` for GPU-side indirect argument clamping,
-   * keyed by `(device, kind, workgroupSize)` inside a device-scoped `WeakMap` so destroyed
-   * devices are garbage-collected automatically.
-   *
-   * @param {object} device GPUDevice
-   * @param {string} kind One of INDIRECT_CLAMP_KIND
-   * @param {{ workgroupSize?: number, _statsTarget?: object | null }} [options]
-   * @returns {{
-   *   kind: string,
-   *   workgroupSize: number,
-   *   wgsl: string,
-   *   module: object,
-   *   bindGroupLayout: object | null,
-   *   pipelineLayout: object | null,
-   *   pipeline: object,
-   *   hasDynamicParamsOffset: boolean,
-   *   cacheHit: boolean
-   * }}
-   */
-  function getOrCreateIndirectClampPipeline(device, kind, options) {
-    if (
-      !device ||
-      typeof device !== 'object' ||
-      typeof device.createShaderModule !== 'function' ||
-      typeof device.createComputePipeline !== 'function'
-    ) {
-      throw new TypeError(
-        'getOrCreateIndirectClampPipeline requires a GPUDevice with createShaderModule() and createComputePipeline()'
-      );
-    }
-    clampInputWordCount(kind);
-    const wgSize =
-      options && options.workgroupSize !== undefined
-        ? options.workgroupSize
-        : DEFAULT_CLAMP_WORKGROUP_SIZE;
-    if (!Number.isInteger(wgSize) || wgSize < 1 || wgSize > 256) {
-      throw new RangeError(`workgroupSize must be an integer in [1, 256], got ${wgSize}`);
-    }
-    const statsTarget = options && options._statsTarget ? options._statsTarget : null;
-
-    let perDevice = _deviceClampPipelineCache.get(device);
-    if (!perDevice) {
-      perDevice = new Map();
-      _deviceClampPipelineCache.set(device, perDevice);
-    }
-    const key = `${kind}:${wgSize}`;
-    const cached = perDevice.get(key);
-    if (cached && cached.pipeline && cached.pipeline.destroyed !== true) {
-      recordStat('gpuClampPipelineCacheHits', 1, statsTarget);
-      return {
-        kind: cached.kind,
-        workgroupSize: cached.workgroupSize,
-        wgsl: cached.wgsl,
-        module: cached.module,
-        bindGroupLayout: cached.bindGroupLayout,
-        pipelineLayout: cached.pipelineLayout,
-        pipeline: cached.pipeline,
-        hasDynamicParamsOffset: cached.hasDynamicParamsOffset,
-        cacheHit: true,
-      };
-    }
-
-    const wgsl = generateIndirectClampWgsl(kind, { workgroupSize: wgSize });
-    const module = device.createShaderModule({
-      label: `playgta6:indirect_clamp:${kind}`,
-      code: wgsl,
-    });
-
-    let bindGroupLayout = null;
-    let pipelineLayout = null;
-    let hasDynamicParamsOffset = false;
-    if (
-      typeof device.createBindGroupLayout === 'function' &&
-      typeof device.createPipelineLayout === 'function'
-    ) {
-      bindGroupLayout = device.createBindGroupLayout({
-        label: `playgta6:indirect_clamp_bgl:${kind}`,
-        entries: [
-          {
-            binding: 0,
-            visibility: SHADER_STAGE_COMPUTE,
-            buffer: {
-              type: 'uniform',
-              hasDynamicOffset: true,
-              minBindingSize: CLAMP_PARAMS_UNIFORM_BYTES,
-            },
-          },
-          {
-            binding: 1,
-            visibility: SHADER_STAGE_COMPUTE,
-            buffer: { type: 'read-only-storage' },
-          },
-          {
-            binding: 2,
-            visibility: SHADER_STAGE_COMPUTE,
-            buffer: { type: 'read-only-storage' },
-          },
-          {
-            binding: 3,
-            visibility: SHADER_STAGE_COMPUTE,
-            buffer: { type: 'storage' },
-          },
-        ],
-      });
-      pipelineLayout = device.createPipelineLayout({
-        label: `playgta6:indirect_clamp_pl:${kind}`,
-        bindGroupLayouts: [bindGroupLayout],
-      });
-      hasDynamicParamsOffset = true;
-    }
-
-    const pipeline = device.createComputePipeline({
-      label: `playgta6:indirect_clamp_pipe:${kind}`,
-      layout: pipelineLayout || 'auto',
-      compute: {
-        module,
-        entryPoint: 'cs_main',
-      },
-    });
-    if (!bindGroupLayout && pipeline && typeof pipeline.getBindGroupLayout === 'function') {
-      bindGroupLayout = pipeline.getBindGroupLayout(0);
-    }
-
-    const entry = {
-      kind,
-      workgroupSize: wgSize,
-      wgsl,
-      module,
-      bindGroupLayout,
-      pipelineLayout,
-      pipeline,
-      hasDynamicParamsOffset,
-    };
-    perDevice.set(key, entry);
-    recordStat('gpuClampPipelinesCreated', 1, statsTarget);
-    return {
-      kind: entry.kind,
-      workgroupSize: entry.workgroupSize,
-      wgsl: entry.wgsl,
-      module: entry.module,
-      bindGroupLayout: entry.bindGroupLayout,
-      pipelineLayout: entry.pipelineLayout,
-      pipeline: entry.pipeline,
-      hasDynamicParamsOffset: entry.hasDynamicParamsOffset,
-      cacheHit: false,
-    };
-  }
-
-  function writeClampPassResult(
-    target,
-    ok,
-    encoded,
-    kind,
-    commandCount,
-    workgroupsX,
-    dstBuffer,
-    dstOffset,
-    dstByteLength,
-    recordBytes,
-    stride,
-    zeroedFirstInstance,
-    hasCountBuffer,
-    cacheHit,
-    reason
-  ) {
-    if (target !== null) {
-      target.ok = ok;
-      target.encoded = encoded;
-      target.kind = kind;
-      target.commandCount = commandCount;
-      target.workgroupsX = workgroupsX;
-      target.dstBuffer = dstBuffer;
-      target.dstOffset = dstOffset;
-      target.dstByteLength = dstByteLength;
-      target.recordBytes = recordBytes;
-      target.stride = stride;
-      target.zeroedFirstInstance = zeroedFirstInstance;
-      target.hasCountBuffer = hasCountBuffer;
-      target.cacheHit = cacheHit;
-      target.reason = reason;
-      return target;
-    }
-    return {
-      ok,
-      encoded,
-      kind,
-      commandCount,
-      workgroupsX,
-      dstBuffer,
-      dstOffset,
-      dstByteLength,
-      recordBytes,
-      stride,
-      zeroedFirstInstance,
-      hasCountBuffer,
-      cacheHit,
-      reason,
-    };
-  }
-
-  /**
-   * Reusable GPU-side `ExecuteIndirect` compute clamp pass manager (`GpuIndirectClampPass`,
-   * aliased as `IndirectClampExecutor`). Caches per-kind `GPUComputePipeline` objects via
-   * device WeakMap, caches bind groups per `(pipeline, srcBuffer, countBuffer, dstBuffer)`,
-   * manages a 256B-aligned uniform parameter ring + optional clamped indirect output ring,
-   * and encodes clamp dispatches with zero per-draw GC allocations on the hot path.
-   */
-  class GpuIndirectClampPass {
-    /**
-     * @param {object} options
-     * @param {object} options.device GPUDevice
-     * @param {number} [options.workgroupSize=64]
-     * @param {number} [options.maxParamsSlots=64]
-     * @param {number} [options.outputRingBytes=65536]
-     * @param {boolean} [options.indirectFirstInstance] Override device feature check.
-     * @param {number} [options.maxComputeWorkgroupsPerDimension] Override device limit.
-     * @param {string} [options.label='playgta6-indirect-clamp']
-     */
-    constructor(options) {
-      if (!options || typeof options !== 'object' || !options.device) {
-        throw new TypeError('GpuIndirectClampPass requires an options object with a device');
-      }
-      this.device = options.device;
-      this.workgroupSize =
-        options.workgroupSize === undefined
-          ? DEFAULT_CLAMP_WORKGROUP_SIZE
-          : options.workgroupSize;
-      if (!Number.isInteger(this.workgroupSize) || this.workgroupSize < 1 || this.workgroupSize > 256) {
-        throw new RangeError(`workgroupSize must be an integer in [1, 256], got ${this.workgroupSize}`);
-      }
-      this.maxParamsSlots =
-        options.maxParamsSlots === undefined ? DEFAULT_CLAMP_PARAMS_SLOTS : options.maxParamsSlots;
-      assertPositiveInteger(this.maxParamsSlots, 'maxParamsSlots');
-      this.outputRingBytes =
-        options.outputRingBytes === undefined
-          ? DEFAULT_CLAMP_OUTPUT_BYTES
-          : options.outputRingBytes;
-      assertPositiveInteger(this.outputRingBytes, 'outputRingBytes');
-      if (!isAligned4Fast(this.outputRingBytes)) {
-        this.outputRingBytes = Math.ceil(this.outputRingBytes / 4) * 4;
-      }
-      this.indirectFirstInstance =
-        options.indirectFirstInstance !== undefined
-          ? Boolean(options.indirectFirstInstance)
-          : deviceSupportsIndirectFirstInstance(this.device);
-      this.maxComputeWorkgroupsPerDimension = resolveMaxComputeWorkgroups(
-        this.device,
-        options.maxComputeWorkgroupsPerDimension
-      );
-      this.label = options.label || 'playgta6-indirect-clamp';
-      this.destroyed = false;
-
-      // Reusable hot-path scratch objects (zero per-draw heap allocations).
-      this._paramsU32 = new Uint32Array(CLAMP_PARAMS_UNIFORM_BYTES >>> 2);
-      this._dynOffsets = new Uint32Array(1);
-      this._computePassDesc = { label: `${this.label}:pass` };
-      this._bgEntries = [
-        { binding: 0, resource: { buffer: null, offset: 0, size: CLAMP_PARAMS_UNIFORM_BYTES } },
-        { binding: 1, resource: { buffer: null } },
-        { binding: 2, resource: { buffer: null } },
-        { binding: 3, resource: { buffer: null } },
-      ];
-      this._bgDescriptor = {
-        label: `${this.label}:bg`,
-        layout: null,
-        entries: this._bgEntries,
-      };
-      this._scratchResult = writeClampPassResult(
-        null,
-        false,
-        false,
-        INDIRECT_CLAMP_KIND.DRAW,
-        0,
-        0,
-        null,
-        0,
-        0,
-        0,
-        0,
-        false,
-        false,
-        false,
-        null
-      );
-
-      this._paramsBuffer = null;
-      this._paramsSlotCursor = 0;
-      this._outputRingBuffer = null;
-      this._outputRingCursor = 0;
-
-      // Bind-group cache keyed by integer resource IDs to avoid per-draw createBindGroup().
-      this._resourceIds = new WeakMap();
-      this._nextResourceId = 0;
-      this._bgCache = new Map();
-      this._maxBgCacheEntries = 256;
-      this._stats = createEmptyStats();
-      this._bgCacheHits = 0;
-      this._bgCacheMisses = 0;
-    }
-
-    _getResId(obj) {
-      if (!obj || typeof obj !== 'object') {
-        return 0;
-      }
-      let id = this._resourceIds.get(obj);
-      if (id === undefined) {
-        this._nextResourceId += 1;
-        id = this._nextResourceId;
-        this._resourceIds.set(obj, id);
-      }
-      return id;
-    }
-
-    _ensureParamsBuffer(hasDynamicOffset) {
-      const neededSlots = hasDynamicOffset ? this.maxParamsSlots : 1;
-      const neededBytes = neededSlots * CLAMP_PARAMS_SLOT_STRIDE;
-      if (
-        this._paramsBuffer &&
-        this._paramsBuffer.destroyed !== true &&
-        (typeof this._paramsBuffer.size !== 'number' || this._paramsBuffer.size >= neededBytes)
-      ) {
-        return this._paramsBuffer;
-      }
-      if (this._paramsBuffer && typeof this._paramsBuffer.destroy === 'function') {
-        try {
-          this._paramsBuffer.destroy();
-        } catch (_err) {
-          // Ignore already-destroyed device buffer.
-        }
-      }
-      this._paramsBuffer = this.device.createBuffer({
-        label: `${this.label}:params`,
-        size: neededBytes,
-        usage: BUFFER_USAGE.UNIFORM | BUFFER_USAGE.COPY_DST,
-      });
-      this._paramsSlotCursor = 0;
-      this._bgCache.clear();
-      return this._paramsBuffer;
-    }
-
-    _ensureOutputRingBuffer(minBytes) {
-      if (
-        this._outputRingBuffer &&
-        this._outputRingBuffer.destroyed !== true &&
-        (typeof this._outputRingBuffer.size !== 'number' || this._outputRingBuffer.size >= minBytes)
-      ) {
-        return this._outputRingBuffer;
-      }
-      const nextSize = Math.max(this.outputRingBytes, Math.ceil(minBytes / 4) * 4);
-      if (this._outputRingBuffer && typeof this._outputRingBuffer.destroy === 'function') {
-        try {
-          this._outputRingBuffer.destroy();
-        } catch (_err) {
-          // Ignore already-destroyed device buffer.
-        }
-      }
-      this._outputRingBuffer = this.device.createBuffer({
-        label: `${this.label}:output-ring`,
-        size: nextSize,
-        usage:
-          BUFFER_USAGE.INDIRECT |
-          BUFFER_USAGE.STORAGE |
-          BUFFER_USAGE.COPY_DST |
-          BUFFER_USAGE.COPY_SRC,
-      });
-      this.outputRingBytes = nextSize;
-      this._outputRingCursor = 0;
-      this._bgCache.clear();
-      return this._outputRingBuffer;
-    }
-
-    _allocateOutputWindow(byteLength) {
-      const alignedLen = Math.ceil(byteLength / 4) * 4;
-      const buf = this._ensureOutputRingBuffer(alignedLen);
-      const bufSize = typeof buf.size === 'number' ? buf.size : this.outputRingBytes;
-      if (this._outputRingCursor + alignedLen > bufSize) {
-        this._outputRingCursor = 0;
-      }
-      const offset = this._outputRingCursor;
-      this._outputRingCursor += alignedLen;
-      return offset;
-    }
-
-    _getOrCreateClampBindGroup(pipeInfo, paramsBuffer, srcBuffer, countBuffer, dstBuffer, paramsOffset) {
-      const dynamic = pipeInfo.hasDynamicParamsOffset;
-      const keyOffset = dynamic ? 0 : paramsOffset;
-      const key =
-        `${this._getResId(pipeInfo.pipeline)}:` +
-        `${this._getResId(paramsBuffer)}:${keyOffset}:` +
-        `${this._getResId(srcBuffer)}:` +
-        `${this._getResId(countBuffer)}:` +
-        `${this._getResId(dstBuffer)}`;
-
-      const cached = this._bgCache.get(key);
-      if (
-        cached &&
-        cached.bg &&
-        cached.bg.destroyed !== true &&
-        cached.paramsBuffer === paramsBuffer &&
-        cached.srcBuffer === srcBuffer &&
-        cached.countBuffer === countBuffer &&
-        cached.dstBuffer === dstBuffer &&
-        paramsBuffer.destroyed !== true &&
-        srcBuffer.destroyed !== true &&
-        countBuffer.destroyed !== true &&
-        dstBuffer.destroyed !== true
-      ) {
-        this._bgCacheHits += 1;
-        return cached.bg;
-      }
-
-      this._bgCacheMisses += 1;
-      this._bgEntries[0].resource.buffer = paramsBuffer;
-      this._bgEntries[0].resource.offset = keyOffset;
-      this._bgEntries[0].resource.size = CLAMP_PARAMS_UNIFORM_BYTES;
-      this._bgEntries[1].resource.buffer = srcBuffer;
-      this._bgEntries[2].resource.buffer = countBuffer;
-      this._bgEntries[3].resource.buffer = dstBuffer;
-      this._bgDescriptor.layout = pipeInfo.bindGroupLayout;
-
-      const bg = this.device.createBindGroup(this._bgDescriptor);
-      if (this._bgCache.size >= this._maxBgCacheEntries) {
-        const oldestKey = this._bgCache.keys().next().value;
-        this._bgCache.delete(oldestKey);
-      }
-      this._bgCache.set(key, {
-        bg,
-        paramsBuffer,
-        srcBuffer,
-        countBuffer,
-        dstBuffer,
-      });
-      return bg;
-    }
-
-    /**
-     * Reset per-frame parameter-slot and output-ring cursors (call at frame start).
-     */
-    resetFrame() {
-      this._paramsSlotCursor = 0;
-      this._outputRingCursor = 0;
-    }
-
-    /**
-     * Encode a GPU compute clamp pass for `kind` ('draw' | 'drawIndexed' | 'dispatch' | 'dispatchMesh').
-     * Accepts either a `GPUCommandEncoder` (opens and ends a compute pass) or an active
-     * `GPUComputePassEncoder` (encodes directly onto the open pass for batching).
-     * Pass a preallocated `out` object (or `options.out`) for zero per-draw GC allocations.
-     *
-     * @param {object} passOrEncoder GPUCommandEncoder or GPUComputePassEncoder
-     * @param {string} kind INDIRECT_CLAMP_KIND
-     * @param {object} options
-     * @param {object} options.srcBuffer Source GPU-written indirect buffer (STORAGE)
-     * @param {number} [options.srcOffset=0] 4-byte-aligned byte offset in `srcBuffer`
-     * @param {number} [options.stride] Source byte stride (>= input record bytes, multiple of 4)
-     * @param {number} [options.commandCount=1] Number of commands (`count` / `maxCommandCount` aliases)
-     * @param {object} [options.dstBuffer] Output indirect buffer (STORAGE | INDIRECT); uses managed ring if omitted
-     * @param {number} [options.dstOffset=0] 4-byte-aligned byte offset in `dstBuffer`
-     * @param {object} [options.countBuffer] Optional GPU count buffer (u32 at `countOffset`)
-     * @param {number} [options.countOffset=0] 4-byte-aligned byte offset in `countBuffer`
-     * @param {number} [options.maxVertexCount] Upper bound for draw `vertexCount` (default U32_MAX)
-     * @param {number} [options.maxIndexCount] Upper bound for drawIndexed `indexCount` (default U32_MAX)
-     * @param {number} [options.maxMeshVerticesPerGroup] Vertices per mesh group for `dispatchMesh`
-     * @param {number} [options.maxMeshTotalVertices] Total vertex cap for `dispatchMesh`
-     * @param {number} [options.maxInstanceCount] Upper bound for `instanceCount` (default U32_MAX)
-     * @param {number} [options.maxWorkgroupsX] Upper bound for workgroups X (default device limit)
-     * @param {number} [options.maxWorkgroupsY] Upper bound for workgroups Y (default device limit)
-     * @param {number} [options.maxWorkgroupsZ] Upper bound for workgroups Z (default device limit)
-     * @param {boolean} [options.indirectFirstInstance] Override `indirect-first-instance` gating
-     * @param {number} [options.maxIndirectBatchCount=4096]
-     * @param {boolean} [options.clampBatch=true]
-     * @param {object} [options.out]
-     * @param {object} [out]
-     */
-    encodeClamp(passOrEncoder, kind, options, out) {
-      const hasOpts = options !== undefined && options !== null && typeof options === 'object';
-      const outTarget = resolveOutTarget(options, out);
-      if (this.destroyed) {
-        return writeClampPassResult(
-          outTarget,
-          false,
-          false,
-          kind,
-          0,
-          0,
-          null,
-          0,
-          0,
-          0,
-          0,
-          false,
-          false,
-          false,
-          'DESTROYED'
-        );
-      }
-
-      let inWords;
-      let outWords;
-      try {
-        inWords = clampInputWordCount(kind);
-        outWords = clampOutputWordCount(kind);
-      } catch (_err) {
-        recordBoundsRejection(this._stats);
-        return writeClampPassResult(
-          outTarget,
-          false,
-          false,
-          kind,
-          0,
-          0,
-          null,
-          0,
-          0,
-          0,
-          0,
-          false,
-          false,
-          false,
-          'UNKNOWN_KIND'
-        );
-      }
-
-      const inBytes = inWords * 4;
-      const outBytes = outWords * 4;
-      const isEncoder = Boolean(
-        passOrEncoder && typeof passOrEncoder.beginComputePass === 'function'
-      );
-      const isComputePass = Boolean(
-        passOrEncoder &&
-          typeof passOrEncoder.setPipeline === 'function' &&
-          typeof passOrEncoder.setBindGroup === 'function' &&
-          typeof passOrEncoder.dispatchWorkgroups === 'function'
-      );
-      if (!isEncoder && !isComputePass) {
-        recordBoundsRejection(this._stats);
-        return writeClampPassResult(
-          outTarget,
-          false,
-          false,
-          kind,
-          0,
-          0,
-          null,
-          0,
-          0,
-          outBytes,
-          outBytes,
-          false,
-          false,
-          false,
-          'INVALID_PASS_OR_ENCODER'
-        );
-      }
-
-      if (!hasOpts) {
-        recordBoundsRejection(this._stats);
-        return writeClampPassResult(
-          outTarget,
-          false,
-          false,
-          kind,
-          0,
-          0,
-          null,
-          0,
-          0,
-          outBytes,
-          outBytes,
-          false,
-          false,
-          false,
-          'INVALID_OPTIONS'
-        );
-      }
-
-      const srcBuffer = options.srcBuffer !== undefined ? options.srcBuffer : options.buffer;
-      const srcOffset = options.srcOffset !== undefined ? options.srcOffset : options.offset || 0;
-      const stride = options.stride !== undefined ? options.stride : inBytes;
-      const rawCount =
-        options.commandCount !== undefined
-          ? options.commandCount
-          : options.count !== undefined
-            ? options.count
-            : options.maxCommandCount !== undefined
-              ? options.maxCommandCount
-              : 1;
-      const maxBatch =
-        options.maxIndirectBatchCount !== undefined
-          ? options.maxIndirectBatchCount
-          : DEFAULT_MAX_INDIRECT_BATCH_COUNT;
-      const clampBatch = options.clampBatch !== false;
-
-      if (!isNonNegSafeIntFast(rawCount)) {
-        recordBoundsRejection(this._stats);
-        return writeClampPassResult(
-          outTarget,
-          false,
-          false,
-          kind,
-          0,
-          0,
-          null,
-          0,
-          0,
-          outBytes,
-          outBytes,
-          false,
-          false,
-          false,
-          'INVALID_COUNT'
-        );
-      }
-      if (rawCount === 0) {
-        recordStat('zeroBatchSkips', 1, this._stats);
-        recordStat('zeroCountElided', 1, this._stats);
-        return writeClampPassResult(
-          outTarget,
-          true,
-          false,
-          kind,
-          0,
-          0,
-          options.dstBuffer || null,
-          options.dstOffset || 0,
-          0,
-          outBytes,
-          outBytes,
-          false,
-          false,
-          false,
-          'ZERO_COUNT'
-        );
-      }
-
-      let commandCount = rawCount;
-      if (isPosSafeIntFast(maxBatch) && commandCount > maxBatch) {
-        if (!clampBatch) {
-          recordBatchLimitRejected(this._stats);
-          return writeClampPassResult(
-            outTarget,
-            false,
-            false,
-            kind,
-            0,
-            0,
-            null,
-            0,
-            0,
-            outBytes,
-            outBytes,
-            false,
-            false,
-            false,
-            'BATCH_LIMIT_EXCEEDED'
-          );
-        }
-        commandCount = maxBatch;
-        recordBatchClamped(this._stats);
-      }
-
-      if (!srcBuffer || typeof srcBuffer !== 'object' || srcBuffer.destroyed === true) {
-        recordRangeRejection(
-          srcBuffer && srcBuffer.destroyed ? RANGE_DESTROYED_BUFFER : RANGE_NOT_INDIRECT,
-          this._stats,
-          commandCount,
-          true
-        );
-        return writeClampPassResult(
-          outTarget,
-          false,
-          false,
-          kind,
-          0,
-          0,
-          null,
-          0,
-          0,
-          outBytes,
-          outBytes,
-          false,
-          false,
-          false,
-          srcBuffer && srcBuffer.destroyed ? 'DESTROYED_BUFFER' : 'INVALID_SRC_BUFFER'
-        );
-      }
-      if (!isNonNegSafeIntFast(srcOffset) || !isAligned4Fast(srcOffset)) {
-        recordRangeRejection(RANGE_MISALIGNED_OFFSET, this._stats, commandCount, true);
-        return writeClampPassResult(
-          outTarget,
-          false,
-          false,
-          kind,
-          0,
-          0,
-          null,
-          0,
-          0,
-          outBytes,
-          outBytes,
-          false,
-          false,
-          false,
-          'MISALIGNED_OFFSET'
-        );
-      }
-      if (!isPosSafeIntFast(stride) || stride < inBytes || !isAligned4Fast(stride)) {
-        recordBoundsRejection(this._stats);
-        return writeClampPassResult(
-          outTarget,
-          false,
-          false,
-          kind,
-          0,
-          0,
-          null,
-          0,
-          0,
-          outBytes,
-          outBytes,
-          false,
-          false,
-          false,
-          'INVALID_STRIDE'
-        );
-      }
-
-      const countBuffer = options.countBuffer || null;
-      const countOffset = options.countOffset || 0;
-      const hasCountBuffer = countBuffer !== null;
-      if (hasCountBuffer) {
-        if (typeof countBuffer !== 'object' || countBuffer.destroyed === true) {
-          recordBoundsRejection(this._stats);
-          return writeClampPassResult(
-            outTarget,
-            false,
-            false,
-            kind,
-            0,
-            0,
-            null,
-            0,
-            0,
-            outBytes,
-            outBytes,
-            false,
-            true,
-            false,
-            'INVALID_COUNT_BUFFER'
-          );
-        }
-        if (!isNonNegSafeIntFast(countOffset) || !isAligned4Fast(countOffset)) {
-          recordRangeRejection(RANGE_MISALIGNED_OFFSET, this._stats, 1, true);
-          return writeClampPassResult(
-            outTarget,
-            false,
-            false,
-            kind,
-            0,
-            0,
-            null,
-            0,
-            0,
-            outBytes,
-            outBytes,
-            false,
-            true,
-            false,
-            'MISALIGNED_COUNT_OFFSET'
-          );
-        }
-      }
-
-      const dstByteLength = commandCount * outBytes;
-      let dstBuffer = options.dstBuffer || null;
-      let dstOffset = options.dstOffset !== undefined ? options.dstOffset : 0;
-      if (dstBuffer !== null) {
-        if (typeof dstBuffer !== 'object' || dstBuffer.destroyed === true) {
-          recordRangeRejection(RANGE_DESTROYED_BUFFER, this._stats, commandCount, true);
-          return writeClampPassResult(
-            outTarget,
-            false,
-            false,
-            kind,
-            0,
-            0,
-            null,
-            0,
-            0,
-            outBytes,
-            outBytes,
-            false,
-            hasCountBuffer,
-            false,
-            'INVALID_DST_BUFFER'
-          );
-        }
-        if (!isNonNegSafeIntFast(dstOffset) || !isAligned4Fast(dstOffset)) {
-          recordRangeRejection(RANGE_MISALIGNED_OFFSET, this._stats, commandCount, true);
-          return writeClampPassResult(
-            outTarget,
-            false,
-            false,
-            kind,
-            0,
-            0,
-            null,
-            0,
-            0,
-            outBytes,
-            outBytes,
-            false,
-            hasCountBuffer,
-            false,
-            'MISALIGNED_DST_OFFSET'
-          );
-        }
-        if (typeof dstBuffer.size === 'number' && dstOffset + dstByteLength > dstBuffer.size) {
-          recordRangeRejection(RANGE_OUT_OF_BOUNDS, this._stats, commandCount, true);
-          return writeClampPassResult(
-            outTarget,
-            false,
-            false,
-            kind,
-            0,
-            0,
-            null,
-            0,
-            0,
-            outBytes,
-            outBytes,
-            false,
-            hasCountBuffer,
-            false,
-            'OUT_OF_BOUNDS'
-          );
-        }
-      } else {
-        dstOffset = this._allocateOutputWindow(dstByteLength);
-        dstBuffer = this._outputRingBuffer;
-      }
-
-      const pipeInfo = getOrCreateIndirectClampPipeline(this.device, kind, {
-        workgroupSize: this.workgroupSize,
-        _statsTarget: this._stats,
-      });
-
-      const paramsBuffer = this._ensureParamsBuffer(pipeInfo.hasDynamicParamsOffset);
-      let paramsOffset = 0;
-      if (pipeInfo.hasDynamicParamsOffset) {
-        if (this._paramsSlotCursor >= this.maxParamsSlots) {
-          this._paramsSlotCursor = 0;
-        }
-        paramsOffset = this._paramsSlotCursor * CLAMP_PARAMS_SLOT_STRIDE;
-        this._paramsSlotCursor += 1;
-      }
-
-      const allowFirstInstance =
-        options.indirectFirstInstance !== undefined
-          ? Boolean(options.indirectFirstInstance)
-          : this.indirectFirstInstance;
-      const isDrawKind =
-        kind === INDIRECT_CLAMP_KIND.DRAW || kind === INDIRECT_CLAMP_KIND.DRAW_INDEXED;
-      const zeroFirstInstance = isDrawKind && !allowFirstInstance;
-
-      let maxElementCount = U32_MAX;
-      if (kind === INDIRECT_CLAMP_KIND.DRAW) {
-        if (isNonNegSafeIntFast(options.maxVertexCount)) {
-          maxElementCount = Math.min(options.maxVertexCount, U32_MAX);
-        }
-      } else if (kind === INDIRECT_CLAMP_KIND.DRAW_INDEXED) {
-        if (isNonNegSafeIntFast(options.maxIndexCount)) {
-          maxElementCount = Math.min(options.maxIndexCount, U32_MAX);
-        }
-      } else if (kind === INDIRECT_CLAMP_KIND.DISPATCH_MESH) {
-        maxElementCount = isNonNegSafeIntFast(options.maxMeshVerticesPerGroup)
-          ? Math.min(options.maxMeshVerticesPerGroup, U32_MAX)
-          : 256 * 3;
-      }
-
-      let maxInstanceCount = U32_MAX;
-      if (kind === INDIRECT_CLAMP_KIND.DISPATCH_MESH) {
-        if (isNonNegSafeIntFast(options.maxMeshTotalVertices)) {
-          maxInstanceCount = Math.min(options.maxMeshTotalVertices, U32_MAX);
-        }
-      } else if (isNonNegSafeIntFast(options.maxInstanceCount)) {
-        maxInstanceCount = Math.min(options.maxInstanceCount, U32_MAX);
-      }
-
-      const maxGroupDefault = this.maxComputeWorkgroupsPerDimension;
-      const maxGroupX = isNonNegSafeIntFast(options.maxWorkgroupsX)
-        ? Math.min(options.maxWorkgroupsX, maxGroupDefault)
-        : maxGroupDefault;
-      const maxGroupY = isNonNegSafeIntFast(options.maxWorkgroupsY)
-        ? Math.min(options.maxWorkgroupsY, maxGroupDefault)
-        : maxGroupDefault;
-      const maxGroupZ = isNonNegSafeIntFast(options.maxWorkgroupsZ)
-        ? Math.min(options.maxWorkgroupsZ, maxGroupDefault)
-        : maxGroupDefault;
-
-      const u32 = this._paramsU32;
-      u32[0] = (srcOffset / 4) >>> 0;
-      u32[1] = (stride / 4) >>> 0;
-      u32[2] = (dstOffset / 4) >>> 0;
-      u32[3] = commandCount >>> 0;
-      u32[4] = (countOffset / 4) >>> 0;
-      u32[5] = hasCountBuffer ? 1 : 0;
-      u32[6] = maxElementCount >>> 0;
-      u32[7] = maxInstanceCount >>> 0;
-      u32[8] = maxGroupX >>> 0;
-      u32[9] = maxGroupY >>> 0;
-      u32[10] = maxGroupZ >>> 0;
-      u32[11] = zeroFirstInstance ? 1 : 0;
-
-      if (this.device.queue && typeof this.device.queue.writeBuffer === 'function') {
-        this.device.queue.writeBuffer(paramsBuffer, paramsOffset, u32);
-      }
-
-      const effectiveCountBuf = hasCountBuffer ? countBuffer : srcBuffer;
-      const bindGroup = this._getOrCreateClampBindGroup(
-        pipeInfo,
-        paramsBuffer,
-        srcBuffer,
-        effectiveCountBuf,
-        dstBuffer,
-        paramsOffset
-      );
-
-      const workgroupsX = Math.ceil(commandCount / this.workgroupSize);
-      const computePass = isComputePass
-        ? passOrEncoder
-        : passOrEncoder.beginComputePass(this._computePassDesc);
-
-      computePass.setPipeline(pipeInfo.pipeline);
-      if (pipeInfo.hasDynamicParamsOffset) {
-        this._dynOffsets[0] = paramsOffset;
-        computePass.setBindGroup(0, bindGroup, this._dynOffsets);
-      } else {
-        computePass.setBindGroup(0, bindGroup);
-      }
-      computePass.dispatchWorkgroups(workgroupsX, 1, 1);
-
-      if (!isComputePass && typeof computePass.end === 'function') {
-        computePass.end();
-      }
-
-      recordStat('gpuClampPassesEncoded', 1, this._stats);
-      recordStat('gpuClampCommandsClamped', commandCount, this._stats);
-      if (zeroFirstInstance) {
-        recordStat('gpuClampFirstInstanceZeroed', commandCount, this._stats);
-      }
-      if (hasCountBuffer) {
-        recordStat('gpuClampCountBuffersBound', 1, this._stats);
-      }
-
-      return writeClampPassResult(
-        outTarget,
-        true,
-        true,
-        kind,
-        commandCount,
-        workgroupsX,
-        dstBuffer,
-        dstOffset,
-        dstByteLength,
-        outBytes,
-        outBytes,
-        zeroFirstInstance,
-        hasCountBuffer,
-        pipeInfo.cacheHit,
-        null
-      );
-    }
-
-    clampDrawIndirect(passOrEncoder, options, out) {
-      return this.encodeClamp(passOrEncoder, INDIRECT_CLAMP_KIND.DRAW, options, out);
-    }
-
-    clampDrawIndexedIndirect(passOrEncoder, options, out) {
-      return this.encodeClamp(passOrEncoder, INDIRECT_CLAMP_KIND.DRAW_INDEXED, options, out);
-    }
-
-    clampDispatchIndirect(passOrEncoder, options, out) {
-      return this.encodeClamp(passOrEncoder, INDIRECT_CLAMP_KIND.DISPATCH, options, out);
-    }
-
-    clampDispatchMeshIndirect(passOrEncoder, options, out) {
-      return this.encodeClamp(passOrEncoder, INDIRECT_CLAMP_KIND.DISPATCH_MESH, options, out);
-    }
-
-    getStats() {
-      return {
-        gpuClampPassesEncoded: this._stats.gpuClampPassesEncoded,
-        gpuClampCommandsClamped: this._stats.gpuClampCommandsClamped,
-        gpuClampPipelinesCreated: this._stats.gpuClampPipelinesCreated,
-        gpuClampPipelineCacheHits: this._stats.gpuClampPipelineCacheHits,
-        gpuClampFirstInstanceZeroed: this._stats.gpuClampFirstInstanceZeroed,
-        gpuClampCountBuffersBound: this._stats.gpuClampCountBuffersBound,
-        boundsRejectedCount: this._stats.boundsRejectedCount,
-        batchClampedCount: this._stats.batchClampedCount,
-        batchLimitRejectedCount: this._stats.batchLimitRejectedCount,
-        zeroBatchSkips: this._stats.zeroBatchSkips,
-        zeroCountElided: this._stats.zeroCountElided,
-        bindGroupCacheHits: this._bgCacheHits,
-        bindGroupCacheMisses: this._bgCacheMisses,
-        bindGroupCacheSize: this._bgCache.size,
-        indirectFirstInstance: this.indirectFirstInstance,
-        maxComputeWorkgroupsPerDimension: this.maxComputeWorkgroupsPerDimension,
-        destroyed: this.destroyed,
-      };
-    }
-
-    resetStats() {
-      this._stats = createEmptyStats();
-      this._bgCacheHits = 0;
-      this._bgCacheMisses = 0;
-    }
-
-    destroy() {
-      if (this.destroyed) {
-        return;
-      }
-      this.destroyed = true;
-      if (this._paramsBuffer && typeof this._paramsBuffer.destroy === 'function') {
-        try {
-          this._paramsBuffer.destroy();
-        } catch (_err) {
-          // Ignore device-lost cleanup errors.
-        }
-      }
-      if (this._outputRingBuffer && typeof this._outputRingBuffer.destroy === 'function') {
-        try {
-          this._outputRingBuffer.destroy();
-        } catch (_err) {
-          // Ignore device-lost cleanup errors.
-        }
-      }
-      this._paramsBuffer = null;
-      this._outputRingBuffer = null;
-      this._bgCache.clear();
-    }
-  }
-
-  /**
-   * Standalone helper to encode a GPU compute clamp pass for `draw`, `drawIndexed`,
-   * `dispatch`, or `dispatchMesh` indirect arguments, caching pipelines & parameter rings
-   * per `GPUDevice` via `WeakMap` (or using a caller-supplied `options.clampExecutor`).
-   *
-   * @param {object} passOrEncoder GPUCommandEncoder or GPUComputePassEncoder
-   * @param {string} kind INDIRECT_CLAMP_KIND
-   * @param {object} options Must include `srcBuffer` and either `clampExecutor` or `device`
-   * @param {object} [out] Optional preallocated scratch result object
-   */
-  function encodeClampedIndirectPass(passOrEncoder, kind, options, out) {
-    const hasOpts = options !== undefined && options !== null && typeof options === 'object';
-    let executor = hasOpts ? options.clampExecutor || null : null;
-    if (!executor) {
-      const device = hasOpts ? options.device : null;
-      if (!device || typeof device !== 'object') {
-        throw new TypeError(
-          'encodeClampedIndirectPass requires options.clampExecutor or options.device'
-        );
-      }
-      executor = _deviceDefaultClampExecutors.get(device);
-      if (!executor || executor.destroyed) {
-        executor = new GpuIndirectClampPass({
-          device,
-          workgroupSize: options.workgroupSize,
-          indirectFirstInstance: options.indirectFirstInstance,
-          maxComputeWorkgroupsPerDimension: options.maxComputeWorkgroupsPerDimension,
-        });
-        _deviceDefaultClampExecutors.set(device, executor);
-      }
-    }
-    return executor.encodeClamp(passOrEncoder, kind, options, out);
-  }
 
   function writeMeshOrchestrationResult(
     target,
@@ -5501,23 +3022,22 @@
     };
   }
 
-  const _meshClampScratch = writeClampPassResult(
-    null,
-    false,
-    false,
-    INDIRECT_CLAMP_KIND.DISPATCH,
-    0,
-    0,
-    null,
-    0,
-    0,
-    0,
-    0,
-    false,
-    false,
-    false,
-    null
-  );
+  const _meshClampScratch = {
+    ok: false,
+    encoded: false,
+    kind: INDIRECT_CLAMP_KIND.DISPATCH,
+    commandCount: 0,
+    workgroupsX: 0,
+    dstBuffer: null,
+    dstOffset: 0,
+    dstByteLength: 0,
+    recordBytes: 0,
+    stride: 0,
+    zeroedFirstInstance: false,
+    hasCountBuffer: false,
+    cacheHit: false,
+    reason: null,
+  };
   const _meshClampOptsScratch = {
     device: null,
     clampExecutor: null,
@@ -5538,6 +3058,13 @@
     indirectFirstInstance: undefined,
   };
   const _meshDrawBatchScratch = {};
+  const _meshDrawBatchOptsScratch = {
+    indexed: false,
+    count: 1,
+    baseOffset: 0,
+    stride: DRAW_INDIRECT_BYTES,
+    useNative: false,
+  };
 
   /**
    * Orchestrate a lowered mesh-shader compute-then-draw pipeline (#1537 / #1552):
@@ -5961,16 +3488,16 @@
       drawsIssued = dr.executed;
       drawReason = dr.reason;
     } else {
+      const bo = _meshDrawBatchOptsScratch;
+      bo.indexed = indexed;
+      bo.count = drawCount;
+      bo.baseOffset = finalDrawOff;
+      bo.stride = finalDrawStride;
+      bo.useNative = Boolean(spec.useNativeMultiDraw);
       const br = dispatchIndirectBatch(
         renderPass,
         finalDrawBuf,
-        {
-          indexed,
-          count: drawCount,
-          baseOffset: finalDrawOff,
-          stride: finalDrawStride,
-          useNative: Boolean(spec.useNativeMultiDraw),
-        },
+        bo,
         _meshDrawBatchScratch
       );
       drawOk = br.ok;
@@ -6038,6 +3565,9 @@
     encodeDrawIndirect,
     encodeDrawIndexedIndirect,
     encodeDispatchIndirect,
+    encodeDrawIndirectInto,
+    encodeDrawIndexedIndirectInto,
+    encodeDispatchIndirectInto,
     decodeDrawIndirect,
     decodeDrawIndexedIndirect,
     decodeDispatchIndirect,

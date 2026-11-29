@@ -13,6 +13,7 @@
 #include "gpu/d3d12_guest_objects.h"
 #include "gpu/d3d12_guest_resources.h"
 #include "gpu/d3d12_xs_exports.h"
+#include "gpu/small_texture_pool.h"
 #include "guest/com_bridge.h"
 #include "guest/guest_runtime.h"
 #include "os/vmem.h"
@@ -635,6 +636,114 @@ void test_copy_edge_cases_fallbacks_and_device_lifecycle() {
     }
 }
 
+// With the consumer's CopyTexture packet (gpu_texture_copy), a copy into a destination that is neither a
+// render target nor a UAV becomes a plain texture-to-texture copy instead of being skipped.
+void test_native_copy_for_plain_destination() {
+    gpu::set_gpu_texture_copy(true);
+    Harness h;
+    const uint64_t dev = h.create_device();
+    const uint64_t q = h.create_queue(dev);
+    const uint64_t alloc = h.create_allocator(dev);
+    const uint64_t list = h.create_list(dev, alloc);
+    com::Ref<dg::Device> hdev = dx::current_device();
+
+    const uint64_t src = h.create_committed(dev, tex2d_desc(32, 32, 28, 0));
+    const uint64_t dst = h.create_committed(dev, tex2d_desc(32, 32, 28, 0));
+    const uint64_t other_fmt = h.create_committed(dev, tex2d_desc(32, 32, 10 /* RGBA16F */, 0));
+
+    CHECK(static_cast<int32_t>(h.vcall(list, 10 /* Reset */, {alloc, 0})) == 0);
+    const size_t mark = h.captured.size();
+
+    // CopyResource: whole texture.
+    h.vcall(list, 17 /* CopyResource */, {dst, src});
+    // CopyTextureRegion: a sub box (4..12 x 8..16) to (2, 6).
+    dg::GuestTextureCopyLocation dloc{}, sloc{};
+    dloc.pResource = dst;
+    sloc.pResource = src;
+    dg::GuestBox box{4, 8, 0, 12, 16, 1};
+    h.vcall(list, 16 /* CopyTextureRegion */, {h.put(dloc), 2, 6, 0, h.put(sloc), h.put(box)});
+    // Formats that are not copy-compatible stay skipped (counted).
+    h.vcall(list, 17 /* CopyResource */, {other_fmt, src});
+    CHECK(hdev->stats().unsupported_copies == 1);
+    CHECK(dg::work_total(dg::Work::CopySkipFormat) >= 1);  // counted by reason
+    CHECK(static_cast<int32_t>(h.vcall(list, 9 /* Close */)) == 0);
+    h.execute(q, {list});
+
+    const auto ps = parse_packets(h.captured, mark);
+    CHECK(count_op(ps, GpuOpcode::BeginRenderPass) == 0);
+    CHECK(count_op(ps, GpuOpcode::DispatchCompute) == 0);
+    std::vector<GpuCopyTexturePayload> copies;
+    for (const Packet& p : ps) {
+        if (p.opcode == kGpuOpcodeCopyTexture) {
+            copies.push_back(payload_as<GpuCopyTexturePayload>(p));
+        }
+    }
+    CHECK(copies.size() == 2);
+    // Deferred (create-on-use) textures: each one's CreateTexture2 precedes the first copy naming it (#2201).
+    if (!copies.empty()) {
+        bool dst_made = false, src_made = false;
+        for (const Packet& p : ps) {
+            if (p.opcode == kGpuOpcodeCopyTexture) {
+                break;
+            }
+            if (p.opcode == GpuOpcode::CreateTexture2) {
+                const uint32_t id = payload_as<GpuCreateTexture2Payload>(p).id;
+                dst_made = dst_made || id == copies[0].dst_id;
+                src_made = src_made || id == copies[0].src_id;
+            }
+        }
+        CHECK(dst_made && src_made);
+    }
+    if (copies.size() == 2) {
+        CHECK(copies[0].dst_id != copies[0].src_id);
+        CHECK(copies[0].width == 32 && copies[0].height == 32 && copies[0].depth_or_layers == 1);
+        CHECK(copies[0].dst_x == 0 && copies[0].src_x == 0);
+        CHECK(copies[1].src_x == 4 && copies[1].src_y == 8 && copies[1].dst_x == 2 && copies[1].dst_y == 6);
+        CHECK(copies[1].width == 8 && copies[1].height == 8);
+        CHECK(copies[1].dst_id == copies[0].dst_id && copies[1].src_id == copies[0].src_id);
+    }
+    h.release({list, alloc, q, src, dst, other_fmt, dev});
+    gpu::set_gpu_texture_copy(false);
+}
+
+// A BC1 texture and an RGBA32-UINT-style texture of the same bytes per block (R32G32_UINT, 8 bytes): the
+// copy is emitted as a CopyTexture packet in block-reinterpretation mode instead of being skipped.
+void test_transcode_copy_bc_uint() {
+    gpu::set_gpu_texture_copy(true);
+    gpu::set_gpu_texture_copy_transcode(true);
+    Harness h;
+    const uint64_t dev = h.create_device();
+    const uint64_t q = h.create_queue(dev);
+    const uint64_t alloc = h.create_allocator(dev);
+    const uint64_t list = h.create_list(dev, alloc);
+    const uint64_t bc = h.create_committed(dev, tex2d_desc(32, 32, 71 /* BC1_UNORM */, 0));
+    const uint64_t blocks = h.create_committed(dev, tex2d_desc(8, 8, 17 /* R32G32_UINT */, 0));
+    CHECK(static_cast<int32_t>(h.vcall(list, 10 /* Reset */, {alloc, 0})) == 0);
+    const size_t mark = h.captured.size();
+    dg::GuestTextureCopyLocation dloc{}, sloc{};
+    dloc.pResource = bc;
+    sloc.pResource = blocks;
+    dg::GuestBox box{2, 0, 0, 6, 4, 1};
+    h.vcall(list, 16 /* CopyTextureRegion */, {h.put(dloc), 8, 4, 0, h.put(sloc), h.put(box)});
+    CHECK(static_cast<int32_t>(h.vcall(list, 9 /* Close */)) == 0);
+    h.execute(q, {list});
+    const auto ps = parse_packets(h.captured, mark);
+    size_t n = 0;
+    for (const Packet& p : ps) {
+        if (p.opcode == kGpuOpcodeCopyTexture) {
+            const GpuCopyTexturePayload c = payload_as<GpuCopyTexturePayload>(p);
+            CHECK(c.reserved == kCopyTextureTranscode);
+            CHECK(c.src_x == 2 && c.src_y == 0 && c.dst_x == 8 && c.dst_y == 4);
+            CHECK(c.width == 4 && c.height == 4);  // 4 x 4 source blocks
+            ++n;
+        }
+    }
+    CHECK(n == 1);
+    h.release({list, alloc, q, bc, blocks, dev});
+    gpu::set_gpu_texture_copy_transcode(false);
+    gpu::set_gpu_texture_copy(false);
+}
+
 }  // namespace
 
 int main() {
@@ -642,6 +751,8 @@ int main() {
     test_copy_texture_region_subbox_and_xbox_slot85();
     test_compute_storage_2d_and_3d_texture_copies();
     test_copy_edge_cases_fallbacks_and_device_lifecycle();
+    test_native_copy_for_plain_destination();
+    test_transcode_copy_bc_uint();
     if (g_failures != 0) {
         std::fprintf(stderr, "%d test failure(s) in test_d3d12_guest_command_list_copy\n", g_failures);
         return 1;

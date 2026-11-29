@@ -10,6 +10,7 @@
 #include <cinttypes>
 #include <condition_variable>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 
 #include "gpu/descriptor_words.h"
@@ -254,6 +255,10 @@ Device::Device(DeviceOptions options) : options_(std::move(options)) {
     heaps_.set_cbv_alignment(16);
     bridge::BridgeOptions bo = options_.bridge;
     bo.id_allocator = [this] { return allocate_id(); };
+    // #663: PG6_BG_SHARE=0 creates a bind group per cache miss again (A/B runs).
+    if (const char* share = std::getenv("PG6_BG_SHARE"); share != nullptr && share[0] == '0') {
+        bo.share_bind_groups = false;
+    }
     bo.relocate_uniform = [this](uint64_t va, uint64_t size, uint64_t binding_size, uint32_t* id, uint64_t* offset) {
         return relocate_uniform(va, size, binding_size, id, offset);
     };
@@ -262,6 +267,9 @@ Device::Device(DeviceOptions options) : options_(std::move(options)) {
     };
     bo.relocation_epoch = [this] { return relocation_evictions_.load(std::memory_order_relaxed); };
     bo.relocation_home = [this](uint32_t buffer_id) { return storage_relocation_home(buffer_id); };
+    bo.storage_homes_unmoved = [this](const std::pair<uint32_t, uint64_t>* homes, size_t count, uint64_t since_epoch) {
+        return storage_homes_unmoved(homes, count, since_epoch);
+    };
     bo.sync_texture_memory = [this](uint32_t resource_id, CommandEncoder& encoder) {
         return sync_bound_texture_memory(resource_id, encoder);
     };
@@ -410,6 +418,12 @@ Device::~Device() {
             std::lock_guard<std::mutex> lock(storage_relocation_mutex_);
             storage_ids.swap(storage_relocation_buffers_);
             storage_relocations_.clear();
+            storage_page_index_.clear();
+            crosscheck_storage_.clear();
+            storage_unprimed_.clear();
+            storage_home_index_.clear();
+            storage_relocation_lru_.clear();
+            storage_relocation_bytes_ = 0;
             storage_relocation_buffer_ = 0;
             storage_relocation_used_ = 0;
         }
@@ -436,6 +450,7 @@ Device::~Device() {
                 }
             }
             address_textures_.clear();
+            address_texture_keys_.clear();
         }
         {
             // Backlog 38: textures parked for reuse go with the device.
@@ -478,6 +493,23 @@ void Device::submit(const uint8_t* data, size_t size) {
     submit_parts({{data, size}});
 }
 
+void Device::submit_with_next(const CommandEncoder& encoder) {
+    if (encoder.size() == 0) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(next_submission_mutex_);
+    next_submission_.insert(next_submission_.end(), encoder.data(), encoder.data() + encoder.size());
+}
+
+void Device::emit_next_submission_locked() {
+    std::vector<uint8_t> next;
+    {
+        std::lock_guard<std::mutex> lock(next_submission_mutex_);
+        next.swap(next_submission_);
+    }
+    emit_locked(next.data(), next.size());
+}
+
 void Device::submit_parts(const std::vector<std::pair<const uint8_t*, size_t>>& parts) {
     os::lock_with_span(submit_mutex_, os::SpanKind::D3dLock);
     std::lock_guard<std::mutex> lock(submit_mutex_, std::adopt_lock);
@@ -487,10 +519,11 @@ void Device::submit_parts(const std::vector<std::pair<const uint8_t*, size_t>>& 
         write_sink_locked(begin.data(), begin.size());
         frame_open_ = true;
     }
+    emit_next_submission_locked();
     for (const auto& [data, size] : parts) {
         emit_locked(data, size);
     }
-    ++submissions_;
+    submissions_.fetch_add(1, std::memory_order_relaxed);
 }
 
 void Device::write_sink_locked(const uint8_t* bytes, size_t n) {
@@ -528,10 +561,27 @@ void for_each_resource_ref(uint16_t opcode, const uint8_t* p, uint32_t len, Fn&&
             fn(read_u32(p));
         }
         break;
+    case kGpuOpcodeClearTexture:
+        if (len >= sizeof(GpuClearTexturePayload)) {
+            fn(read_u32(p + offsetof(GpuClearTexturePayload, texture_id)));
+        }
+        break;
+    case kGpuOpcodeCopyTexture:
+        // Both textures: a deferred create must precede the copy like it does a draw or bind.
+        if (len >= sizeof(GpuCopyTexturePayload)) {
+            fn(read_u32(p + offsetof(GpuCopyTexturePayload, dst_id)));
+            fn(read_u32(p + offsetof(GpuCopyTexturePayload, src_id)));
+        }
+        break;
     case GpuOpcode::ReadbackBuffer:
     case GpuOpcode::ReadbackTexture:
         if (len >= 8) {
             fn(read_u32(p + 4));  // buffer_id / texture_id
+        }
+        break;
+    case kGpuOpcodeResolveQuery:
+        if (len >= sizeof(GpuResolveQueryPayload)) {
+            fn(read_u32(p + offsetof(GpuResolveQueryPayload, buffer_id)));
         }
         break;
     case GpuOpcode::SetVertexBuffer:
@@ -649,6 +699,7 @@ void Device::emit_locked(const uint8_t* bytes, size_t n) {
             deferred_creates_.erase(it);
             ++gpu_objects_created_on_use_;
             count_work(Work::GpuObjectsCreatedOnUse);
+            texture_budget().set_texture_resident(id);  // its host texture now counts in the budget
             flush_to(before_off);
             out.insert(out.end(), pkt.begin(), pkt.end());
             return;
@@ -809,36 +860,27 @@ uint8_t present_canvas_format(pso::WgpuTextureFormat f) {
 
 }  // namespace
 
-uint32_t Device::emit_present_planes(std::span<const uint32_t> plane_textures, CommandEncoder& enc) {
+uint32_t emit_present_plane_blit(PresentBlitCache& b, std::span<const PresentPlaneSource> planes,
+                                 const std::function<uint32_t()>& allocate_id, CommandEncoder& enc,
+                                 std::vector<PresentPlaneDraw>* draws_out) {
     // Drawable planes, bottom (last plane) first; the bottom one picks the canvas format.
-    std::vector<std::pair<uint32_t, pso::WgpuTextureFormat>> order;
+    std::vector<const PresentPlaneSource*> order;
     uint8_t canvas_format = 0;
-    for (size_t i = plane_textures.size(); i-- > 0;) {
-        const uint32_t id = plane_textures[i];
-        bridge::TextureInfo info;
-        if (id == 0 || !bridge_->texture_info(id, &info) || info.swapchain ||
-            info.dimension != GpuTextureDimension::Dim2D || info.sample_count != 1) {
-            continue;  // none, gone, already the canvas (set_back_buffer), or not a plain 2D texture
-        }
-        const pso::WgpuTextureFormat plane_fmt =
-            info.created_format != pso::WgpuTextureFormat::Undefined
-                ? info.created_format
-                : pso::map_texture_format(info.format, pso::FormatUsage::RenderTarget, bridge_->options().features)
-                      .format;
-        const uint8_t format = present_canvas_format(plane_fmt);
+    for (size_t i = planes.size(); i-- > 0;) {
+        const PresentPlaneSource& p = planes[i];
+        const uint8_t format = p.texture_id != 0 ? present_canvas_format(p.format) : 0;
         if (format == 0) {
             continue;
         }
         if (order.empty()) {
             canvas_format = format;
         }
-        order.emplace_back(id, plane_fmt);
+        order.push_back(&p);
     }
     if (order.empty()) {
         return 0;
     }
     const bool canvas_is_srgb = bridge::is_srgb_format(static_cast<pso::WgpuTextureFormat>(canvas_format));
-    PresentBlit& b = present_blit_;
     if (b.vs == 0) {
         b.vs = allocate_id();
         b.fs = allocate_id();
@@ -901,41 +943,59 @@ uint32_t Device::emit_present_planes(std::span<const uint32_t> plane_textures, C
         }
         return pipeline;
     };
-    auto group_for = [&](uint32_t texture_id, pso::WgpuTextureFormat plane_fmt) {
+    auto view_format_for = [&](pso::WgpuTextureFormat plane_fmt) -> uint8_t {
         // Match each plane's sampled view sRGB-ness to the canvas format so mixing UNORM and sRGB
         // planes never double-encodes (washed out) or decodes without re-encoding (darkened).
-        uint8_t view_format = 0;
         if (const pso::WgpuTextureFormat sibling = pso::srgb_sibling(plane_fmt);
             sibling != pso::WgpuTextureFormat::Undefined && bridge::is_srgb_format(plane_fmt) != canvas_is_srgb) {
-            view_format = static_cast<uint8_t>(sibling);
+            return static_cast<uint8_t>(sibling);
         }
-        const uint64_t group_key = (uint64_t{texture_id} << 8) | view_format;
-        uint32_t& group = b.groups[group_key];
-        if (group == 0) {
-            group = allocate_id();
-            GpuBindGroupEntry2 e[2] = {};
-            e[0].binding = 0;
-            e[0].resource_type = static_cast<uint32_t>(GpuBindResourceType::TextureView);
-            e[0].resource_id = texture_id;
-            e[0].view.format = view_format;
-            e[0].view.dimension = static_cast<uint8_t>(GpuTextureViewDimension::Dim2D);
-            e[0].view.mip_level_count = 1;
-            e[0].view.array_layer_count = 1;
-            e[1].binding = 1;
-            e[1].resource_type = static_cast<uint32_t>(GpuBindResourceType::Sampler);
-            e[1].resource_id = b.sampler;
-            GpuCreateBindGroup2Payload g{};
-            g.id = group;
-            g.layout_id = b.group_layout;
-            g.entry_count = 2;
-            enc.emit_packet(GpuOpcode::CreateBindGroup2, &g, sizeof(g), e, sizeof(e));
+        return 0;
+    };
+    auto group_for = [&](const PresentPlaneSource& plane, uint8_t view_format) {
+        // Keyed by texture and view format, but only reused while the texture keeps the size and
+        // format it had when the group was made: a host texture re-created under the same id at
+        // another size / format gets a fresh view.
+        PresentBlitCache::Group& g = b.groups[(uint64_t{plane.texture_id} << 8) | view_format];
+        if (g.id != 0 && g.width == plane.width && g.height == plane.height && g.format == plane.format) {
+            return g.id;
         }
-        return group;
+        if (g.id != 0) {
+            b.retired.push_back(g.id);
+        }
+        g.id = allocate_id();
+        g.texture_id = plane.texture_id;
+        g.width = plane.width;
+        g.height = plane.height;
+        g.format = plane.format;
+        GpuBindGroupEntry2 e[2] = {};
+        e[0].binding = 0;
+        e[0].resource_type = static_cast<uint32_t>(GpuBindResourceType::TextureView);
+        e[0].resource_id = plane.texture_id;
+        e[0].view.format = view_format;
+        e[0].view.dimension = static_cast<uint8_t>(GpuTextureViewDimension::Dim2D);
+        e[0].view.mip_level_count = 1;
+        e[0].view.array_layer_count = 1;
+        e[1].binding = 1;
+        e[1].resource_type = static_cast<uint32_t>(GpuBindResourceType::Sampler);
+        e[1].resource_id = b.sampler;
+        GpuCreateBindGroup2Payload cg{};
+        cg.id = g.id;
+        cg.layout_id = b.group_layout;
+        cg.entry_count = 2;
+        enc.emit_packet(GpuOpcode::CreateBindGroup2, &cg, sizeof(cg), e, sizeof(e));
+        return g.id;
     };
     std::vector<std::pair<uint32_t, uint32_t>> draws;  // (pipeline, bind group), bottom first
     for (size_t k = 0; k < order.size(); ++k) {
+        const PresentPlaneSource& plane = *order[k];
+        const uint8_t view_format = view_format_for(plane.format);
         const uint32_t pipeline = pipeline_for(k > 0);
-        draws.emplace_back(pipeline, group_for(order[k].first, order[k].second));
+        const uint32_t group = group_for(plane, view_format);
+        draws.emplace_back(pipeline, group);
+        if (draws_out != nullptr) {
+            draws_out->push_back({plane.texture_id, plane.width, plane.height, plane.format, view_format, group, k > 0});
+        }
     }
     GpuBeginRenderPassPayload pass{};
     pass.color_count = 1;
@@ -958,6 +1018,65 @@ uint32_t Device::emit_present_planes(std::span<const uint32_t> plane_textures, C
     }
     enc.emit_packet(GpuOpcode::EndRenderPass, nullptr, 0);
     return static_cast<uint32_t>(order.size());
+}
+
+uint32_t Device::emit_present_planes(std::span<const uint32_t> plane_textures, CommandEncoder& enc) {
+    std::vector<PresentPlaneSource> sources(plane_textures.size());
+    for (size_t i = 0; i < plane_textures.size(); ++i) {
+        const uint32_t id = plane_textures[i];
+        bridge::TextureInfo info;
+        if (id == 0 || !bridge_->texture_info(id, &info) || info.swapchain ||
+            info.dimension != GpuTextureDimension::Dim2D || info.sample_count != 1) {
+            continue;  // none, gone, already the canvas (set_back_buffer), or not a plain 2D texture
+        }
+        PresentPlaneSource& s = sources[i];
+        s.texture_id = id;
+        s.format = info.created_format != pso::WgpuTextureFormat::Undefined
+                       ? info.created_format
+                       : pso::map_texture_format(info.format, pso::FormatUsage::RenderTarget, bridge_->options().features)
+                             .format;
+        // Host size (a capped texture lacks its top levels: level 0 is guest level host_mip_offset).
+        s.width = std::max(1u, info.width >> info.host_mip_offset);
+        s.height = std::max(1u, info.height >> info.host_mip_offset);
+    }
+    PresentBlitCache& b = present_blit_;
+    std::vector<PresentPlaneDraw> drawn;
+    const uint32_t count =
+        emit_present_plane_blit(b, sources, [this] { return allocate_id(); }, enc, &drawn);
+    // Bind groups of textures that are gone (and groups replaced above) are destroyed once the
+    // frames that used them are retired; checked only when the cache grows past the usual planes.
+    if (b.groups.size() > 16) {
+        for (auto it = b.groups.begin(); it != b.groups.end();) {
+            bridge::TextureInfo info;
+            if (!bridge_->texture_info(it->second.texture_id, &info)) {
+                b.retired.push_back(it->second.id);
+                it = b.groups.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+    for (const uint32_t id : b.retired) {
+        bridge_->defer_destroy_resource(id);
+    }
+    b.retired.clear();
+    // Each distinct composition (plane textures, sizes, formats, views, blend, bind groups) is logged
+    // once (alternating back buffers repeat theirs), so a black canvas can be traced to what the blit
+    // draws sampled.
+    std::string layout;
+    for (const PresentPlaneDraw& d : drawn) {
+        layout += " [tex " + std::to_string(d.texture_id) + " " + std::to_string(d.width) + "x" +
+                  std::to_string(d.height) + " " + pso::texture_format_name(d.format) + " view " +
+                  (d.view_format != 0 ? pso::texture_format_name(static_cast<pso::WgpuTextureFormat>(d.view_format))
+                                      : "own") +
+                  (d.blended ? " blended" : " opaque") + " group " + std::to_string(d.bind_group) + "]";
+    }
+    if (b.logged_layouts.size() < 256 && b.logged_layouts.insert(layout).second) {
+        os::log("d3d12_xs: present " + std::to_string(presents_.load(std::memory_order_relaxed) + 1) + ": " +
+                std::to_string(count) + " of " + std::to_string(plane_textures.size()) +
+                " plane(s) composited, bottom first:" + (layout.empty() ? std::string(" none") : layout));
+    }
+    return count;
 }
 
 namespace {
@@ -1236,10 +1355,11 @@ uint32_t Device::present(std::span<const uint32_t> plane_textures) {
         begin.begin_frame();
     }
     write_sink_locked(begin.data(), begin.size());
+    emit_next_submission_locked();
     emit_locked(enc.data(), enc.size());
     frame_open_ = false;
-    ++presents_;
-    va_watch::set_frame(presents_);
+    const uint64_t presented = presents_.fetch_add(1, std::memory_order_relaxed) + 1;
+    va_watch::set_frame(presented);
     return drawn;
 }
 
@@ -1250,13 +1370,26 @@ DeviceStats Device::stats() const {
     s.descriptor_heaps = descriptor_heaps.load();
     s.root_signatures = root_signatures.load();
     s.fences = fences.load();
+    s.presents = presents_.load(std::memory_order_relaxed);
+    s.submissions = submissions_.load(std::memory_order_relaxed);
     {
-        std::lock_guard<std::mutex> lock(submit_mutex_);
-        s.presents = presents_;
-        s.submissions = submissions_;
-        s.gpu_objects_pending = deferred_creates_.size();
-        s.gpu_objects_created_on_use = gpu_objects_created_on_use_;
-        s.gpu_objects_never_created = gpu_objects_never_created_;
+        // Bounded: a thread blocked inside emit_locked (live pump queue full while the executor
+        // compiles) holds the submit lock for as long as that lasts; the fault report must not wait.
+        std::unique_lock<std::mutex> lock(submit_mutex_, std::defer_lock);
+        const auto deadline = std::chrono::steady_clock::now() + kStatsLockWait;
+        while (!lock.try_lock()) {
+            if (std::chrono::steady_clock::now() >= deadline) {
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        if (lock.owns_lock()) {
+            s.gpu_objects_pending = deferred_creates_.size();
+            s.gpu_objects_created_on_use = gpu_objects_created_on_use_;
+            s.gpu_objects_never_created = gpu_objects_never_created_;
+        } else {
+            s.submit_lock_busy = true;
+        }
     }
     s.bad_arguments = bad_arguments_.load();
     s.resources = resources.load();
@@ -1749,6 +1882,33 @@ bool Device::MemorySlotSource::snapshot(const d3d::DescriptorHeap& heap, uint32_
     return true;
 }
 
+void Device::MemorySlotSource::snapshot_batch(d3d::SlotWindowBatch* batch) const {
+    thread_local std::vector<os::VirtualMemoryArena::ReadRequest> requests;
+    thread_local std::vector<size_t> index;
+    requests.clear();
+    index.clear();
+    for (size_t i = 0; i < batch->reads.size(); ++i) {
+        d3d::SlotWindowBatch::Read& r = batch->reads[i];
+        const d3d::DescriptorHeap& heap = *r.heap;
+        // As snapshot(): an empty or out-of-range window is unreadable.
+        r.ok = false;
+        if (r.count == 0 || r.first >= heap.capacity() || r.count > heap.capacity() - r.first ||
+            r.size != size_t{r.count} * heap.increment()) {
+            continue;
+        }
+        os::VirtualMemoryArena::ReadRequest q;
+        q.addr = heap.desc().cpu_address + uint64_t{r.first} * heap.increment();
+        q.dst = batch->bytes.data() + r.offset;
+        q.len = r.size;
+        requests.push_back(q);
+        index.push_back(i);
+    }
+    com::read_guest_many(requests.data(), requests.size());
+    for (size_t k = 0; k < requests.size(); ++k) {
+        batch->reads[index[k]].ok = requests[k].ok;
+    }
+}
+
 bool Device::MemorySlotSource::read_gpu_memory(uint64_t gpu_address, void* out, size_t bytes) const {
     return gpu_address != 0 && com::read_guest(device_.cpu_address_for_gpu(gpu_address), out, bytes);
 }
@@ -2086,26 +2246,60 @@ uint64_t console_layout_size(const GuestResourceDesc& d) {
 }
 
 // D3D12 small-resource placement (D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT, 4 KiB): a texture
-// with D3D12_TEXTURE_LAYOUT_UNKNOWN that asks for it is laid out in 4 KiB swizzle blocks
-// (GFX10 SW_4KB_S, addrlib placement) and may use the 4 KiB alignment only while that whole
-// surface fits in 64 KiB (D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT). Title data for such a
+// (never a buffer) that is not multisampled, a render target or depth-stencil may use the 4 KiB alignment only while its whole
+// surface fits in 64 KiB (D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT), and only in a layout whose
+// swizzle block is at most 4 KiB. With D3D12_TEXTURE_LAYOUT_UNKNOWN a 2D/3D texture that asks for it
+// is laid out in 4 KiB swizzle blocks (GFX10 SW_4KB_S, addrlib placement); title data for such a
 // texture is stored in that layout, so a 128x4 R16G16B16A16 texture takes four 4 KiB blocks
-// (16 KiB), not its 4 KiB of texels. Returns the surface size, or 0 when the description is not
-// such a texture or does not fit (the caller then uses the 64 KiB default).
+// (16 KiB), not its 4 KiB of texels. An explicit console layout keeps its own size. Returns the
+// surface size, or 0 when the description cannot use small placement (the caller then answers
+// with the 64 KiB default, as D3D12 does).
+//
+// The title relies on this: it asks for 4 KiB first for every buffer and every texture it
+// estimates below 512 KiB (Texture3D with layout 0x105), sub-allocates 4 KiB-aligned answers
+// inside shared 64 KiB pages, and later tile-maps resident mips of the larger ones in whole
+// 64 KiB pages from the base rounded down. A 4 KiB answer for a resource over 64 KiB (or in a
+// 64 KiB swizzle) therefore maps a neighbour's page: two owners of one GPU page (#2071).
 constexpr uint64_t kSmallPlacementAlignment = 4u << 10;
 constexpr uint64_t kDefaultPlacementAlignment = 64u << 10;
 constexpr uint32_t kSw4kbSLayout = gfx10::kConsoleLinearLayout | 5u;  // 0x105: SW_4KB_S
 
+// GFX10 swizzle modes whose block is at most 4 KiB: linear, 256B_*, 4KB_* and 4KB_*_X.
+bool small_block_layout(uint32_t layout) {
+    if (layout < gfx10::kConsoleLinearLayout || layout > (gfx10::kConsoleLinearLayout | 0x1Fu)) {
+        return false;
+    }
+    const uint32_t mode = layout & 0x1Fu;
+    return mode <= 7u || (mode >= 20u && mode <= 23u);
+}
+
 uint64_t small_texture_size(const GuestResourceDesc& d) {
-    if (d.Dimension != ResourceDimension::Texture2D || d.Layout != 0 || d.Alignment != kSmallPlacementAlignment ||
-        d.SampleCount > 1) {
+    // Render targets and depth-stencil (ALLOW_RENDER_TARGET / ALLOW_DEPTH_STENCIL) are never small.
+    if (d.Alignment != kSmallPlacementAlignment || d.SampleCount > 1 || (d.Flags & 0x3u) != 0 ||
+        (d.Dimension != ResourceDimension::Texture1D && d.Dimension != ResourceDimension::Texture2D &&
+         d.Dimension != ResourceDimension::Texture3D)) {
         return 0;
     }
-    GuestResourceDesc tiled = d;
-    tiled.Layout = kSw4kbSLayout;
-    const uint64_t size = console_layout_size(tiled);
+    uint64_t size = 0;
+    if (d.Layout == 0) {
+        if (d.Dimension == ResourceDimension::Texture1D) {
+            GuestResourceDesc any = d;
+            any.Alignment = 0;
+            size = resource_size_estimate(any);
+        } else {
+            GuestResourceDesc tiled = d;
+            tiled.Layout = kSw4kbSLayout;
+            size = console_layout_size(tiled);
+        }
+    } else if (small_block_layout(d.Layout)) {
+        GuestResourceDesc any = d;
+        any.Alignment = 0;
+        size = resource_size_estimate(any);
+    }
     return size <= kDefaultPlacementAlignment ? size : 0;
 }
+
+std::atomic<uint64_t> g_small_placement_refused{0};
 
 }  // namespace
 
@@ -2141,18 +2335,38 @@ uint64_t resource_size_estimate(const GuestResourceDesc& d) {
 }
 
 ResourceAllocation resource_allocation(const GuestResourceDesc& d) {
-    if (d.Dimension == ResourceDimension::Texture2D && d.Layout == 0 && d.Alignment == kSmallPlacementAlignment &&
-        d.SampleCount <= 1) {
+    if (d.Alignment == kSmallPlacementAlignment) {
         if (const uint64_t small = small_texture_size(d); small != 0) {
             return {align_up(small, kSmallPlacementAlignment), kSmallPlacementAlignment};
         }
-        // Too large for small placement: D3D12 answers with the default alignment instead.
+        // Not a small resource (a buffer, over 64 KiB, a 64 KiB swizzle, MSAA): D3D12 answers
+        // with the default alignment instead.
         GuestResourceDesc fallback = d;
         fallback.Alignment = 0;
-        return resource_allocation(fallback);
+        const ResourceAllocation a = resource_allocation(fallback);
+        if (g_small_placement_refused.fetch_add(1) < 4) {
+            os::log("d3d12_xs: 4 KiB placement refused (dimension " + std::to_string(d.Dimension) + ", layout " +
+                    std::to_string(d.Layout) + ", " + std::to_string(a.size) + " bytes): 64 KiB alignment");
+        }
+        return a;
     }
     const uint64_t alignment = d.Alignment != 0 ? d.Alignment : (d.SampleCount > 1 ? (4u << 20) : kDefaultPlacementAlignment);
-    return {align_up(resource_size_estimate(d), alignment), alignment};
+    uint64_t size = resource_size_estimate(d);
+    // A texture with D3D12_TEXTURE_LAYOUT_UNKNOWN is tiled on the console, never stored tight: its
+    // allocation must hold at least the 4 KiB swizzle placement (SW_4KB_S: the mip tail block first,
+    // then the larger mips smallest-first, each padded to whole 4 KiB blocks). The title's texture
+    // streaming reserves exactly this answer and maps the asset's baked mip ranges (tail block, then
+    // mips in 4 KiB pages) inside it; the tight estimate of a 64x1024 BC1 chain (0x10000) is short
+    // of the 0x11000 those ranges cover, so the map spilled into a neighbour's page (#2071).
+    // Depth-stencil and planar formats keep their per-plane sizes.
+    if (d.Layout == 0 && (d.Dimension == ResourceDimension::Texture2D || d.Dimension == ResourceDimension::Texture3D) &&
+        d.SampleCount <= 1 && (d.Flags & 0x2u) == 0 && dxgi_format_layout(d.Format).planes < 2) {
+        GuestResourceDesc tiled = d;
+        tiled.Layout = kSw4kbSLayout;
+        tiled.Alignment = 0;
+        size = std::max(size, console_layout_size(tiled));
+    }
+    return {align_up(size, alignment), alignment};
 }
 
 GuestResourceAllocationInfo Device::GetResourceAllocationInfo(uint32_t, uint32_t count, uint64_t descs) {
@@ -2281,6 +2495,36 @@ void Device::GetCopyableFootprints(com::CallContext& ctx) {
     }
     if (total_bytes != 0) {
         com::write_guest(total_bytes, total);
+    }
+}
+
+// D3D12_QUERY_HEAP_TYPE 0 OCCLUSION and 1 TIMESTAMP (5 COPY_QUEUE_TIMESTAMP: the same clock) get a
+// consumer query set; pipeline / stream-output statistics have none.
+QueryHeap::QueryHeap(com::Ref<Device> device, const GuestQueryHeapDesc& desc)
+    : ChildBase(std::move(device)), desc_(desc) {
+    constexpr uint32_t kMaxQueries = 4096;  // WebGPU's query set size limit
+    const bool occlusion = desc.Type == 0;
+    const bool timestamp = desc.Type == 1 || desc.Type == 5;
+    if (!gpu_queries() || (!occlusion && !timestamp) || desc.Count > kMaxQueries ||
+        (timestamp && device_->timestamp_frequency() != 1000000000ull)) {
+        return;  // a timestamp heap needs the nanosecond clock the consumer resolves to
+    }
+    query_set_id_ = device_->allocate_id();
+    query_set_kind_ = occlusion ? GpuQuerySetKind::Occlusion : GpuQuerySetKind::Timestamp;
+    GpuCreateQuerySetPayload p{};
+    p.id = query_set_id_;
+    p.kind = query_set_kind_;
+    p.count = desc.Count;
+    CommandEncoder enc;
+    enc.emit_packet(kGpuOpcodeCreateQuerySet, &p, sizeof(p));
+    device_->submit(enc);
+}
+
+QueryHeap::~QueryHeap() {
+    if (query_set_id_ != 0) {
+        CommandEncoder enc;
+        enc.destroy_resource(query_set_id_);
+        device_->submit(enc);
     }
 }
 

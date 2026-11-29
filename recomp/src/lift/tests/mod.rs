@@ -16,7 +16,11 @@ mod state_boundary;
 #[cfg(target_arch = "x86_64")]
 mod host_diff;
 #[cfg(target_arch = "x86_64")]
+mod host_diff_alias;
+#[cfg(target_arch = "x86_64")]
 mod host_diff_avx;
+#[cfg(target_arch = "x86_64")]
+mod host_diff_bitops_atomics_string;
 #[cfg(target_arch = "x86_64")]
 mod host_diff_crypto;
 #[cfg(target_arch = "x86_64")]
@@ -27,10 +31,14 @@ mod host_diff_simd;
 mod host_diff_simd_int;
 #[cfg(target_arch = "x86_64")]
 mod host_diff_strcmp;
+mod hyper_bitops_and_flag_fusion;
+mod hyper_mem_and_int_opts;
+mod hyper_simd_string_opts;
 mod ir;
 mod ir_budget;
 mod ir_integer;
 mod ir_simd;
+mod low_overhead_opts;
 mod memory_bench;
 mod memory_models;
 #[cfg(target_arch = "x86_64")]

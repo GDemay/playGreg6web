@@ -1,26 +1,43 @@
 // Native executor stream model (gpu/native_exec/stream_model.h, replay_frames.h): packet walking,
 // payload decoding and the replay frame split / digest, checked against the browser worker's rules.
 // No GPU involved.
+#include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <limits>
+#include <memory>
 #include <string>
+#include <thread>
+#include <unordered_map>
 #include <vector>
 
 #include "gpu/cmd_encoder.h"
+#include "gpu/rt_bvh.h"
+#include "gpu/native_exec/binding_access_model.h"
 #include "gpu/native_exec/blit_model.h"
 #include "gpu/native_exec/clear_model.h"
+#include "gpu/native_exec/adapter_model.h"
+#include "gpu/native_exec/binding_fit_model.h"
 #include "gpu/native_exec/error_scope_model.h"
 #include "gpu/native_exec/fragment_outputs_model.h"
+#include "gpu/native_exec/gpu_stall_model.h"
 #include "gpu/native_exec/layout_model.h"
 #include "gpu/native_exec/m1_model.h"
+#include "gpu/native_exec/memory_model.h"
 #include "gpu/native_exec/pipe_budget_model.h"
+#include "gpu/native_exec/shader_text_model.h"
+#include "gpu/native_exec/view_alias_model.h"
 #include "gpu/native_exec/m2_model.h"
 #include "gpu/native_exec/present_model.h"
 #include "gpu/native_exec/replay_frames.h"
+#include "gpu/native_exec/rt_prelude_model.h"
+#include "gpu/native_exec/shader_workers.h"
 #include "gpu/native_exec/show_target_model.h"
 #include "gpu/native_exec/stream_model.h"
+#include "gpu/native_exec/target_dump_model.h"
+#include "gpu/native_exec/usage_scope_model.h"
 
 namespace {
 int g_failures = 0;
@@ -164,12 +181,36 @@ void test_begin_render_pass() {
     CHECK(mip_size({64, 32}, 2) == (AttachmentSize{16, 8}));
     CHECK(mip_size({64, 32}, 6) == (AttachmentSize{1, 1}));
     CHECK(mip_size({64, 32}, 40) == (AttachmentSize{1, 1}));
+
+    // A depth-stencil attachment of another size: the pass takes the depth size and the mismatched colors
+    // render through proxies (instead of the sanitizer dropping the depth attachment).
+    RenderPassPlan q;
+    q.color_count = 2;
+    q.colors[0].texture_id = 1;
+    q.colors[1].texture_id = 2;
+    q.has_depth_stencil = true;
+    std::array<AttachmentSize, kGpuMaxColorAttachments> cs{};
+    cs[0] = {1920, 1080};
+    cs[1] = {1920, 1088};
+    auto pp = plan_attachment_proxies(q, cs, {1920, 1088}, 0b11);
+    CHECK(pp.has_value() && pp->proxied == 0b01 && pp->pass == (AttachmentSize{1920, 1088}));
+    CHECK(pp->copy[0] == (AttachmentSize{1920, 1080}) && pp->area == (AttachmentSize{1920, 1080}));
+    cs[0] = {3840, 2160};  // a color larger than the depth: the shared region is the depth's
+    pp = plan_attachment_proxies(q, cs, {1920, 1088}, 0b11);
+    CHECK(pp.has_value() && pp->copy[0] == (AttachmentSize{1920, 1088}) && pp->area == (AttachmentSize{1920, 1088}));
+    CHECK(!plan_attachment_proxies(q, cs, {1920, 1088}, 0b10).has_value());  // slot 0 cannot be proxied
+    cs[0] = {1920, 1088};
+    CHECK(!plan_attachment_proxies(q, cs, {1920, 1088}, 0b11).has_value());  // sizes agree
+    q.has_depth_stencil = false;
+    cs[0] = {64, 64};
+    CHECK(!plan_attachment_proxies(q, cs, {}, 0b11).has_value());  // no depth: the sanitizer decides
 }
 
 void test_write_buffer() {
     const uint8_t data[9] = {1, 2, 3, 4, 5, 6, 7, 8, 9};
+    std::vector<std::unique_ptr<gpu::CommandEncoder>> encs;  // the plans point into the encoders' bytes
     auto plan_for = [&](uint32_t offset, uint32_t len, uint64_t size) {
-        gpu::CommandEncoder enc;
+        gpu::CommandEncoder& enc = *encs.emplace_back(std::make_unique<gpu::CommandEncoder>());
         enc.write_buffer(5, offset, data, len);
         return plan_write_buffer(single(enc), size);
     };
@@ -269,6 +310,19 @@ void test_shader_payloads() {
     CHECK(resolve_shader_entry_point("@vertex fn only() {}", std::nullopt, "vertex") == "only");
     CHECK(resolve_shader_entry_point("", std::nullopt, "compute") == "cs_main");
     CHECK(resolve_shader_entry_point("", std::string("custom"), "fragment") == "custom");
+    // All cached stage resolutions match the old individual path for alternate-stage reuse,
+    // comments, absent stages and explicit names that do or do not exist in this module.
+    for (const std::string& source : {code, std::string{}, std::string("@compute fn custom() {}"),
+                                      std::string("/* @fragment fn ignored() {} */ @vertex fn v() {}")}) {
+        for (const std::optional<std::string>& explicit_ep : {std::optional<std::string>{},
+                                                               std::optional<std::string>{"vs_other"},
+                                                               std::optional<std::string>{"bad-name"}}) {
+            const auto all = resolve_all_shader_entry_points(source, explicit_ep);
+            CHECK(all[0] == resolve_shader_entry_point(source, explicit_ep, "vertex"));
+            CHECK(all[1] == resolve_shader_entry_point(source, explicit_ep, "fragment"));
+            CHECK(all[2] == resolve_shader_entry_point(source, explicit_ep, "compute"));
+        }
+    }
     CHECK(wgsl_declares_group0("@group( 0 ) @binding(1) var s: sampler;"));
     CHECK(!wgsl_declares_group0("@group(1) @binding(0) var s: sampler;"));
     CHECK(strip_wgsl_comments("a /* b /* c */ d */ e // f\ng") == "a    e \ng");
@@ -670,7 +724,15 @@ static void test_negotiated_limits() {
     CHECK(!negotiated_limit(buf, 256ull << 20));
     CHECK(negotiated_limit(buf, 4ull << 30) == (1ull << 30));
     CHECK(negotiated_limit(buf, 512ull << 20) == (512ull << 20));
-    CHECK(kOptionalLimitCount == 9);
+    CHECK(kOptionalLimitCount == 13);
+    const LimitSpec& t2d = kOptionalLimitSpecs[10];  // maxTextureDimension2D: 8192 / cap 16384
+    CHECK(std::string(t2d.name) == "maxTextureDimension2D");
+    CHECK(!negotiated_limit(t2d, 8192));
+    CHECK(negotiated_limit(t2d, 16384) == 16384u);
+    CHECK(negotiated_limit(t2d, 32768) == 16384u);
+    CHECK(std::string(kOptionalLimitSpecs[9].name) == "maxTextureDimension1D");
+    CHECK(std::string(kOptionalLimitSpecs[11].name) == "maxTextureDimension3D");
+    CHECK(negotiated_limit(kOptionalLimitSpecs[12], 2048) == 2048u);  // maxTextureArrayLayers
 }
 
 
@@ -729,13 +791,33 @@ void test_layout_remap() {
     need[0].binding = 0; need[0].kind = WgslBindingKind::ReadOnlyStorage;
     need[1].binding = 1; need[1].kind = WgslBindingKind::Sampler;
     std::vector<Group0LayoutEntry> have = {{0, 0, 1}, {1, 1, 0}};
-    CHECK(explicit_layout_compatible(&have, need));  // read-only-storage accepts a storage layout
+    CHECK(!explicit_layout_compatible(&have, need));  // a read-write layout entry does not serve read-only (Dawn)
+    have[0].subtype = 2;
+    CHECK(explicit_layout_compatible(&have, need));
     have[0].subtype = 0;  // uniform
     CHECK(!explicit_layout_compatible(&have, need));
     CHECK(explicit_layout_compatible(nullptr, need));
     CHECK(explicit_layout_compatible(&have, {}));
     have = {{0, 0, 2}};
     CHECK(!explicit_layout_compatible(&have, need));  // binding 1 missing
+    {
+        // texture sample types: a depth shader binding on a float layout needs the remap path
+        std::vector<WgslBinding> tex(1);
+        tex[0].binding = 3; tex[0].kind = WgslBindingKind::Texture;
+        std::vector<Group0LayoutEntry> tl = {{3, 2, 0}};
+        tex[0].sample_type = WgslSampleType::Depth;
+        CHECK(!explicit_layout_compatible(&tl, tex));
+        tl[0].subtype = 2;
+        CHECK(explicit_layout_compatible(&tl, tex));
+        tex[0].sample_type = WgslSampleType::Float;  // float shader binding accepts a depth layout
+        CHECK(explicit_layout_compatible(&tl, tex));
+        tl[0].subtype = 4;
+        CHECK(!explicit_layout_compatible(&tl, tex));
+        tex[0].sample_type = WgslSampleType::Uint;
+        CHECK(explicit_layout_compatible(&tl, tex));
+        tl[0].subtype = 0;
+        CHECK(!explicit_layout_compatible(&tl, tex));
+    }
 
     // texture sample types
     CHECK(texture_sample_type(22, true) == WgslSampleType::Float);
@@ -812,6 +894,19 @@ void test_layout_remap() {
     RemapPicker p3(one, d3, true);
     r = p3.pick(wu);
     CHECK(r.kind == PickResult::Kind::Dummy && r.dyn_oob);
+
+    // pick_binding: a buffer bound at the WGSL's number still needs the usage the binding reads it with
+    std::vector<RemapResource> pb(1);
+    pb[0].binding = 3; pb[0].kind = WgslBindingKind::Storage; pb[0].buffer_usage = 0x80 | 0x08;
+    pb[0].buffer_total = 256;
+    WgslBinding wb3; wb3.kind = WgslBindingKind::Uniform; wb3.binding = 3;
+    RemapPicker pk3(pb, {}, true);
+    CHECK(pk3.pick_binding(wb3).kind == PickResult::Kind::Dummy);  // storage-only buffer, uniform binding
+    pb[0].buffer_usage = buffer_usage_with_uniform(0x80 | 0x08);
+    RemapPicker pk4(pb, {}, true);
+    CHECK(pk4.pick_binding(wb3).kind == PickResult::Kind::Resource);
+    CHECK(buffer_usage_with_uniform(0x80 | 0x08) == (0x80 | 0x08 | 0x40));
+    CHECK(buffer_usage_with_uniform(0x20) == 0x20);  // a vertex buffer stays as it is
 
     // synthesized layout entries for dummies
     WgslBinding sb; sb.kind = WgslBindingKind::StorageTexture; sb.storage_format = "r32float"; sb.view_dim = 2;
@@ -1010,6 +1105,37 @@ void test_show_target_model() {
     CHECK(show_target_title("base", label).find("base | SHOWING tex 7") == 0);
 }
 
+// Legacy fragment stages renumbered on request (gpu::pack_key_code(key, shift)).
+void test_shifted_pack_shader() {
+    using namespace playgta6::gpu::native_exec;
+    const auto s = parse_shifted_pack_shader_payload("wgpk:0x00a5459e8d5891ed;group0_binding_shift=128");
+    CHECK(s && s->hash == 0x00a5459e8d5891edull && s->group0_binding_shift == 128);
+    CHECK(!parse_hash_only_shader_payload("wgpk:0x00a5459e8d5891ed;group0_binding_shift=128"));
+    CHECK(!parse_shifted_pack_shader_payload("0x00a5459e8d5891ed"));
+    CHECK(!parse_shifted_pack_shader_payload("wgpk:0x00a5459e8d5891ed;group0_binding_shift=0"));
+    CHECK(!parse_shifted_pack_shader_payload("wgpk:0x00a5459e8d5891ed;group0_binding_shift=12x"));
+    CHECK(!parse_shifted_pack_shader_payload("wgpk:0xzz;group0_binding_shift=128"));
+
+    const std::string wgsl =
+        "@group(0) @binding(0) var<uniform> cb0: CB;\n"
+        "@group(0) @binding(1)\nvar tex1: texture_2d<f32>;\n"
+        "@binding( 2 ) @group( 0 ) var samp2: sampler;\n"
+        "@group(3) @binding(16) var<storage, read> rt: array<u32>;\n"
+        "@group(1) @binding(0) var other: sampler;\n"
+        "@fragment fn main() -> @location(0) vec4<f32> { return vec4<f32>(0.0); }\n";
+    const std::string out = shift_wgsl_group0_bindings(wgsl, 128);
+    CHECK(out ==
+          "@group(0) @binding(128) var<uniform> cb0: CB;\n"
+          "@group(0) @binding(129)\nvar tex1: texture_2d<f32>;\n"
+          "@binding( 130 ) @group( 0 ) var samp2: sampler;\n"
+          "@group(3) @binding(16) var<storage, read> rt: array<u32>;\n"
+          "@group(1) @binding(0) var other: sampler;\n"
+          "@fragment fn main() -> @location(0) vec4<f32> { return vec4<f32>(0.0); }\n");
+    const auto g0 = parse_wgsl_group0_bindings(out);
+    CHECK(g0.size() == 0 || g0.front().binding >= 128);  // unreferenced bindings are not listed
+    CHECK(shift_wgsl_group0_bindings("", 128).empty());
+}
+
 void test_remap_bindings_match() {
     using namespace playgta6::gpu::native_exec;
     WgslBinding a, b;
@@ -1023,6 +1149,221 @@ void test_remap_bindings_match() {
     CHECK(remap_bindings_match({}, {}));
 }
 
+// Layout fitting: every @group of a WGSL is parsed (group 0 exactly as the remap parses it).
+void test_wgsl_group_bindings() {
+    using namespace playgta6::gpu::native_exec;
+    const char* src = R"(
+@group(0) @binding(0) var<uniform> cb0: vec4<u32>;
+@group(0) @binding(9) var<storage> sbuf0: array<u32>;
+@group(0) @binding(12) var<storage> unused: array<u32>;
+@group(3) @binding(0) var<storage, read_write> ms_out: array<u32>;
+@compute @workgroup_size(64) fn cs_main() { ms_out[0] = cb0.x + sbuf0[0]; }
+)";
+    const auto groups = parse_wgsl_group_bindings(src);
+    CHECK(groups.size() == 4);  // trimmed after the last used group
+    if (groups.size() == 4) {
+        CHECK(groups[0] == parse_wgsl_group0_bindings(src));
+        CHECK(groups[0].size() == 2);  // binding 12 is not referenced
+        CHECK(groups[1].empty() && groups[2].empty());
+        CHECK(groups[3].size() == 1 && groups[3][0].binding == 0 && groups[3][0].kind == WgslBindingKind::Storage);
+    }
+    CHECK(parse_wgsl_group_bindings("@compute @workgroup_size(1) fn main() {}").empty());
+    // `var<storage>` is read-only in WGSL: a read-write layout entry does not serve it (Dawn rejects it).
+    const auto ro = parse_wgsl_group0_bindings("@group(0) @binding(4) var<storage> s: array<u32>;\nfn f() { _ = s[0]; }");
+    CHECK(ro.size() == 1 && ro[0].kind == WgslBindingKind::ReadOnlyStorage);
+    const std::vector<Group0LayoutEntry> rw = {{4, 0, 1}}, rd = {{4, 0, 2}};
+    CHECK(!explicit_layout_compatible(&rw, ro));
+    CHECK(explicit_layout_compatible(&rd, ro));
+    const auto g0 = parse_wgsl_group_bindings("@group(0) @binding(1) var t: texture_2d<f32>;\nfn f() { _ = t; }");
+    CHECK(g0.size() == 1 && g0[0].size() == 1 && g0[0][0].kind == WgslBindingKind::Texture);
+}
+
+// Missing groups: the title's group serves the WGSL where it is compatible, a group the layout lacks
+// (or binds differently) is built from the WGSL, a gap below it is padding.
+void test_fit_missing_groups() {
+    using namespace playgta6::gpu::native_exec;
+    WgslBinding u;  // uniform at 0
+    WgslBinding out;
+    out.kind = WgslBindingKind::Storage;
+    const std::vector<std::vector<WgslBinding>> cs = {{u}, {}, {}, {out}};
+    const std::vector<FitStage> stages = {{kFitCompute, &cs}};
+    std::vector<std::vector<FitBinding>> wg;
+    for (size_t g = 0; g < cs.size(); ++g) wg.push_back(merge_fit_group(stages, g));
+    CHECK(wg[3].size() == 1 && wg[3][0].visibility == kFitCompute);
+
+    FitExplicitGroup g0;
+    g0.entries = std::vector<Group0LayoutEntry>{{0, 0, 0}};
+    auto src = fit_layout_groups({g0}, wg, false);
+    CHECK(src.size() == 4);
+    if (src.size() == 4) {
+        CHECK(src[0] == FitSource::Explicit);
+        CHECK(src[1] == FitSource::Empty && src[2] == FitSource::Empty);
+        CHECK(src[3] == FitSource::Wgsl);
+    }
+    CHECK(layout_needs_fit(src, 1, false));
+
+    // The title's layout has all four groups and its group 3 matches: nothing to fit.
+    FitExplicitGroup empty;
+    empty.entries = std::vector<Group0LayoutEntry>{};
+    FitExplicitGroup g3;
+    g3.entries = std::vector<Group0LayoutEntry>{{0, 0, 1}};
+    src = fit_layout_groups({g0, empty, empty, g3}, wg, false);
+    CHECK(!layout_needs_fit(src, 4, false));
+    // Its group 3 binds a uniform where the WGSL writes storage: rebuilt from the WGSL.
+    g3.entries = std::vector<Group0LayoutEntry>{{0, 0, 0}};
+    src = fit_layout_groups({g0, empty, empty, g3}, wg, false);
+    CHECK(src.size() == 4 && src[3] == FitSource::Wgsl);
+    CHECK(layout_needs_fit(src, 4, false));
+    // Group 0 the remap binds is always the WGSL's.
+    src = fit_layout_groups({g0}, wg, true);
+    CHECK(!src.empty() && src[0] == FitSource::Wgsl);
+    // Only group 0 used and compatible: nothing to fit.
+    const std::vector<std::vector<FitBinding>> only0 = {wg[0]};
+    CHECK(!layout_needs_fit(fit_layout_groups({g0}, only0, false), 1, false));
+}
+
+// Per-stage limits: a root-signature layout visible to every stage counts its buffers in each stage;
+// the WGSL-fitted group counts only what each stage binds.
+void test_fit_stage_limits() {
+    using namespace playgta6::gpu::native_exec;
+    StageLimits lim;  // Dawn D3D12: 12 uniform, 16 storage buffers per stage
+    lim.uniform_buffers = 12;
+    lim.storage_buffers = 16;
+    std::vector<LimitEntry> title;
+    for (int i = 0; i < 15; ++i) title.push_back({kFitVertex | kFitFragment, 0, 0});
+    CHECK(stage_limit_excess(title, lim) == "uniform buffers 15 > 12 (vertex)");
+    std::vector<LimitEntry> storage;
+    for (int i = 0; i < 22; ++i) storage.push_back({kFitCompute, 0, 2});  // read-only storage counts as storage
+    CHECK(stage_limit_excess(storage, lim) == "storage buffers 22 > 16 (compute)");
+    CHECK(stage_limit_excess({{kFitCompute, 3, 0}}, lim).empty());
+    std::vector<LimitEntry> tex;
+    for (int i = 0; i < 5; ++i) tex.push_back({kFitCompute, 3, 0});
+    CHECK(stage_limit_excess(tex, lim) == "storage textures 5 > 4 (compute)");
+
+    // Vertex binds 4 uniforms, fragment 6 (2 shared): fitted, the vertex stage counts 4, fragment 6.
+    std::vector<WgslBinding> vs, fs;
+    for (uint32_t b = 0; b < 4; ++b) { WgslBinding w; w.binding = b; vs.push_back(w); }
+    for (uint32_t b = 2; b < 8; ++b) { WgslBinding w; w.binding = b; fs.push_back(w); }
+    const std::vector<std::vector<WgslBinding>> vg = {vs}, fg = {fs};
+    const auto merged = merge_fit_group({{kFitVertex, &vg}, {kFitFragment, &fg}}, 0);
+    CHECK(merged.size() == 8);
+    if (merged.size() == 8) {
+        CHECK(merged[0].visibility == kFitVertex);
+        CHECK(merged[2].visibility == (kFitVertex | kFitFragment));
+        CHECK(merged[7].visibility == kFitFragment);
+    }
+    std::vector<LimitEntry> fitted;
+    for (const FitBinding& f : merged) fitted.push_back(limit_entry_of(f));
+    CHECK(stage_limit_excess(fitted, lim).empty());
+    // Over the limits: a fit is needed even when every group is the title's.
+    CHECK(layout_needs_fit({FitSource::Explicit}, 1, true));
+
+    // A writable storage binding loses the vertex bit when the fragment stage binds it too.
+    WgslBinding rw;
+    rw.kind = WgslBindingKind::Storage;
+    const std::vector<std::vector<WgslBinding>> rwg = {{rw}};
+    const auto m2 = merge_fit_group({{kFitVertex, &rwg}, {kFitFragment, &rwg}}, 0);
+    CHECK(m2.size() == 1 && m2[0].visibility == kFitFragment);
+}
+
+// A v2 remap layout built from the stages' reflection is checked against the per-stage limits before
+// any bind group is created against its group 0 (a compute shader with 16 uniforms + 16 storage
+// buffers in group 0 is over Dawn D3D12's 12 uniform buffers).
+void test_reflected_remap_layout_limits() {
+    using namespace playgta6::gpu::native_exec;
+    using K = reflect::LayoutEntryDesc::Kind;
+    StageLimits lim;
+    lim.uniform_buffers = 12;
+    lim.storage_buffers = 16;
+    lim.storage_textures = 8;
+    auto entry = [](uint32_t binding, K kind, uint8_t buffer_type = 0) {
+        reflect::LayoutEntryDesc d;
+        d.binding = binding;
+        d.visibility = kFitCompute;
+        d.kind = kind;
+        d.buffer_type = buffer_type;
+        return d;
+    };
+    std::vector<std::vector<reflect::LayoutEntryDesc>> groups(1);
+    for (uint32_t b = 0; b < 16; ++b) groups[0].push_back(entry(b, K::Buffer, 0));
+    for (uint32_t b = 62; b < 78; ++b) groups[0].push_back(entry(b, K::Buffer, 2));
+    CHECK(reflected_limit_excess(groups, lim) == "uniform buffers 16 > 12 (compute)");
+    groups[0].erase(groups[0].begin() + 12, groups[0].begin() + 16);  // 12 uniforms: at the limit
+    CHECK(reflected_limit_excess(groups, lim).empty());
+    // The counts span every group of the layout; read-only storage counts as storage.
+    groups.push_back({entry(0, K::Buffer, 1)});
+    CHECK(reflected_limit_excess(groups, lim) == "storage buffers 17 > 16 (compute)");
+    groups.pop_back();
+    // Kinds map like LayoutEntry: sampler 1, texture 2, storage texture 3 (subtype 0).
+    const LimitEntry st = limit_entry_of(entry(1, K::StorageTexture));
+    CHECK(st.kind == 3 && st.subtype == 0 && st.visibility == kFitCompute);
+    CHECK(limit_entry_of(entry(1, K::Sampler)).kind == 1);
+    CHECK(limit_entry_of(entry(1, K::Texture)).kind == 2);
+    CHECK(limit_entry_of(entry(1, K::ExternalTexture)).kind == 2);
+    for (uint32_t b = 100; b < 109; ++b) groups[0].push_back(entry(b, K::StorageTexture));
+    CHECK(reflected_limit_excess(groups, lim) == "storage textures 9 > 8 (compute)");
+}
+
+void test_fit_failure_classes() {
+    using namespace playgta6::gpu::native_exec;
+    CHECK(classify_pipeline_failure("The entry-point uses bindings in group 3 but [PipelineLayout (unlabeled)] doesn't "
+                                    "have a BindGroupLayout for this index.") == "missing_group");
+    CHECK(classify_pipeline_failure("The number of storage textures (9) in the Compute stage exceeds the maximum "
+                                    "per-stage limit (8).") == "stage_limit_storage_textures");
+    CHECK(classify_pipeline_failure("The number of uniform buffers (15) in the Vertex stage exceeds the maximum "
+                                    "per-stage limit (12).") == "stage_limit_uniform_buffers");
+    CHECK(classify_pipeline_failure("[Invalid PipelineLayout (unlabeled)] is invalid due to a previous error.") ==
+          "invalid_layout");
+    CHECK(classify_pipeline_failure("The buffer type in the shader (BufferBindingType::ReadOnlyStorage) is not "
+                                    "compatible with the type in the layout (BufferBindingType::Storage).") ==
+          "binding_mismatch");
+    CHECK(classify_pipeline_failure("something else") == "other");
+    CHECK(classify_pipeline_failure("[Invalid ShaderModule (unlabeled)] is invalid due to a previous error.") ==
+          "invalid_module");
+    CHECK(classify_pipeline_failure("The shader's texture sample type (TextureSampleType::Depth) isn't compatible "
+                                    "with the layout's texture sample type (TextureSampleType::Float).") ==
+          "sample_type_mismatch");
+    CHECK(classify_pipeline_failure("Color format (TextureFormat::RG32Uint) base type (Uint) doesn't match the "
+                                    "fragment module output type (Float).") == "output_type_mismatch");
+    CHECK(failure_sample("a \"b\"\n\\c", 240) == "a  b   c");
+    CHECK(failure_sample("abcdef", 3) == "abc");
+    {
+        // The reflection sidecar's float default yields to the WGSL's depth / integer texture types.
+        std::vector<WgslBinding> wb(4);
+        wb[0].binding = 1, wb[0].kind = WgslBindingKind::Texture, wb[0].sample_type = WgslSampleType::Depth;
+        wb[1].binding = 2, wb[1].kind = WgslBindingKind::Texture, wb[1].sample_type = WgslSampleType::Uint;
+        wb[2].binding = 3, wb[2].kind = WgslBindingKind::Texture;  // f32: the reflection's own type stays
+        wb[3].binding = 4, wb[3].kind = WgslBindingKind::Sampler;
+        CHECK(wgsl_texture_sample_code(wb, 1, 0) == 2);
+        CHECK(wgsl_texture_sample_code(wb, 2, 0) == 4);
+        CHECK(wgsl_texture_sample_code(wb, 3, 1) == 1);
+        CHECK(wgsl_texture_sample_code(wb, 4, 0) == 0);
+        CHECK(wgsl_texture_sample_code(wb, 9, 0) == 0);
+    }
+    {
+        std::map<std::string, uint64_t> g;
+        std::map<std::string, std::string> samples;
+        ++g[failure_group_key("other", 0xAB, 0xCD)];
+        ++g[failure_group_key("other", 0xAB, 0xCD)];
+        ++g[failure_group_key("missing_group", 0x1, 0x2)];
+        ++g[failure_group_key("other", 0x5, 0x6)];
+        samples[failure_group_key("other", 0xAB, 0xCD)] = "first";
+        const auto top = top_failure_groups(g, 2, &samples);
+        CHECK(top.size() == 2);
+        CHECK(top[0].kind == "other" && top[0].vs == 0xABu && top[0].fs == 0xCDu && top[0].count == 2);
+        CHECK(top[0].sample == "first");
+        CHECK(top[1].count == 1 && top[1].sample.empty());
+    }
+
+    // Unused title groups become padding; used and WGSL-built ones stay.
+    WgslBinding u;
+    std::vector<FitSource> src = {FitSource::Wgsl, FitSource::Explicit, FitSource::Explicit, FitSource::Wgsl};
+    const std::vector<std::vector<FitBinding>> wg = {{FitBinding{u, kFitCompute}}, {}, {FitBinding{u, kFitCompute}},
+                                                     {FitBinding{u, kFitCompute}}};
+    CHECK(replace_unused_groups(&src, wg) == 0x2);
+    CHECK(src[1] == FitSource::Empty && src[2] == FitSource::Explicit && src[0] == FitSource::Wgsl);
+}
+
 void test_pipe_wait_budget() {
     using namespace playgta6::gpu::native_exec;
     uint64_t v = 7;
@@ -1034,23 +1375,78 @@ void test_pipe_wait_budget() {
     CHECK(!parse_pipe_wait_ms("abc", &v) && v == 7);
     CHECK(!parse_pipe_wait_ms("-5", &v) && !parse_pipe_wait_ms("", &v) && !parse_pipe_wait_ms(nullptr, &v));
 
-    PipeWaitBudget b;  // defaults: 0.5 s per frame, 10 s fullscreen
+    CHECK(shader_text_droppable(0x1234, false));  // pack-backed: re-readable from the pack
+    CHECK(!shader_text_droppable(0, false));      // inline WGSL: the only copy
+    CHECK(!shader_text_droppable(0x1234, true));  // pack miss: the hash text is what compiled
+
+    PipeWaitBudget b;  // defaults: 0.5 s per frame, 1 s fullscreen
     CHECK(b.allowance(false) == 500ull * 1000000ull);
-    CHECK(b.allowance(true) == 10000ull * 1000000ull);
+    CHECK(b.allowance(true) == 1000ull * 1000000ull);
     b.charge(false, 200ull * 1000000ull);
     CHECK(b.allowance(false) == 300ull * 1000000ull);
-    CHECK(b.allowance(true) == 10000ull * 1000000ull);  // separate pools
+    CHECK(b.allowance(true) == 1000ull * 1000000ull);  // separate pools
     b.charge(false, 400ull * 1000000ull);                // overspent: skip, never wrap
     CHECK(b.allowance(false) == 0);
-    b.charge(true, 10000ull * 1000000ull);
+    b.charge(true, 1000ull * 1000000ull);
     CHECK(b.allowance(true) == 0);
     b.begin_frame();  // a new frame refills both
-    CHECK(b.allowance(false) == 500ull * 1000000ull && b.allowance(true) == 10000ull * 1000000ull);
+    CHECK(b.allowance(false) == 500ull * 1000000ull && b.allowance(true) == 1000ull * 1000000ull);
 
     b.configure(0, kPipeWaitUnlimited);  // 0 = never wait, unlimited = the old behaviour
     CHECK(b.allowance(false) == 0);
     b.charge(true, 1ull << 40);
     CHECK(b.allowance(true) == kPipeWaitUnlimited);
+}
+
+void test_shader_workers() {
+    CHECK(shader_worker_count(24, nullptr) == 4);  // a quarter, at most 4
+    CHECK(shader_worker_count(8, "") == 2);
+    CHECK(shader_worker_count(2, nullptr) == 1);  // at least one
+    CHECK(shader_worker_count(24, "0") == 0);     // PG6_SHADER_WORKERS=0: off
+    CHECK(shader_worker_count(24, "7") == 7);
+    CHECK(shader_worker_count(24, "x") == 4);     // not a number: the default
+
+    ShaderWorkers w;
+    CHECK(!w.running());
+    w.start(2);
+    CHECK(w.running() && w.size() == 2);
+    std::atomic<bool> release{false};
+    std::atomic<int> done{0};
+    w.submit([&] {
+        while (!release.load()) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        ++done;
+    });
+    w.submit([&] { ++done; });
+    // A bounded wait for an unfinished job times out instead of blocking.
+    CHECK(!w.wait([&] { return done.load() == 2; }, 20ull * 1000000ull));
+    release = true;
+    CHECK(w.wait([&] { return done.load() == 2; }, kPipeWaitUnlimited));
+    CHECK(w.wait([&] { return w.completed() == 2; }, 1000ull * 1000000ull));
+    CHECK(w.outstanding() == 0);
+    // Recovery: jobs not started are dropped, a running one is waited for, the workers stay usable.
+    std::atomic<int> started{0};
+    release = false;
+    for (int i = 0; i < 2; ++i)
+        w.submit([&] {
+            ++started;
+            while (!release.load()) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            ++done;
+        });
+    while (started.load() < 2) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    for (int i = 0; i < 3; ++i) w.submit([&] { ++done; });
+    std::thread releaser([&] {
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        release = true;
+    });
+    const uint64_t dropped = w.cancel_pending();
+    releaser.join();
+    CHECK(dropped == 3);  // two workers ran the two blocking jobs; the three queued ones were dropped
+    CHECK(done.load() == 4);
+    CHECK(w.outstanding() == 0);
+    w.submit([&] { ++done; });
+    CHECK(w.wait([&] { return done.load() == 5; }, 1000ull * 1000000ull));
+    w.stop();
+    CHECK(!w.running());
 }
 
 void test_fragment_outputs() {
@@ -1069,11 +1465,15 @@ void test_error_scope_model() {
     CHECK(std::string(error_scope_phase(static_cast<uint16_t>(GpuOpcode::Draw))) == "pass");
     CHECK(std::string(error_scope_phase(static_cast<uint16_t>(GpuOpcode::Present))) == "present_submit");
     CHECK(std::string(error_scope_phase(static_cast<uint16_t>(GpuOpcode::WriteBuffer))) == "other");
-    // off until a device error arms it; explicit stays on; auto disarms after the error budget
-    CHECK(!error_scope_active(false, 0, 0));
-    CHECK(error_scope_active(false, 1, 0));
-    CHECK(!error_scope_active(false, 5, kErrorScopeAutoErrors));
-    CHECK(error_scope_active(true, 0, kErrorScopeAutoErrors + 10));
+    // off until an unattributed device error arms it; armed for a window of presents after the latest one;
+    // explicit stays on; auto disarms after the error budget
+    CHECK(!error_scope_active(false, 0, 0, 0, 0));
+    CHECK(!error_scope_active(false, 0, 0, 5, 0));
+    CHECK(error_scope_active(false, 1, 10, 10, 0));
+    CHECK(error_scope_active(false, 1, 10, 10 + kErrorScopeAutoPresents, 0));
+    CHECK(!error_scope_active(false, 1, 10, 11 + kErrorScopeAutoPresents, 0));
+    CHECK(!error_scope_active(false, 5, 10, 10, kErrorScopeAutoErrors));
+    CHECK(error_scope_active(true, 0, 0, 1000, kErrorScopeAutoErrors + 10));
     // dedupe by (message, phase, context); bounded entries, counts by message
     ErrorScopeLog log;
     log.record("validation", "bad \"thing\"", "pipeline_create", "rp1(vs=a fs=b)", 3, 10, 24);
@@ -1091,6 +1491,225 @@ void test_error_scope_model() {
     CHECK(log.total() == 203);
 }
 
+void test_view_alias_model() {
+    // view dimension vs the entry's (6-layer 2d texture)
+    EntryViewFit f = fit_view_to_entry(1, 6, 5, 0, 6, 2);  // cube-array view, 2d entry
+    CHECK(f.fit == ViewFit::Coerced && f.dim == 2 && f.layer_count == 1 && f.base_layer == 0);
+    f = fit_view_to_entry(1, 6, 4, 0, 6, 3);  // cube view, 2d-array entry
+    CHECK(f.fit == ViewFit::Coerced && f.dim == 3 && f.layer_count == 6);
+    f = fit_view_to_entry(1, 6, 3, 0, 0, 4);  // all-layers array view, cube entry
+    CHECK(f.fit == ViewFit::Coerced && f.dim == 4 && f.layer_count == 6);
+    f = fit_view_to_entry(1, 12, 3, 0, 0, 5);  // 12 layers -> cube-array of 12
+    CHECK(f.fit == ViewFit::Coerced && f.dim == 5 && f.layer_count == 12);
+    f = fit_view_to_entry(1, 8, 3, 0, 0, 5);  // 8 layers -> cube-array of 6
+    CHECK(f.fit == ViewFit::Coerced && f.layer_count == 6);
+    f = fit_view_to_entry(1, 2, 3, 0, 0, 4);  // cube entry, 2 layers: no
+    CHECK(f.fit == ViewFit::Unfixable);
+    f = fit_view_to_entry(1, 6, 3, 2, 0, 4);  // 4 layers remain: no
+    CHECK(f.fit == ViewFit::Unfixable);
+    f = fit_view_to_entry(1, 6, 0, 0, 0, 3);  // default view of a layered texture is 2d-array already
+    CHECK(f.fit == ViewFit::Same);
+    f = fit_view_to_entry(1, 1, 0, 0, 0, 2);  // default view of a single layer is 2d
+    CHECK(f.fit == ViewFit::Same);
+    f = fit_view_to_entry(1, 6, 0, 0, 0, 2);  // default 2d-array view, 2d entry: slice 0
+    CHECK(f.fit == ViewFit::Coerced && f.dim == 2 && f.layer_count == 1);
+    f = fit_view_to_entry(2, 1, 0, 0, 0, 2);  // default (3d) view of a volume, 2d entry: no 2d view of a 3d texture
+    CHECK(f.fit == ViewFit::Unfixable);
+    f = fit_view_to_entry(2, 1, 6, 0, 0, 3);  // nor a 2d-array one
+    CHECK(f.fit == ViewFit::Unfixable);
+    f = fit_view_to_entry(2, 1, 0, 0, 0, 6);  // a volume meeting a 3d entry is left as it is
+    CHECK(f.fit == ViewFit::Same && f.dim == 0);
+    f = fit_view_to_entry(1, 6, 5, 0, 6, 6);  // no 3d view of a 2d texture
+    CHECK(f.fit == ViewFit::Unfixable);
+    f = fit_view_to_entry(0, 1, 0, 0, 0, 6);  // nor of a 1d one
+    CHECK(f.fit == ViewFit::Unfixable);
+    f = fit_view_to_entry(0, 1, 0, 0, 0, 1);  // 1d entries are not constrained
+    CHECK(f.fit == ViewFit::Same);
+
+    // view range vs the texture's layers / mips
+    ViewRangeFit r = fit_view_range(1, 1, 1, 3, 0, 1, 0, 4);  // 2d-array view of 4 layers over 1
+    CHECK(r.fit == RangeFit::Clamped && r.layers_clamped && !r.mips_clamped && r.layer_count == 1);
+    r = fit_view_range(1, 6, 1, 3, 0, 0, 2, 0);  // all remaining: untouched
+    CHECK(r.fit == RangeFit::Same && r.base_layer == 2 && r.layer_count == 0);
+    r = fit_view_range(1, 8, 1, 3, 0, 1, 2, 8);  // layers 2..9 over 8: 2..7
+    CHECK(r.fit == RangeFit::Clamped && r.base_layer == 2 && r.layer_count == 6);
+    r = fit_view_range(1, 1, 3, 2, 1, 5, 0, 1);  // mips 1..5 over 3: 1..2
+    CHECK(r.fit == RangeFit::Clamped && r.mips_clamped && r.base_mip == 1 && r.mip_count == 2);
+    r = fit_view_range(1, 4, 1, 3, 0, 1, 4, 1);  // starts past the last layer
+    CHECK(r.fit == RangeFit::Unfixable && r.base_layer == 4 && r.layer_count == 1);
+    r = fit_view_range(1, 1, 2, 2, 2, 1, 0, 1);  // starts past the last mip
+    CHECK(r.fit == RangeFit::Unfixable);
+    r = fit_view_range(1, 4, 1, 4, 0, 1, 0, 6);  // a cube over 4 layers
+    CHECK(r.fit == RangeFit::Unfixable);
+    r = fit_view_range(1, 14, 1, 5, 0, 1, 0, 18);  // cube-array of 3 cubes over 14 layers: 2 cubes
+    CHECK(r.fit == RangeFit::Clamped && r.layer_count == 12);
+    r = fit_view_range(2, 8, 1, 6, 0, 1, 0, 0);  // a 3d texture's depth is not layers: default view is fine
+    CHECK(r.fit == RangeFit::Same);
+    r = fit_view_range(2, 8, 1, 6, 0, 1, 0, 8);  // ... and a layer count over it is one layer
+    CHECK(r.fit == RangeFit::Clamped && r.layer_count == 1);
+    r = fit_view_range(1, 6, 4, 4, 0, 4, 0, 6);  // inside
+    CHECK(r.fit == RangeFit::Same);
+
+    // buffer aliasing
+    auto bind = [](uint64_t buf, uint32_t g, uint32_t b, uint64_t off, uint64_t size, bool w) {
+        AliasBinding a;
+        a.buffer = buf;
+        a.group = g;
+        a.binding = b;
+        a.offset = off;
+        a.size = size;
+        a.writable = w;
+        return a;
+    };
+    AliasPlan p = plan_alias_copies({bind(1, 0, 0, 0, 64, true), bind(1, 0, 1, 0, 64, false)});
+    CHECK(p.copy.size() == 1 && p.copy[0] == 1 && p.unfixable == 0);
+    p = plan_alias_copies({bind(1, 0, 0, 0, 64, false), bind(1, 1, 0, 32, 64, true)});  // across groups, order swapped
+    CHECK(p.copy.size() == 1 && p.copy[0] == 0 && p.unfixable == 0);
+    p = plan_alias_copies({bind(1, 0, 0, 0, 64, true), bind(1, 1, 0, 64, 64, false)});  // adjacent, no overlap
+    CHECK(p.copy.empty() && p.unfixable == 0);
+    p = plan_alias_copies({bind(1, 0, 0, 0, 64, true), bind(2, 1, 0, 0, 64, false)});  // other buffer
+    CHECK(p.copy.empty());
+    p = plan_alias_copies({bind(1, 0, 0, 0, 64, false), bind(1, 1, 0, 0, 64, false)});  // read-only twice is fine
+    CHECK(p.copy.empty() && p.unfixable == 0);
+    p = plan_alias_copies({bind(1, 0, 0, 0, 64, true), bind(1, 1, 0, 0, 64, true)});  // two writers: the later one twins
+    CHECK(p.copy.empty() && p.twin.size() == 1 && p.twin[0] == 1 && p.unfixable == 0);
+    p = plan_alias_copies({bind(1, 0, 0, 0, 64, true), bind(1, 0, 1, 64, 64, true), bind(1, 1, 0, 32, 64, true)});
+    CHECK(p.twin.size() == 1 && p.twin[0] == 2);  // 0 and 1 are disjoint: both stay on the buffer
+    p = plan_alias_copies({bind(1, 0, 0, 0, 64, true), bind(2, 0, 1, 0, 64, true)});  // other buffer
+    CHECK(p.twin.empty());
+    p = plan_alias_copies({bind(1, 0, 0, 0, 64, true), bind(1, 0, 1, 0, 16, false), bind(1, 1, 0, 8, 16, false)});
+    CHECK(p.copy.size() == 2 && p.copy[0] == 1 && p.copy[1] == 2);
+
+    p = plan_alias_copies({bind(1, 0, 0, 0, 1 << 20, false), bind(1, 0, 1, 512, 32, true)});  // big reader, tiny writer
+    CHECK(p.copy.empty() && p.twin.size() == 1 && p.twin[0] == 1);
+    p = plan_alias_copies({bind(1, 0, 0, 0, 1 << 20, false), bind(1, 0, 1, 0, 1 << 19, true)});  // comparable: copy the reader
+    CHECK(p.copy.size() == 1 && p.twin.empty());
+
+    // texture aliasing
+    auto tb = [](uint64_t tex, uint32_t mip, uint32_t mips, uint32_t layer, uint32_t layers, bool w) {
+        AliasTexBinding t;
+        t.texture = tex;
+        t.base_mip = mip;
+        t.mip_count = mips;
+        t.base_layer = layer;
+        t.layer_count = layers;
+        t.writable = w;
+        return t;
+    };
+    TexAliasPlan tp = plan_texture_alias({tb(1, 0, 1, 0, 1, true), tb(1, 0, 1, 0, 1, false)});
+    CHECK(tp.copy.size() == 1 && tp.copy[0] == 1 && tp.unfixable == 0);
+    tp = plan_texture_alias({tb(1, 0, 1, 0, 1, false), tb(1, 0, 4, 0, 1, true)});  // writer's mips cover the reader's
+    CHECK(tp.copy.size() == 1 && tp.copy[0] == 0);
+    tp = plan_texture_alias({tb(1, 0, 1, 0, 1, true), tb(1, 1, 1, 0, 1, false)});  // other mip
+    CHECK(tp.copy.empty() && tp.unfixable == 0);
+    tp = plan_texture_alias({tb(1, 0, 1, 0, 2, true), tb(1, 0, 1, 2, 2, false)});  // other layers
+    CHECK(tp.copy.empty());
+    tp = plan_texture_alias({tb(1, 0, 1, 0, 1, true), tb(2, 0, 1, 0, 1, false)});  // other texture
+    CHECK(tp.copy.empty());
+    tp = plan_texture_alias({tb(1, 0, 1, 0, 1, false), tb(1, 0, 1, 0, 1, false)});  // two readers
+    CHECK(tp.copy.empty() && tp.unfixable == 0);
+    tp = plan_texture_alias({tb(1, 0, 1, 0, 1, true), tb(1, 0, 1, 0, 1, true)});  // two writers: counted
+    CHECK(tp.copy.empty() && tp.unfixable == 1);
+}
+
+void test_binding_fit() {
+    // whole 128 KiB uniform buffer -> cut to 64 KiB; a 1 KiB range stays as is
+    BufferBindingFit f = fit_buffer_binding(false, 131072, 0, 0, 0, 65536);
+    CHECK(f.ok && f.size == 65536 && f.clamped);
+    f = fit_buffer_binding(false, 131072, 256, 1024, 0, 65536);
+    CHECK(f.ok && f.size == 1024 && !f.clamped);
+    // requested past the end -> the remainder; offset past the end -> no fit
+    f = fit_buffer_binding(false, 4096, 3840, 1024, 0, 65536);
+    CHECK(f.ok && f.size == 256);
+    CHECK(!fit_buffer_binding(false, 4096, 4096, 0, 0, 65536).ok);
+    // storage: a multiple of 4
+    f = fit_buffer_binding(true, 1030, 0, 0, 0, 1u << 27);
+    CHECK(f.ok && f.size == 1028 && f.clamped);
+    CHECK(!fit_buffer_binding(true, 2, 0, 0, 0, 1u << 27).ok);
+    // under minBindingSize: grown when the buffer has room, else no fit
+    f = fit_buffer_binding(false, 4096, 0, 64, 256, 65536);
+    CHECK(f.ok && f.size == 256 && f.extended && !f.padded);
+    CHECK(!fit_buffer_binding(false, 128, 0, 0, 256, 65536).ok);
+    // ... with allow_pad (the remap of a compacted stage's block): a zero-padded twin of min bytes holding
+    // the rest of the buffer, the copy in whole words
+    f = fit_buffer_binding(false, 128, 0, 0, 256, 65536, true);
+    CHECK(f.ok && f.padded && f.size == 256 && f.data_size == 128);
+    f = fit_buffer_binding(false, 4096, 3968, 64, 912, 65536, true);  // a 64-byte view near the end, a 912-byte block
+    CHECK(f.ok && f.padded && f.size == 912 && f.data_size == 128);
+    f = fit_buffer_binding(true, 1030, 1024, 0, 64, 1u << 27, true);  // storage: 6 bytes left -> 4 copied
+    CHECK(f.ok && f.padded && f.size == 64 && f.data_size == 4);
+    CHECK(!fit_buffer_binding(false, 4096, 4094, 0, 256, 65536, true).ok);  // nothing whole to copy
+    CHECK(!fit_buffer_binding(false, 4096, 0, 0, 131072, 65536, true).ok);  // minimum over the device limit
+    f = fit_buffer_binding(false, 4096, 0, 64, 256, 65536, true);  // room in the buffer: extended, no twin
+    CHECK(f.ok && f.extended && !f.padded && f.size == 256);
+    // explicit bind groups (CreateBindGroup2 / manifest layouts / v1 over a reflected group): a 16-byte
+    // uniform view against a 48-byte minimum, near the end of the buffer and at it
+    f = fit_buffer_binding(false, 4096, 4000, 16, 48, 65536, true);  // 96 bytes left: extended in place
+    CHECK(f.ok && f.extended && !f.padded && f.size == 48);
+    f = fit_buffer_binding(false, 4096, 4064, 16, 48, 65536, true);  // 32 bytes left: a 48-byte twin of 32 data bytes
+    CHECK(f.ok && f.padded && f.size == 48 && f.data_size == 32);
+    f = fit_buffer_binding(true, 4096, 4088, 8, 50, 1u << 27, true);  // storage: min rounded up to whole words
+    CHECK(f.ok && f.padded && f.size == 52 && f.data_size == 8);
+    // size unknown: unchanged
+    f = fit_buffer_binding(false, 0, 0, 0, 0, 65536);
+    CHECK(f.ok && f.size == 0);
+    // integer formats vs sample types (0 float, 1 unfilterable, 2 depth, 3 sint, 4 uint)
+    CHECK(integer_sample_type_mismatch(0, 14));   // r32uint on float
+    CHECK(integer_sample_type_mismatch(1, 15));   // r32sint on unfilterable-float
+    CHECK(!integer_sample_type_mismatch(4, 14));  // r32uint on uint
+    CHECK(integer_sample_type_mismatch(3, 14));   // r32uint on sint
+    CHECK(integer_sample_type_mismatch(4, 22));   // rgba8unorm on uint
+    CHECK(!integer_sample_type_mismatch(0, 22));  // rgba8unorm on float
+    CHECK(!integer_sample_type_mismatch(1, 16));  // r32float on unfilterable-float
+    // unfilterable-float-only views on a float entry: norm16 always, float32 without float32-filterable
+    CHECK(unfilterable_float_mismatch(0, format_code_by_name("rg16unorm"), true));
+    CHECK(unfilterable_float_mismatch(0, format_code_by_name("r16snorm"), true));
+    CHECK(unfilterable_float_mismatch(0, format_code_by_name("rgba16unorm"), false));
+    CHECK(!unfilterable_float_mismatch(1, format_code_by_name("rg16unorm"), true));  // unfilterable entry takes it
+    CHECK(!unfilterable_float_mismatch(0, 22, true));                                   // rgba8unorm
+    CHECK(!unfilterable_float_mismatch(0, format_code_by_name("depth16unorm"), true));  // depth: pick_depth_read
+    CHECK(unfilterable_float_mismatch(0, 16, false) && !unfilterable_float_mismatch(0, 16, true));  // r32float
+    CHECK(norm16_components(format_code_by_name("r16snorm")) == 1 && norm16_components(format_code_by_name("rg16unorm")) == 2 &&
+          norm16_components(format_code_by_name("rgba16unorm")) == 4 && norm16_components(22) == 0 && norm16_components(16) == 0);
+}
+
+void test_device_error_kinds() {
+    // numbers fold (decimal and 0x hex), newlines collapse; words with digits after a letter keep the letter
+    CHECK(normalize_device_error("The number of storage buffers (26) in the Compute stage exceeds the maximum per-stage limit (16).\n"
+                                 " - While validating binding counts\n") ==
+          "The number of storage buffers (N) in the Compute stage exceeds the maximum per-stage limit (N). - While "
+          "validating binding counts");
+    CHECK(normalize_device_error("offset 0x1F0 texture_2d") == "offset N texture_Nd");
+    DeviceErrorKinds k;
+    k.record(31, "limit (13) exceeded");
+    k.record(31, "limit (29) exceeded");
+    k.record(7, "limit (29) exceeded");
+    k.record(kDeviceErrorWorkerOpcode, "worker thing", 5);
+    CHECK(k.total() == 8);
+    CHECK(k.count(31, "limit (1) exceeded") == 2);
+    CHECK(k.count(7, "limit (1) exceeded") == 1);
+    const std::string j = k.json();
+    CHECK(j.find("{\"count\": 5, \"opcode\": 65535, \"cascade\": false, \"text\": \"worker thing\"}") < j.find("\"opcode\": 31"));
+    for (int i = 0; i < 100; ++i) k.record(9, "kind " + std::string(1, static_cast<char>('A' + i % 26)) + std::string(1, static_cast<char>('a' + i / 26)));
+    CHECK(k.total() == 108);
+    CHECK(j.size() < k.json().size());
+    {
+        DeviceErrorKinds c;
+        c.record(1, "root failure", 2);
+        c.record(1, "Entry point pg6_missing_entry doesn't exist", 3);
+        c.record(2, "[Invalid CommandBuffer \"x\"] is invalid due to a previous error.");
+        c.record(2, "[Invalid BindGroup] is invalid.");
+        c.record(2, "[Invalid BindGroupLayout] is invalid.");
+        c.record(2, "[Invalid PipelineLayout] is invalid.");
+        CHECK(c.root_total() == 2 && c.cascade_total() == 7 && c.total() == 9);
+        const std::string cj = c.json();
+        CHECK(cj.find("\"cascade_total\": 7") != std::string::npos);
+        CHECK(cj.find("\"cascade\": true, \"text\": \"Entry point pgN_missing_entry") != std::string::npos);
+        CHECK(cj.find("\"cascade\": false, \"text\": \"root failure\"") != std::string::npos);
+    }
+    CHECK(k.json().find("\"other\": 0") == std::string::npos);  // past the row cap the rest is "other"
+}
+
 // Bytes the copies zero per (mip, slice, row) texel row: every pending texel exactly once.
 uint64_t copied_bytes(const std::vector<ZeroCopy>& copies) {
     uint64_t n = 0;
@@ -1098,6 +1717,44 @@ uint64_t copied_bytes(const std::vector<ZeroCopy>& copies) {
     return n;
 }
 
+void test_adapter_model() {
+    const AdapterIdentity gpu{"d3d12", 0x10de, 0x2783, false, "NVIDIA GeForce RTX 4070 SUPER"};
+    const AdapterIdentity warp{"d3d12", 0x1414, 0x8c, true, "Microsoft Basic Render Driver"};
+    CHECK(same_adapter(gpu, gpu));
+    CHECK(!same_adapter(gpu, warp));  // the CPU adapter a new instance hands out while the GPU is not open
+    AdapterIdentity other = gpu;
+    other.description = "renamed";
+    CHECK(same_adapter(gpu, other));  // the description is for the log only
+    other.backend = "vulkan";
+    CHECK(!same_adapter(gpu, other));
+    CHECK(same_adapter(warp, warp));  // --adapter warp runs stay on WARP
+}
+void test_gpu_stall_watch() {
+    constexpr uint64_t ms = 1000000ull;
+    GpuStallWatch w(8000 * ms);
+    CHECK(!w.sample(0, 0, 1 * ms));            // idle
+    CHECK(!w.sample(3, 0, 10 * ms));           // work pending: the clock starts
+    CHECK(!w.sample(3, 1, 5000 * ms));         // progress restarts it
+    CHECK(!w.sample(3, 1, 12000 * ms));        // 7 s without progress: not yet
+    CHECK(w.stalled_ns(12000 * ms) == 7000 * ms);
+    CHECK(w.sample(3, 1, 13001 * ms));         // > 8 s: remove the device
+    CHECK(!w.sample(3, 1, 20000 * ms));        // once per stall
+    CHECK(!w.sample(3, UINT64_MAX, 20100 * ms));  // removed: the fence reports UINT64_MAX, idle again
+    CHECK(w.stalled_ns(20100 * ms) == 0);
+    CHECK(!w.sample(5, 3, 30000 * ms));        // a new stall needs its own 8 s
+    CHECK(!w.sample(5, 3, 37000 * ms));
+    CHECK(w.sample(5, 3, 38001 * ms));
+    w.reset();
+    CHECK(!w.sample(1, 0, 40000 * ms));
+    GpuStallWatch off(0);
+    CHECK(!off.sample(1, 0, 0));
+    CHECK(!off.sample(1, 0, UINT64_MAX / 2));
+    CHECK(gpu_stall_threshold_ns(nullptr) == kDefaultGpuStallNs);
+    CHECK(gpu_stall_threshold_ns("0") == 0);
+    CHECK(gpu_stall_threshold_ns("2500") == 2500 * ms);
+    CHECK(gpu_stall_threshold_ns("x") == kDefaultGpuStallNs);
+    CHECK(gpu_stall_threshold_ns("-1") == kDefaultGpuStallNs);
+}
 void test_clear_model() {
     // 8x8 rgba8 with 4 mips, nothing written: every texel of every mip, one copy per mip.
     ClearGeometry g;
@@ -1200,7 +1857,489 @@ void test_clear_model() {
     CHECK(copied_bytes(copies) == 5ull * 64 * 4 + 4ull * 16 * 4);
 }
 
+void test_usage_scope_model() {
+    int buf_a = 0, buf_b = 0, tex = 0;
+    auto buf = [](const void* r, UseKind k, uint64_t off, uint64_t size, int32_t dyn = -1) {
+        ResUse u;
+        u.res = r;
+        u.kind = k;
+        u.offset = off;
+        u.size = size;
+        u.dyn_index = dyn;
+        return u;
+    };
+    auto img = [](const void* r, UseKind k, uint32_t mip, uint32_t mips, uint32_t layer = 0, uint32_t layers = 1) {
+        ResUse u;
+        u.res = r;
+        u.texture = true;
+        u.kind = k;
+        u.mip_base = mip;
+        u.mip_count = mips;
+        u.layer_base = layer;
+        u.layer_count = layers;
+        return u;
+    };
+    // one group: uniform [0, 16) + storage [256, 272) of one buffer -> a snapshot, not volatile
+    BgUses g0;
+    g0.add(buf(&buf_a, UseKind::Uniform, 0, 16));
+    g0.add(buf(&buf_a, UseKind::StorageWrite, 256, 16));
+    CHECK(g0.any_writable);
+    std::vector<BoundUses> bound{{0, &g0, nullptr}};
+    UsageScope scope;
+    BindPlan p = plan_binds(bound, scope, false);
+    CHECK(p.split && !p.scope_conflict && p.snapshots.size() == 1);
+    CHECK(p.snapshots[0].group == 0 && p.snapshots[0].use == 0 && !p.snapshots[0].volatile_);
+    // a dynamic offset moves the uniform onto the written range: volatile
+    BgUses g1;
+    g1.add(buf(&buf_a, UseKind::StorageRead, 0, 16, 0));
+    g1.add(buf(&buf_a, UseKind::StorageWrite, 256, 16));
+    const std::vector<uint32_t> dyn{256};
+    bound = {{0, &g1, &dyn}};
+    p = plan_binds(bound, scope, false);
+    CHECK(p.snapshots.size() == 1 && p.snapshots[0].volatile_);
+    // ... unless the pipeline never writes through the writable binding: still a snapshot, not volatile
+    g1.uses[1].never_written = true;
+    p = plan_binds(bound, scope, false);
+    CHECK(p.snapshots.size() == 1 && !p.snapshots[0].volatile_);
+    g1.uses[1].never_written = false;
+    // two writable uses (aliasing) and reads of another buffer are not usage conflicts
+    BgUses g2;
+    g2.add(buf(&buf_a, UseKind::StorageWrite, 0, 16));
+    g2.add(buf(&buf_a, UseKind::StorageWrite, 0, 16));
+    g2.add(buf(&buf_b, UseKind::Uniform, 0, 16));
+    bound = {{0, &g2, nullptr}};
+    CHECK(!plan_binds(bound, scope, true).split);
+    // render: a write in one draw, a read of the same buffer in a later one -> scope split
+    for (const ResUse& u : g2.uses) scope.add(u);
+    BgUses g3;
+    g3.add(buf(&buf_a, UseKind::Uniform, 512, 16));
+    bound = {{1, &g3, nullptr}};
+    p = plan_binds(bound, scope, true);
+    CHECK(p.split && p.scope_conflict && p.snapshots.empty());
+    CHECK(!plan_binds(bound, scope, false).split);  // compute: per-dispatch scopes
+    BgUses g4;
+    g4.add(buf(&buf_b, UseKind::Uniform, 0, 16));
+    bound = {{1, &g4, nullptr}};
+    CHECK(!plan_binds(bound, scope, true).split);
+    // textures: sampled mips 0..3 against a storage write of mip 1 conflict; of mip 4 they do not
+    BgUses t0;
+    t0.add(img(&tex, UseKind::Sampled, 0, 4));
+    t0.add(img(&tex, UseKind::StorageTexWrite, 1, 1));
+    bound = {{0, &t0, nullptr}};
+    UsageScope empty;
+    p = plan_binds(bound, empty, false);
+    CHECK(p.snapshots.size() == 1 && p.snapshots[0].use == 0 && p.snapshots[0].volatile_);
+    BgUses t1;
+    t1.add(img(&tex, UseKind::Sampled, 0, 4));
+    t1.add(img(&tex, UseKind::StorageTexWrite, 4, 1));
+    t1.add(img(&tex, UseKind::StorageTexWrite, 0, 4, 1, 1));  // another layer
+    bound = {{0, &t1, nullptr}};
+    CHECK(!plan_binds(bound, empty, false).split);
+    // scope_violation: what is left after snapshots / copies
+    bound = {{0, &g0, nullptr}};
+    CHECK(scope_violation(bound) == ScopeViolation::RwBuffer);  // disjoint ranges still conflict (whole buffer)
+    std::vector<std::vector<uint8_t>> repl{{1, 0}};             // the uniform bound from a snapshot
+    CHECK(scope_violation(bound, &repl) == ScopeViolation::None);
+    bound = {{0, &g2, nullptr}};
+    CHECK(scope_violation(bound) == ScopeViolation::AliasBuffer);  // two writers of [0, 16)
+    repl = {{0, 1, 0}};                                            // the second one on a scratch twin
+    CHECK(scope_violation(bound, &repl) == ScopeViolation::None);
+    BgUses g5;
+    g5.add(buf(&buf_a, UseKind::StorageWrite, 0, 16));
+    g5.add(buf(&buf_a, UseKind::StorageWrite, 16, 16));
+    bound = {{0, &g5, nullptr}};
+    CHECK(scope_violation(bound) == ScopeViolation::None);  // disjoint writers
+    bound = {{0, &t0, nullptr}};
+    CHECK(scope_violation(bound) == ScopeViolation::RwTexture);
+    bound = {{0, &t1, nullptr}};
+    CHECK(scope_violation(bound) == ScopeViolation::None);  // other mips / layers
+    BgUses t2;
+    t2.add(img(&tex, UseKind::StorageTexWrite, 0, 1));
+    t2.add(img(&tex, UseKind::StorageTexWrite, 0, 1));
+    bound = {{0, &t2, nullptr}};
+    CHECK(scope_violation(bound) == ScopeViolation::AliasTexture);
+    // reads only, across groups: none
+    bound = {{0, &g3, nullptr}, {1, &g4, nullptr}};
+    CHECK(scope_violation(bound) == ScopeViolation::None);
+    // view ranges: WebGPU defaults
+    ViewRange r = resolve_view_range(1, 5, 6, 4, 0, 0, 0, 0);  // cube of a 6-layer 2d texture
+    CHECK(r.mip_count == 5 && r.layer_count == 6 && r.view_dim == 4);
+    r = resolve_view_range(1, 5, 6, 0, 2, 0, 1, 0);  // undefined dim: 2d-array, layers 1..5
+    CHECK(r.view_dim == 3 && r.mip_base == 2 && r.mip_count == 3 && r.layer_base == 1 && r.layer_count == 5);
+    r = resolve_view_range(1, 1, 6, 2, 0, 0, 3, 0);  // a 2d view: one layer
+    CHECK(r.layer_base == 3 && r.layer_count == 1);
+    r = resolve_view_range(2, 3, 8, 0, 0, 0, 0, 0);  // 3d
+    CHECK(r.view_dim == 6 && r.layer_count == 1 && r.mip_count == 3);
+}
+
+void test_binding_access_model() {
+    using A = BindingAccess;
+    // read_write bindings: written by assignment / compound / increment, by an atomic, through a pointer;
+    // read-only when only loaded or measured; unreferenced when no function names them.
+    const char* src = R"(
+struct S { data: array<vec4<u32>, 4>, }
+@group(0) @binding(0) var<uniform> cb0_: S;
+@group(0) @binding(1) var<storage> sbuf0_: array<u32>;
+@group(0) @binding(2) var<storage, read_write> w_assign: array<u32>;
+@group(0) @binding(3) var<storage, read_write> r_only: array<u32>;
+@binding(4) @group(0) var<storage, read_write> unused: array<u32>;
+@group(1) @binding(0) var<storage, read_write> w_compound: array<u32>;
+@group(1) @binding(1) var<storage, read_write> w_atomic: array<atomic<u32>>;
+@group(1) @binding(2) var<storage, read_write> r_atomic_load: array<atomic<u32>>;
+@group(1) @binding(3) var<storage, read_write> w_ptr: array<u32>;
+@group(1) @binding(4) var<storage, read_write> w_inc: array<u32>;
+@group(1) @binding(5) var<storage, read_write> w_member: S;
+@group(1) @binding(6) var<storage, read_write> w_shift: array<u32>;
+@group(1) @binding(7) var<storage, read_write> w_paren: array<u32>;
+@group(2) @binding(0) var tex0_: texture_2d<f32>;
+@group(2) @binding(1) var samp0_: sampler;
+@group(2) @binding(2) var img: texture_storage_2d<rgba8unorm, write>;
+fn helper(p: ptr<storage, array<u32>, read_write>) { (*p)[0] = 1u; }
+@compute @workgroup_size(64, 1, 1)
+fn cs_main(@builtin(global_invocation_id) id: vec3<u32>) {
+    // unused[0] = 1u;  (a comment is not a reference)
+    let n = arrayLength((&r_only));
+    let a = r_only[min(id.x, n - 1u)] + sbuf0_[0] + cb0_.data[0].x;
+    if (r_only[0] == 3u && r_only[1] <= 4u && r_only[2] != a) { w_assign[(id.x + 0u)] = a; }
+    w_compound[id.x] += 2u;
+    atomicAdd(&w_atomic[0], 1u);
+    let l = atomicLoad((&r_atomic_load[id.x]));
+    helper(&w_ptr);
+    w_inc[0]++;
+    w_member.data[1].y = l & r_only[3];
+    w_shift[0] <<= 1u;
+    (w_paren)[0] = 5u;
+    textureStore(img, vec2<i32>(0, 0), textureSampleLevel(tex0_, samp0_, vec2<f32>(0.0), 0.0));
+}
+)";
+    const ShaderBindingAccess acc = scan_binding_access(src);
+    CHECK(acc.known);
+    CHECK(acc.of(0, 0) == A::Read);
+    CHECK(acc.of(0, 1) == A::Read);
+    CHECK(acc.of(0, 2) == A::Written);
+    CHECK(acc.of(0, 3) == A::Read);
+    CHECK(acc.of(0, 4) == A::Unreferenced);
+    CHECK(acc.of(0, 9) == A::Unreferenced);  // not declared at all
+    CHECK(acc.of(1, 0) == A::Written);
+    CHECK(acc.of(1, 1) == A::Written);
+    CHECK(acc.of(1, 2) == A::Read);
+    CHECK(acc.of(1, 3) == A::Written);
+    CHECK(acc.of(1, 4) == A::Written);
+    CHECK(acc.of(1, 5) == A::Written);
+    CHECK(acc.of(1, 6) == A::Written);
+    CHECK(acc.of(1, 7) == A::Written);
+    CHECK(acc.of(2, 0) == A::Read);
+    CHECK(acc.of(2, 1) == A::Read);
+    CHECK(acc.of(2, 2) == A::Written);
+    CHECK(acc.of(3, 0) == A::Unreferenced);
+    // declared read_write but never written: r_only, unused, r_atomic_load
+    CHECK(acc.writable_never_written() == 3);
+
+    // Conservative: an @binding the scan cannot match, or no function bodies -> unknown (all written).
+    const ShaderBindingAccess odd = scan_binding_access(
+        "@group(0) @binding(0) @id(3) var<storage, read_write> b: array<u32>;\n"
+        "@compute @workgroup_size(1) fn main() { }\n");
+    CHECK(!odd.known && odd.of(0, 0) == A::Written && odd.of(0, 7) == A::Written);
+    const ShaderBindingAccess nofn = scan_binding_access("@group(0) @binding(0) var<storage, read_write> b: array<u32>;\n");
+    CHECK(!nofn.known);
+    CHECK(scan_binding_access("").of(0, 0) == A::Written);
+    // a local shadowing a binding's name: its stores count as stores to the binding
+    const ShaderBindingAccess shadow = scan_binding_access(
+        "@group(0) @binding(0) var<storage, read_write> b: array<u32>;\n"
+        "@compute @workgroup_size(1) fn main() { var b: u32; b = 1u; }\n");
+    CHECK(shadow.known && shadow.of(0, 0) == A::Written);
+    // a member named like a binding is not a reference to it
+    const ShaderBindingAccess member = scan_binding_access(
+        "struct T { b: u32, }\n"
+        "@group(0) @binding(0) var<storage, read_write> b: array<u32>;\n"
+        "@group(0) @binding(1) var<uniform> t: T;\n"
+        "@compute @workgroup_size(1) fn main() { let x = t.b; }\n");
+    CHECK(member.known && member.of(0, 0) == A::Unreferenced && member.of(0, 1) == A::Read);
+    // a binary & / && before the name is a read
+    const ShaderBindingAccess band = scan_binding_access(
+        "@group(0) @binding(0) var<storage, read_write> b: array<u32>;\n"
+        "@group(0) @binding(1) var<storage, read_write> o: array<u32>;\n"
+        "@compute @workgroup_size(1) fn main() { let x = 3u & b[0]; let y = (x == 1u) && (b[1] == 2u); o[0] = x; }\n");
+    CHECK(band.known && band.of(0, 0) == A::Read && band.of(0, 1) == A::Written);
+
+    // A pipeline: the strongest access over its stages; an unknown stage makes it unknown.
+    const ShaderBindingAccess vs = scan_binding_access(
+        "@group(0) @binding(0) var<storage, read_write> b: array<u32>;\n"
+        "@group(0) @binding(1) var<uniform> u: vec4<f32>;\n"
+        "@vertex fn vs_main() -> @builtin(position) vec4<f32> { return u + vec4<f32>(f32(b[0])); }\n");
+    const ShaderBindingAccess fs = scan_binding_access(
+        "@group(0) @binding(0) var<storage, read_write> b: array<u32>;\n"
+        "@group(0) @binding(2) var<storage, read_write> c: array<u32>;\n"
+        "@fragment fn fs_main() -> @location(0) vec4<f32> { b[1] = 2u; return vec4<f32>(0.0); }\n");
+    const ShaderBindingAccess pl = merge_binding_access(vs, &fs);
+    CHECK(pl.known && pl.of(0, 0) == A::Written && pl.of(0, 1) == A::Read && pl.of(0, 2) == A::Unreferenced);
+    CHECK(merge_binding_access(vs, nullptr).of(0, 0) == A::Read);
+    CHECK(!merge_binding_access(vs, &odd).known);
+}
+
+// memory_model.h: texture sizes, the bounded timeline, and the purge of destroyed handles from the caches.
+struct FakeHandle {
+    const void* p = nullptr;
+    const void* Get() const { return p; }
+    explicit operator bool() const { return p != nullptr; }
+};
+void test_memory_model() {
+    // 256x256 rgba8, full mip chain: 4/3 of the top level (rounded down per mip, 1x1 at the end).
+    CHECK(texture_storage_bytes(256, 256, 1, 1, 1, 32, false) == 262144);
+    CHECK(texture_storage_bytes(256, 256, 1, 9, 1, 32, false) == 349524);
+    CHECK(texture_storage_bytes(64, 64, 6, 1, 1, 32, false) == 6 * 64 * 64 * 4);  // array layers do not halve
+    CHECK(texture_storage_bytes(64, 64, 8, 2, 1, 32, true) == 64 * 64 * 8 * 4 + 32 * 32 * 4 * 4);  // 3D depth halves
+    CHECK(texture_storage_bytes(1920, 1080, 1, 1, 4, 32, false) == 1920ull * 1080 * 4 * 4);  // MSAA x4
+    CHECK(texture_storage_bytes(4, 4, 1, 1, 1, 4, false) == 8);  // BC1: 8 bytes per 4x4 block
+    CHECK(texture_storage_bytes(0, 0, 0, 0, 0, 32, false) == 0);
+
+    MemoryTimeline tl(8, 1000);
+    CHECK(tl.due(0));
+    for (uint64_t t = 0; t < 8; ++t) {
+        MemorySample s;
+        s.t_ms = t * 1000;
+        s.gpu_local_usage = t == 3 ? 900 : t;
+        if (tl.due(s.t_ms)) tl.push(s);
+    }
+    // the 8th sample filled it: every second one kept, the interval doubled
+    CHECK(tl.samples().size() == 4);
+    CHECK(tl.interval_ms() == 2000);
+    CHECK(tl.samples()[0].t_ms == 0 && tl.samples()[1].t_ms == 2000 && tl.samples()[3].t_ms == 6000);
+    CHECK(tl.peak().t_ms == 3000);  // the peak survives the thinning
+    CHECK(!tl.due(8000) && tl.due(9000));
+    MemorySample lost;
+    lost.tag = "device_lost";
+    lost.t_ms = 8500;
+    tl.push(lost);
+    CHECK(tl.tagged().size() == 1 && tl.samples().size() == 4);  // tagged samples are kept apart
+
+    int a = 0, b = 0, c = 0;
+    RetiredSet<FakeHandle> rs;
+    rs.add(FakeHandle{&a});
+    rs.add(FakeHandle{&a});  // deduplicated
+    rs.add(FakeHandle{});    // null ignored
+    CHECK(rs.size() == 1 && rs.contains(&a) && !rs.contains(&b) && !rs.contains(nullptr));
+    std::unordered_map<const void*, const void*> cache{{&a, &c}, {&b, &a}, {&c, &c}};  // view -> texture
+    const size_t n = purge_cache(cache, [&](const auto& kv) { return rs.contains(kv.second) || rs.contains(kv.first); });
+    CHECK(n == 2 && cache.size() == 1 && cache.count(&c) == 1);
+    rs.clear();
+    CHECK(rs.empty());
+}
+
+// --dump-targets-at: output size, half read-back, value stats, auto-scaled PNG pixels, names.
+void test_target_dump_model() {
+    DumpExtent d = target_dump_extent(1920, 1080, 640);
+    CHECK(d.w == 640 && d.h == 360);
+    d = target_dump_extent(100, 50, 640);
+    CHECK(d.w == 100 && d.h == 50);
+    d = target_dump_extent(4, 4096, 640);
+    CHECK(d.w == 1 && d.h == 640);
+    d = target_dump_extent(0, 0, 0);
+    CHECK(d.w == 1 && d.h == 1);
+
+    CHECK(dump_half_to_float(0x3C00) == 1.0f && dump_half_to_float(0xC000) == -2.0f && dump_half_to_float(0) == 0.0f);
+    CHECK(std::isnan(dump_half_to_float(0x7E00)) && std::isinf(dump_half_to_float(0x7C00)));
+    CHECK(std::fabs(dump_half_to_float(0x0001) - std::ldexp(1.0f, -24)) < 1e-12f);
+    const uint16_t row[2][4] = {{0x3C00, 0x3800, 0, 0x3C00}, {0, 0, 0, 0}};  // (1, 0.5, 0, 1), (0, 0, 0, 0)
+    std::vector<uint8_t> padded(256 + 16, 0);
+    std::memcpy(padded.data(), row[0], 8);
+    std::memcpy(padded.data() + 256, row[1], 8);
+    std::vector<float> px = dump_rgba16f_to_float(padded.data(), 256, 1, 2);
+    CHECK(px.size() == 8 && px[0] == 1.0f && px[1] == 0.5f && px[3] == 1.0f && px[4] == 0.0f);
+
+    TargetDumpStats s = target_dump_stats(px.data(), 2);
+    CHECK(!s.black() && !s.flat() && s.nonzero_rgb == 1 && s.max_rgb == 1.0f && s.mean[1] == 0.25);
+    CHECK(target_dump_stats_text(s).find("ok nonzero 50.0%") == 0);
+    const std::vector<float> zero(4 * 3, 0.0f);
+    s = target_dump_stats(zero.data(), 3);
+    CHECK(s.black() && s.flat() && target_dump_stats_text(s).find("BLACK") == 0);
+    std::vector<uint8_t> rgb = target_dump_rgb8(zero.data(), 3, s.max_rgb);
+    CHECK(rgb.size() == 9 && rgb[0] == 0 && rgb[8] == 0);
+    // HDR / dim targets are scaled by their own max; NaN is counted, not averaged.
+    const float hdr[8] = {8.0f, 2.0f, 0.0f, 1.0f, std::nanf(""), 0.0f, 0.0f, 1.0f};
+    s = target_dump_stats(hdr, 2);
+    CHECK(s.nan == 1 && s.max_rgb == 8.0f && s.mean[0] == 8.0);
+    rgb = target_dump_rgb8(hdr, 2, s.max_rgb);
+    CHECK(rgb[0] == 255 && rgb[1] == 64 && rgb[2] == 0 && rgb[3] == 0);
+    const float dim[4] = {0.002f, 0.001f, 0.0f, 1.0f};
+    s = target_dump_stats(dim, 1);
+    rgb = target_dump_rgb8(dim, 1, s.max_rgb);
+    CHECK(rgb[0] == 255 && rgb[1] >= 127 && rgb[1] <= 128);
+
+    CHECK(target_dump_stem(7, 1234, "", 0) == "pass-007-tex-1234");
+    CHECK(target_dump_stem(12, 5, "depth", 0) == "pass-012-tex-5-depth");
+    CHECK(target_dump_stem(3, 9, "", 2) == "pass-003-tex-9-c2");
+    CHECK(show_target_wgsl(false).find("u.mode.y == 1u") != std::string::npos);
+}
+
+void test_rt_prelude_model() {
+    const std::string_view prelude = playgta6::gpu::rt_bvh::prelude_wgsl();
+    CHECK(!prelude.empty());
+    CHECK(prelude.find("fn pg6_load32(") != std::string_view::npos);
+    CHECK(prelude.find("fn pg6_bvh_intersect(") != std::string_view::npos);
+
+    // Empty and BOM-only inputs never trigger injection.
+    CHECK(!wgsl_needs_rt_bvh_prelude(""));
+    CHECK(!wgsl_needs_rt_bvh_prelude("", true));
+    CHECK(!wgsl_needs_rt_bvh_prelude("\xEF\xBB\xBF", true));
+
+    // Non-RT shader: zero-copy fast path leaves `out` untouched.
+    const std::string normal =
+        "@group(0) @binding(0) var<storage, read_write> out: array<u32>;\n"
+        "@compute @workgroup_size(64) fn cs_main() { out[0] = 42u; }\n";
+    CHECK(!wgsl_needs_rt_bvh_prelude(normal));
+    std::string out = "untouched";
+    CHECK(!maybe_inject_rt_bvh_prelude(normal, prelude, false, &out));
+    CHECK(out == "untouched");
+    bool injected = true;
+    CHECK(inject_rt_bvh_prelude_if_needed(normal, prelude, false, &injected) == normal);
+    CHECK(!injected);
+
+    // Unrelated identifiers sharing a substring or non-call references must not trigger injection.
+    const std::string unrelated =
+        "@compute @workgroup_size(1) fn cs_main() {\n"
+        "  let a = pg6_load32_stub(vec2<u32>(0u));\n"
+        "  let b = my_pg6_bvh_intersect();\n"
+        "  let pg6_load32 = 1u;\n"
+        "  let pg6_bvh_intersect = pg6_load32;\n"
+        "}\n";
+    CHECK(!wgsl_needs_rt_bvh_prelude(unrelated));
+
+    // Comment-only mentions (line comments, block comments, nested WGSL block comments) must not trigger.
+    const std::string comments_only =
+        "// pg6_bvh_intersect(desc, node, extent, o, d, inv)\n"
+        "/* pg6_load32(vec2<u32>(0u, 0u)) */\n"
+        "/* outer /* pg6_bvh_intersect(a) */ pg6_bvh_trace_ray(r) */\n"
+        "@compute @workgroup_size(1) fn cs_main() { let x = 1u; }\n";
+    CHECK(!wgsl_needs_rt_bvh_prelude(comments_only));
+    out = "untouched";
+    CHECK(!maybe_inject_rt_bvh_prelude(comments_only, prelude, false, &out));
+    CHECK(out == "untouched");
+
+    // Live calls to pg6_bvh_intersect, pg6_load32, and pg6_bvh_trace_ray trigger injection.
+    const std::string calls_intersect =
+        "@group(0) @binding(0) var<storage, read_write> out: array<u32>;\n"
+        "@compute @workgroup_size(1) fn cs_main() {\n"
+        "  let h = pg6_bvh_intersect(vec4<u32>(0u), vec2<u32>(4u, 0u), 10.0, vec3<f32>(0.0), vec3<f32>(0.0, 0.0, 1.0), vec3<f32>(1.0));\n"
+        "  out[0] = h.x;\n"
+        "}\n";
+    CHECK(wgsl_needs_rt_bvh_prelude(calls_intersect));
+    CHECK(maybe_inject_rt_bvh_prelude(calls_intersect, prelude, false, &out));
+    CHECK(out.find(prelude) == 0);
+    CHECK(out.find(calls_intersect) != std::string::npos);
+
+    // Group binding scan on the injected WGSL must see @group(3) @binding(16..21) for layout fitting.
+    const auto groups = parse_wgsl_group_bindings(out);
+    CHECK(groups.size() == 4);
+    CHECK(groups[0].size() == 1 && groups[0][0].binding == 0);
+    CHECK(groups[3].size() == 6);
+    if (groups[3].size() == 6) {
+        CHECK(groups[3][0].binding == 16 && groups[3][0].kind == WgslBindingKind::Storage);
+        CHECK(groups[3][4].binding == 20 && groups[3][4].kind == WgslBindingKind::ReadOnlyStorage);
+        CHECK(groups[3][5].binding == 21 && groups[3][5].kind == WgslBindingKind::Storage);
+    }
+
+    // Idempotence: a second pass over already-prepended WGSL returns false and leaves it unchanged.
+    CHECK(!wgsl_needs_rt_bvh_prelude(out));
+    CHECK(!wgsl_needs_rt_bvh_prelude(out, true));
+    std::string out2 = "untouched";
+    CHECK(!maybe_inject_rt_bvh_prelude(out, prelude, false, &out2));
+    CHECK(out2 == "untouched");
+    CHECK(!maybe_inject_rt_bvh_prelude(out, prelude, true, &out2));
+    CHECK(out2 == "untouched");
+
+    // Spaced/commented call syntax and pg6_bvh_trace_ray also trigger.
+    const std::string calls_load_spaced =
+        "@compute @workgroup_size(1) fn cs_main() { let w = pg6_load32 /*ok*/ (vec2<u32>(0u, 0u)); }\n";
+    CHECK(wgsl_needs_rt_bvh_prelude(calls_load_spaced));
+    // Alias-safe in-place injection when `wgsl` views `*out`.
+    std::string inplace = calls_load_spaced;
+    CHECK(maybe_inject_rt_bvh_prelude(inplace, prelude, false, &inplace));
+    CHECK(inplace.find("fn pg6_load32(") != std::string::npos);
+    CHECK(inplace.find(calls_load_spaced) != std::string::npos);
+    CHECK(!maybe_inject_rt_bvh_prelude(inplace, prelude, false, &inplace));
+
+    const std::string calls_trace =
+        "@compute @workgroup_size(1) fn cs_main() { _ = pg6_bvh_trace_ray(vec3<f32>(0.0)); }\n";
+    CHECK(wgsl_needs_rt_bvh_prelude(calls_trace));
+
+    // Leading WGSL global directives (`enable`, `requires`, `diagnostic`) stay BEFORE the injected prelude.
+    const std::string with_directives =
+        "\xEF\xBB\xBF// Header comment\n"
+        "/* outer /* nested */ comment */\n"
+        "enable f16; // half precision\n"
+        "enable subgroups;\n"
+        "requires readonly_and_readwrite_storage_textures;\n"
+        "diagnostic(off, derivative_uniformity);\n"
+        "\n"
+        "@group(0) @binding(0) var<storage, read_write> out_buf: array<u32>;\n"
+        "@compute @workgroup_size(64) fn cs_main() { out_buf[0] = pg6_load32(vec2<u32>(0u, 0u)); }\n";
+    std::string dir_out = inject_rt_bvh_prelude_if_needed(with_directives, prelude, false, &injected);
+    CHECK(injected);
+    CHECK(dir_out.find("\xEF\xBB\xBF") == std::string::npos);  // BOM stripped, never embedded mid-file
+    const size_t p_f16 = dir_out.find("enable f16; // half precision\n");
+    const size_t p_sub = dir_out.find("enable subgroups;");
+    const size_t p_req = dir_out.find("requires readonly_and_readwrite_storage_textures;");
+    const size_t p_diag = dir_out.find("diagnostic(off, derivative_uniformity);");
+    const size_t p_prel = dir_out.find(prelude);
+    const size_t p_decl = dir_out.find("@group(0) @binding(0) var<storage, read_write> out_buf");
+    CHECK(p_f16 != std::string::npos && p_sub > p_f16 && p_req > p_sub && p_diag > p_req);
+    CHECK(p_prel != std::string::npos && p_prel > p_diag);
+    CHECK(p_decl != std::string::npos && p_decl > p_prel);
+    CHECK(inject_rt_bvh_prelude_if_needed(dir_out, prelude, false, &injected) == dir_out && !injected);
+
+    // Single-line directive followed immediately by a declaration splits cleanly.
+    const std::string inline_dir =
+        "enable subgroups; @compute @workgroup_size(1) fn cs_main() { _ = pg6_load32(vec2<u32>(0u)); }";
+    CHECK(maybe_inject_rt_bvh_prelude(inline_dir, prelude, false, &out));
+    CHECK(out.find("enable subgroups;\n") == 0);
+    CHECK(out.find(prelude) > out.find("enable subgroups;"));
+
+    // Commented directive and identifier starting with `enable` do not split the module.
+    const std::string commented_dir =
+        "// enable f16;\nconst enable_rt: u32 = 1u;\n@compute @workgroup_size(1) fn cs_main() { _ = pg6_load32(vec2<u32>(enable_rt, 0u)); }";
+    CHECK(maybe_inject_rt_bvh_prelude(commented_dir, prelude, false, &out));
+    CHECK(out.find(prelude) == 0);
+
+    // Deduplicate `enable` and `diagnostic` directives if a custom prelude also carries them.
+    const std::string custom_prelude =
+        "enable subgroups, f16;\n"
+        "diagnostic(off, derivative_uniformity);\n"
+        "fn pg6_load32(addr: vec2<u32>) -> u32 { return 0u; }\n";
+    const std::string wgsl_with_dup =
+        "enable subgroups;\n"
+        "diagnostic(off, derivative_uniformity);\n"
+        "@compute @workgroup_size(1) fn cs_main() { _ = pg6_load32(vec2<u32>(0u)); }\n";
+    CHECK(maybe_inject_rt_bvh_prelude(wgsl_with_dup, custom_prelude, false, &out));
+    CHECK(out.find("enable subgroups;") != std::string::npos);
+    CHECK(out.find("enable subgroups;", out.find("enable subgroups;") + 1) == std::string::npos);
+    CHECK(out.find("enable f16;\n") != std::string::npos);
+    const size_t d1 = out.find("diagnostic(off, derivative_uniformity);");
+    CHECK(d1 != std::string::npos && out.find("diagnostic(off, derivative_uniformity);", d1 + 1) == std::string::npos);
+    CHECK(out.find("fn pg6_load32(") > out.find("enable f16;"));
+
+    // Already-defined helpers (even defined after the call or with comments between `fn` and name) never double-define.
+    const std::string already_defined =
+        "@compute @workgroup_size(1) fn cs_main() { _ = pg6_load32(vec2<u32>(0u)); }\n"
+        "fn /*comment*/ pg6_load32(addr: vec2<u32>) -> u32 { return 0u; }\n";
+    CHECK(!wgsl_needs_rt_bvh_prelude(already_defined));
+    CHECK(!wgsl_needs_rt_bvh_prelude(already_defined, true));
+
+    // `reflection_rt_arena = true` injects even without a helper call in the body (unless already defined).
+    CHECK(wgsl_needs_rt_bvh_prelude(normal, true));
+    CHECK(maybe_inject_rt_bvh_prelude(normal, prelude, true, &out));
+    CHECK(out.find(prelude) == 0);
+    CHECK(!wgsl_needs_rt_bvh_prelude(out, true));
+
+    // Commented-out definition does not block `reflection_rt_arena = true`.
+    const std::string commented_def =
+        "// fn pg6_load32(addr: vec2<u32>) -> u32 { return 0u; }\n"
+        "@compute @workgroup_size(1) fn cs_main() {}\n";
+    CHECK(wgsl_needs_rt_bvh_prelude(commented_def, true));
+}
+
 int main() {
+    test_memory_model();
     test_present_model();
     test_shader_payloads();
     test_pack();
@@ -1221,11 +2360,27 @@ int main() {
     test_layout_remap();
     test_blit_model();
     test_show_target_model();
+    test_target_dump_model();
     test_pipe_wait_budget();
+    test_shader_workers();
     test_remap_bindings_match();
+    test_shifted_pack_shader();
+    test_wgsl_group_bindings();
+    test_fit_missing_groups();
+    test_fit_stage_limits();
+    test_reflected_remap_layout_limits();
+    test_fit_failure_classes();
     test_fragment_outputs();
     test_error_scope_model();
+    test_device_error_kinds();
+    test_binding_fit();
+    test_view_alias_model();
     test_clear_model();
+    test_gpu_stall_watch();
+    test_adapter_model();
+    test_usage_scope_model();
+    test_binding_access_model();
+    test_rt_prelude_model();
     if (g_failures) {
         std::fprintf(stderr, "%d failure(s)\n", g_failures);
         return 1;

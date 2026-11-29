@@ -2,9 +2,12 @@
 // Store/load round trip, persistence across reopen, damaged files, LRU eviction under the cap,
 // per-title/version directory split. No GPU, no Dawn.
 #include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
+#include <future>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
@@ -128,6 +131,26 @@ void test_eviction_lru(const fs::path& root) {
     CHECK(d.stats().entries == 2 && d.stats().total_bytes <= per_file * 2 + 10);
 }
 
+// Replacing a blob with a larger value can require several victims. Size-only probes also
+// refresh recency; the just-written blob must survive even when it is larger than its peers.
+void test_multiple_victims_and_replacement(const fs::path& root) {
+    BlobCache c;
+    const uint64_t per_file = 32 + 5 + 100;
+    CHECK(c.open((root / "multi").string(), per_file * 6));
+    for (int i = 0; i < 6; ++i) put(c, i, bytes(100, static_cast<uint8_t>(i)));
+    const std::string k = key(0);
+    CHECK(c.load(k.data(), k.size(), nullptr, 0) == 100);  // 0 becomes newer than 1..5
+    put(c, 5, bytes(100 + per_file * 3, 9));  // replace 5, evict 1, 2, then 3
+    const auto s = c.stats();
+    CHECK(s.entries == 3 && s.evictions == 3 && s.evicted_bytes == per_file * 3);
+    CHECK(s.total_bytes == s.max_bytes);
+    std::vector<uint8_t> got;
+    for (int i : {1, 2, 3}) CHECK(!get(c, i, &got));
+    CHECK(get(c, 0, &got) && got == bytes(100, 0));
+    CHECK(get(c, 4, &got) && got == bytes(100, 4));
+    CHECK(get(c, 5, &got) && got == bytes(100 + per_file * 3, 9));
+}
+
 void test_recency_survives_reopen(const fs::path& root) {
     const std::string dir = (root / "recent").string();
     const size_t value = 500;
@@ -187,6 +210,54 @@ void test_threads(const fs::path& root) {
     for (auto& t : ts) t.join();
     CHECK(c.stats().stores == 160 && c.stats().hits == 160 && c.stats().entries == 160);
 }
+// A load / store stalled in its file I/O (a starved disk) does not hold the mutex: other loads,
+// stores and stats() go through meanwhile (they used to queue behind it, which serialised every
+// Dawn module and pipeline creation on one slow read).
+void test_io_outside_lock(const fs::path& root) {
+    BlobCache c;
+    CHECK(c.open((root / "io").string(), 1 << 22));
+    put(c, 1, bytes(300, 1));
+    std::mutex m;
+    std::condition_variable cv;
+    bool stalled = false, release = false;
+    const std::thread::id staller_id = std::this_thread::get_id();
+    std::thread::id stall_thread;
+    c.set_io_hook_for_testing([&] {
+        std::unique_lock<std::mutex> lock(m);
+        if (stalled) return;  // only the first I/O stalls
+        stalled = true;
+        stall_thread = std::this_thread::get_id();
+        cv.notify_all();
+        cv.wait_for(lock, std::chrono::seconds(10), [&] { return release; });
+    });
+    std::thread slow([&] {
+        std::vector<uint8_t> got;
+        CHECK(get(c, 1, &got) && got == bytes(300, 1));
+    });
+    {
+        std::unique_lock<std::mutex> lock(m);
+        CHECK(cv.wait_for(lock, std::chrono::seconds(10), [&] { return stalled; }));
+    }
+    CHECK(stall_thread != staller_id);
+    // While the first load sits in its I/O: another thread stores and loads, and stats() answers.
+    auto other = std::async(std::launch::async, [&] {
+        put(c, 2, bytes(500, 2));
+        std::vector<uint8_t> got;
+        return get(c, 2, &got) && got == bytes(500, 2) && c.stats().stores == 2;
+    });
+    CHECK(other.wait_for(std::chrono::seconds(5)) == std::future_status::ready);
+    {
+        std::lock_guard<std::mutex> lock(m);
+        release = true;
+    }
+    cv.notify_all();
+    slow.join();
+    CHECK(other.get());
+    c.set_io_hook_for_testing(nullptr);
+    const BlobCacheStats s = c.stats();
+    CHECK(s.hits == 2 && s.entries == 2);
+    CHECK(s.io_max_ns > 0 && s.io_slow == 0);
+}
 }  // namespace
 
 int main() {
@@ -196,9 +267,11 @@ int main() {
     test_round_trip_and_reopen(root);
     test_corrupt_file(root);
     test_eviction_lru(root);
+    test_multiple_victims_and_replacement(root);
     test_recency_survives_reopen(root);
     test_disabled_and_dirs(root);
     test_threads(root);
+    test_io_outside_lock(root);
     std::error_code ec;
     fs::remove_all(root, ec);
     if (g_failures == 0) std::puts("test_blob_cache: all passed");

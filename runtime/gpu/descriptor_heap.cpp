@@ -890,6 +890,7 @@ Status DescriptorHeapRegistry::copy_descriptors(
     }
     DescriptorHeap* single_src_heap = nullptr;
     bool multi_src_heap = false;
+    bool source_in_destination_heap = false;
     uint64_t src_min = UINT64_MAX;
     uint64_t src_max_end = 0;
     for (uint32_t i = 0; i < num_src_ranges; ++i) {
@@ -901,6 +902,7 @@ Status DescriptorHeapRegistry::copy_descriptors(
         if (s != Status::Ok) {
             return s;
         }
+        source_in_destination_heap |= scratch.src[i].heap == single_dst_heap;
         if (single_src_heap == nullptr) {
             single_src_heap = scratch.src[i].heap;
         } else if (single_src_heap != scratch.src[i].heap) {
@@ -921,6 +923,9 @@ Status DescriptorHeapRegistry::copy_descriptors(
             may_overlap = false;
         }
     }
+
+    // Multiple source heaps can also be disjoint from the sole destination.
+    if (!multi_dst_heap && !source_in_destination_heap) may_overlap = false;
 
     bool overlap = false;
     if (may_overlap) {
@@ -2099,6 +2104,25 @@ uint64_t hash_key(const std::vector<uint64_t>& key) noexcept {
     return h;
 }
 
+bool bind_group_entry_equal(const BindGroupEntry& a, const BindGroupEntry& b) noexcept {
+    return a.binding == b.binding && a.kind == b.kind && a.resource_id == b.resource_id &&
+           a.root_parameter_index == b.root_parameter_index && a.offset == b.offset && a.size == b.size &&
+           std::memcmp(&a.view, &b.view, sizeof(ViewDescriptor)) == 0 &&
+           std::memcmp(&a.sampler, &b.sampler, sizeof(SamplerDesc)) == 0;
+}
+
+bool bind_group_entries_equal(const std::vector<BindGroupEntry>& a, const std::vector<BindGroupEntry>& b) noexcept {
+    if (a.size() != b.size()) {
+        return false;
+    }
+    for (size_t i = 0; i < a.size(); ++i) {
+        if (!bind_group_entry_equal(a[i], b[i])) {
+            return false;
+        }
+    }
+    return true;
+}
+
 }  // namespace
 
 BindGroupPlan BindGroupPlan::build(
@@ -2194,6 +2218,7 @@ BindGroupPlan BindGroupPlan::build(
                 e.root_parameter_index = b.table_parameter;
                 e.table_offset = b.table_slot;
                 plan.parameter_mask_ |= 1ull << e.root_parameter_index;
+                plan.bound_parameter_mask_ |= 1ull << e.root_parameter_index;
             } else {
                 ++plan.unresolved_;
             }
@@ -2235,6 +2260,7 @@ BindGroupPlan BindGroupPlan::build(
             }
             if (e.source != PlanSource::StaticSampler) {
                 plan.parameter_mask_ |= 1ull << e.root_parameter_index;
+                plan.bound_parameter_mask_ |= 1ull << e.root_parameter_index;
             }
         }
         plan.entries_.push_back(e);
@@ -2242,26 +2268,41 @@ BindGroupPlan BindGroupPlan::build(
     std::stable_sort(plan.entries_.begin(), plan.entries_.end(),
                      [](const PlanEntry& a, const PlanEntry& b) { return a.binding < b.binding; });
 
-    // One window per table parameter covering every offset the plan reads.
+    // One window per table parameter covering every offset the plan reads, plus minimal contiguous
+    // slot runs (table_runs_) so sparse table bindings never check or snapshot unused gap slots.
+    std::vector<uint32_t> table_offsets;
     for (uint32_t i = 0; i < signature.parameter_count(); ++i) {
         if ((plan.parameter_mask_ & (1ull << i)) == 0 ||
             signature.parameter(i).type != RootParameterType::DescriptorTable) {
             continue;
         }
-        uint32_t lo = 0xffffffffu;
-        uint32_t hi = 0;
-        bool any = false;
+        table_offsets.clear();
         for (const PlanEntry& e : plan.entries_) {
             if (e.source == PlanSource::DescriptorTable && e.root_parameter_index == i) {
-                lo = std::min(lo, e.table_offset);
-                hi = std::max(hi, e.table_offset);
-                any = true;
+                table_offsets.push_back(e.table_offset);
             }
         }
-        if (any) {  // a table only a CB-indexed entry reads its index through binds no slot
+        if (!table_offsets.empty()) {  // a table only a CB-indexed entry reads its index through binds no slot
+            std::sort(table_offsets.begin(), table_offsets.end());
+            table_offsets.erase(std::unique(table_offsets.begin(), table_offsets.end()), table_offsets.end());
+            const uint32_t lo = table_offsets.front();
+            const uint32_t hi = table_offsets.back();
             const uint32_t span = hi - lo;
             const uint32_t count = span == 0xffffffffu ? 0xffffffffu : span + 1u;
             plan.windows_.push_back(TableWindow{i, lo, count});
+            uint32_t run_lo = table_offsets[0];
+            uint32_t run_hi = table_offsets[0];
+            for (size_t k = 1; k < table_offsets.size(); ++k) {
+                if (static_cast<uint64_t>(table_offsets[k]) == static_cast<uint64_t>(run_hi) + 1ull) {
+                    run_hi = table_offsets[k];
+                } else {
+                    const uint32_t rspan = run_hi - run_lo;
+                    plan.table_runs_.push_back(TableWindow{i, run_lo, rspan == 0xffffffffu ? 0xffffffffu : rspan + 1u});
+                    run_lo = run_hi = table_offsets[k];
+                }
+            }
+            const uint32_t rspan = run_hi - run_lo;
+            plan.table_runs_.push_back(TableWindow{i, run_lo, rspan == 0xffffffffu ? 0xffffffffu : rspan + 1u});
         }
     }
 
@@ -2411,33 +2452,72 @@ bool heap_slot(const RootArgumentState& state, BindPoint bind_point, const PlanE
 
 }  // namespace
 
-void BindGroupCache::build_entries(
+std::unique_ptr<CachedBindGroup> BindGroupCache::acquire_entry() {
+    if (!free_entries_.empty()) {
+        std::unique_ptr<CachedBindGroup> entry = std::move(free_entries_.back());
+        free_entries_.pop_back();
+        return entry;
+    }
+    return std::make_unique<CachedBindGroup>();
+}
+
+void BindGroupCache::recycle_entry(std::unique_ptr<CachedBindGroup> entry) {
+    if (entry == nullptr) {
+        return;
+    }
+    if (free_entries_.size() < kMaxRecycledBindGroups) {
+        entry->layout_key = 0;
+        entry->entries.clear();
+        entry->gpu_id = 0;
+        entry->null_entries = 0;
+        entry->null_write_entries = 0;
+        entry->last_used_epoch = 0;
+        entry->last_used_seq = 0;
+        entry->relocations.clear();
+        entry->relocation_epoch = 0;
+        entry->retire_epoch = 0;
+        entry->residency_epoch = 0;
+        entry->residency_key = 0;
+        entry->view_ids.clear();
+        entry->key_hash = 0;
+        entry->key.clear();
+        entry->built_generation.clear();
+        entry->from_memory = false;
+        entry->built_source = nullptr;
+        entry->built_words.clear();
+        entry->table_bases.clear();
+        entry->heap_slots.clear();
+        free_entries_.push_back(std::move(entry));
+    }
+}
+
+void BindGroupCache::resolve_entries(
     const RootArgumentState& state,
     BindPoint bind_point,
     const RootSignature& signature,
     const BindGroupPlan& plan,
     GpuVaResolver resolver,
     void* resolver_user,
-    CachedBindGroup* out) {
-    out->key = scratch_key_;
+    const std::vector<uint8_t>* precomputed_words,
+    bool precomputed_from_memory,
+    ResolvedBuild* out) const {
     out->entries.clear();
-    out->null_entries = 0;
-    out->null_write_entries = 0;
-    out->relocations.clear();
-    out->relocation_epoch = 0;
-    out->retire_epoch = 0;
-    out->residency_epoch = 0;
-    out->residency_key = 0;
-    out->view_ids.clear();
     out->built_generation.clear();
-    for (const BindGroupPlan::TableWindow& w : plan.table_windows()) {
-        out->built_generation.push_back(state.argument(bind_point, w.parameter_index).heap->generation());
-    }
     out->built_words.clear();
     out->table_bases.clear();
     out->heap_slots.clear();
-    out->built_source = slot_source_;
-    out->from_memory = memory_words(state, bind_point, plan, &out->built_words);
+    out->null_entries = 0;
+    out->heap_index_misses = 0;
+    out->cb_index_misses = 0;
+    for (const BindGroupPlan::TableWindow& r : plan.table_runs()) {
+        out->built_generation.push_back(state.argument(bind_point, r.parameter_index).heap->generation());
+    }
+    if (precomputed_words != nullptr) {
+        out->from_memory = precomputed_from_memory;
+        out->built_words.assign(precomputed_words->begin(), precomputed_words->end());
+    } else {
+        out->from_memory = memory_words(state, bind_point, plan, &out->built_words);
+    }
     if (out->from_memory) {
         for (const BindGroupPlan::TableWindow& w : plan.table_windows()) {
             const RootArgument& arg = state.argument(bind_point, w.parameter_index);
@@ -2501,8 +2581,8 @@ void BindGroupCache::build_entries(
                     slot.generation = rs.heap->generation();
                     table_entry(slot_source_, *rs.heap, rs.index, p.register_class, resolver, resolver_user, &e);
                 } else {
-                    ++heap_index_misses_;  // index outside the bound heap: bound as null, counted
-                    cb_index_misses_ += rs.cb_miss ? 1u : 0u;
+                    ++out->heap_index_misses;  // index outside the bound heap: bound as null, counted
+                    out->cb_index_misses += rs.cb_miss ? 1u : 0u;
                 }
             } else {
                 DescriptorHeap* heap = nullptr;
@@ -2513,8 +2593,8 @@ void BindGroupCache::build_entries(
                     slot.generation = heap->generation();
                     table_entry(slot_source_, *heap, index, p.register_class, resolver, resolver_user, &e);
                 } else {
-                    ++heap_index_misses_;
-                    cb_index_misses_ += cb_miss ? 1u : 0u;
+                    ++out->heap_index_misses;
+                    out->cb_index_misses += cb_miss ? 1u : 0u;
                 }
             }
             out->heap_slots.push_back(slot);
@@ -2524,6 +2604,35 @@ void BindGroupCache::build_entries(
         out->null_entries += e.kind == BindResourceKind::Null ? 1u : 0u;
         out->entries.push_back(e);
     }
+}
+
+void BindGroupCache::build_entries(
+    const RootArgumentState& state,
+    BindPoint bind_point,
+    const RootSignature& signature,
+    const BindGroupPlan& plan,
+    GpuVaResolver resolver,
+    void* resolver_user,
+    CachedBindGroup* out) {
+    resolve_entries(state, bind_point, signature, plan, resolver, resolver_user, nullptr, false, &scratch_build_);
+    out->key = scratch_key_;
+    out->entries.swap(scratch_build_.entries);
+    out->null_entries = scratch_build_.null_entries;
+    out->null_write_entries = 0;
+    out->relocations.clear();
+    out->relocation_epoch = 0;
+    out->retire_epoch = 0;
+    out->residency_epoch = 0;
+    out->residency_key = 0;
+    out->view_ids.clear();
+    out->built_generation.swap(scratch_build_.built_generation);
+    out->built_words.swap(scratch_build_.built_words);
+    out->table_bases.swap(scratch_build_.table_bases);
+    out->heap_slots.swap(scratch_build_.heap_slots);
+    out->built_source = slot_source_;
+    out->from_memory = scratch_build_.from_memory;
+    heap_index_misses_ += scratch_build_.heap_index_misses;
+    cb_index_misses_ += scratch_build_.cb_index_misses;
 }
 
 namespace {
@@ -2621,6 +2730,7 @@ BindGroupLookup BindGroupCache::get_or_build(
     scratch_key_.push_back(layout_key);
     scratch_key_.push_back(plan.hash());
     uint64_t rem = plan.parameter_mask();
+    const uint64_t bound_mask = plan.bound_parameter_mask();
     const uint32_t param_count = signature->parameter_count();
     while (rem != 0) {
         const uint32_t i = static_cast<uint32_t>(std::countr_zero(rem));
@@ -2632,6 +2742,9 @@ BindGroupLookup BindGroupCache::get_or_build(
         if (!arg.is_set) {
             result.status = Status::RootArgumentNotSet;
             return result;
+        }
+        if ((bound_mask & (1ull << i)) == 0) {
+            continue;  // CB-indirection-only parameter for HeapIndexed: resolved slot is keyed below
         }
         switch (signature->parameter(i).type) {
         case RootParameterType::DescriptorTable:
@@ -2678,11 +2791,24 @@ BindGroupLookup BindGroupCache::get_or_build(
         }
     }
     const uint64_t h = hash_key(scratch_key_);
+    bool has_prev = false;
+    uint64_t prev_hash = 0;
     CachedBindGroup* hit_entry = nullptr;
     Slot* existing_slot = nullptr;
     if (last_entry_ != nullptr && last_hash_ == h && last_entry_->key == scratch_key_) {
         hit_entry = last_entry_;
+        if (last_layout_key_ != layout_key) {
+            last_hash_by_layout_[layout_key] = h;
+            last_layout_key_ = layout_key;
+        }
     } else {
+        const auto [pit, inserted] = last_hash_by_layout_.try_emplace(layout_key, h);
+        if (!inserted) {
+            has_prev = true;
+            prev_hash = pit->second;
+            pit->second = h;
+        }
+        last_layout_key_ = layout_key;
         existing_slot = find_slot(h);
         if (existing_slot != nullptr && existing_slot->entry->key == scratch_key_) {
             hit_entry = existing_slot->entry.get();
@@ -2693,33 +2819,104 @@ BindGroupLookup BindGroupCache::get_or_build(
     if (hit_entry != nullptr) {
         CachedBindGroup& cached = *hit_entry;
         cached.last_used_epoch = epoch_;
-        bool changed = (cached.built_source != slot_source_);
-        const std::vector<BindGroupPlan::TableWindow>& windows = plan.table_windows();
-        for (size_t t = 0; t < windows.size() && !changed; ++t) {
-            const RootArgument& arg = state.argument(bind_point, windows[t].parameter_index);
-            const uint64_t first = static_cast<uint64_t>(arg.base_index) + windows[t].first_offset;
+        cached.last_used_seq = ++lookup_seq_;
+        const std::vector<BindGroupPlan::TableWindow>& runs = plan.table_runs();
+        bool source_changed = false;
+        if (cached.built_source != slot_source_) {
+            if (plan.has_heap_indexed() || cached.from_memory) {
+                source_changed = true;
+            } else if (slot_source_ != nullptr) {
+                for (const BindGroupPlan::TableWindow& r : runs) {
+                    const RootArgument& arg = state.argument(bind_point, r.parameter_index);
+                    if (arg.heap != nullptr && slot_source_->reads(*arg.heap)) {
+                        source_changed = true;
+                        break;
+                    }
+                }
+            }
+            if (!source_changed) {
+                cached.built_source = slot_source_;
+            }
+        }
+        bool changed = source_changed;
+        for (size_t t = 0; t < runs.size() && !changed; ++t) {
+            const RootArgument& arg = state.argument(bind_point, runs[t].parameter_index);
+            if (cached.from_memory && slot_source_ != nullptr && slot_source_->reads(*arg.heap)) {
+                continue;  // memory-backed heap: verified by memory_words() below
+            }
+            const uint64_t first = static_cast<uint64_t>(arg.base_index) + runs[t].first_offset;
             if (first < arg.heap->capacity()) {
                 changed = arg.heap->range_changed_since(
-                    static_cast<uint32_t>(first), windows[t].count, cached.built_generation[t]);
+                    static_cast<uint32_t>(first), runs[t].count, cached.built_generation[t]);
             }
         }
         for (size_t hi = 0; hi < cached.heap_slots.size() && !changed; ++hi) {
             const CachedBindGroup::HeapSlot& s = cached.heap_slots[hi];
             if (s.gpu_handle != 0 && hi < scratch_heap_slots_.size() && scratch_heap_slots_[hi].valid) {
-                changed = scratch_heap_slots_[hi].heap->range_changed_since(
-                    scratch_heap_slots_[hi].index, 1, s.generation);
+                DescriptorHeap* hh = scratch_heap_slots_[hi].heap;
+                if (cached.from_memory && slot_source_ != nullptr && slot_source_->reads(*hh)) {
+                    continue;  // memory-backed heap: verified by memory_words() below
+                }
+                changed = hh->range_changed_since(scratch_heap_slots_[hi].index, 1, s.generation);
             }
         }
+        bool have_words = false;
+        bool words_from_memory = false;
         if (!changed && cached.from_memory) {
             // Slots the title writes itself have no generation: compare the words.
-            changed = !memory_words(state, bind_point, plan, &scratch_words_) || scratch_words_ != cached.built_words;
+            words_from_memory = memory_words(state, bind_point, plan, &scratch_words_);
+            have_words = true;
+            changed = !words_from_memory || scratch_words_ != cached.built_words;
         }
         result.bind_group = &cached;
         if (!changed) {
             ++hits_;
             return result;
         }
+        if (!source_changed) {
+            // Re-resolve into scratch and compare resolved BindGroupEntry contents: if a slot was
+            // rewritten A -> B -> A or an unused descriptor-memory bit changed, refresh generations
+            // and words in place and return a HIT without rebuilding the GPU bind group.
+            resolve_entries(state, bind_point, *signature, plan, resolver, resolver_user,
+                            have_words ? &scratch_words_ : nullptr, words_from_memory, &scratch_build_);
+            if (scratch_build_.from_memory == cached.from_memory &&
+                bind_group_entries_equal(cached.entries, scratch_build_.entries)) {
+                cached.built_generation.swap(scratch_build_.built_generation);
+                cached.built_words.swap(scratch_build_.built_words);
+                cached.table_bases.swap(scratch_build_.table_bases);
+                cached.heap_slots.swap(scratch_build_.heap_slots);
+                cached.built_source = slot_source_;
+                ++hits_;
+                return result;
+            }
+            ++misses_;
+            ++miss_reasons_.content;
+            heap_index_misses_ += scratch_build_.heap_index_misses;
+            cb_index_misses_ += scratch_build_.cb_index_misses;
+            result.rebuilt = true;
+            result.retired_gpu_id = cached.gpu_id;
+            cached.gpu_id = 0;
+            cached.key = scratch_key_;
+            cached.entries.swap(scratch_build_.entries);
+            cached.null_entries = scratch_build_.null_entries;
+            cached.null_write_entries = 0;
+            cached.relocations.clear();
+            cached.relocation_epoch = 0;
+            cached.retire_epoch = 0;
+            cached.residency_epoch = 0;
+            cached.residency_key = 0;
+            cached.view_ids.clear();
+            cached.built_generation.swap(scratch_build_.built_generation);
+            cached.built_words.swap(scratch_build_.built_words);
+            cached.table_bases.swap(scratch_build_.table_bases);
+            cached.heap_slots.swap(scratch_build_.heap_slots);
+            cached.built_source = slot_source_;
+            cached.from_memory = scratch_build_.from_memory;
+            note_group_ids(cached);
+            return result;
+        }
         ++misses_;
+        ++miss_reasons_.content;
         result.rebuilt = true;
         result.retired_gpu_id = cached.gpu_id;
         cached.gpu_id = 0;
@@ -2728,17 +2925,20 @@ BindGroupLookup BindGroupCache::get_or_build(
         return result;
     }
     ++misses_;
+    classify_new_key_miss(*signature, plan, has_prev, prev_hash);
     if (existing_slot != nullptr) {
         // Hash collision with a different key: replace in-place.
         result.retired_gpu_id = existing_slot->entry->gpu_id;
         if (last_entry_ == existing_slot->entry.get()) {
             last_entry_ = nullptr;
             last_hash_ = 0;
+            last_layout_key_ = 0;
         }
-        auto entry = std::make_unique<CachedBindGroup>();
+        std::unique_ptr<CachedBindGroup> entry = acquire_entry();
         entry->layout_key = layout_key;
         entry->key_hash = h;
         entry->last_used_epoch = epoch_;
+        entry->last_used_seq = ++lookup_seq_;
         build_entries(state, bind_point, *signature, plan, resolver, resolver_user, entry.get());
         note_group_ids(*entry);
         CachedBindGroup* ptr = entry.get();
@@ -2748,17 +2948,20 @@ BindGroupLookup BindGroupCache::get_or_build(
         if (budget != 0 && (size_ - 1) >= budget) {
             g_bind_group_budget_overflows.fetch_add(1, std::memory_order_relaxed);  // grows, never drops the draw
         }
+        recycle_entry(std::move(existing_slot->entry));
         existing_slot->entry = std::move(entry);
         last_hash_ = h;
+        last_layout_key_ = layout_key;
         last_entry_ = ptr;
         return result;
     }
-    auto entry = std::make_unique<CachedBindGroup>();
+    std::unique_ptr<CachedBindGroup> entry = acquire_entry();
     entry->layout_key = layout_key;
     entry->key_hash = h;
     entry->last_used_epoch = epoch_;
+    entry->last_used_seq = ++lookup_seq_;
     build_entries(state, bind_point, *signature, plan, resolver, resolver_user, entry.get());
-        note_group_ids(*entry);
+    note_group_ids(*entry);
     CachedBindGroup* ptr = entry.get();
     result.bind_group = ptr;
     result.rebuilt = true;
@@ -2768,11 +2971,56 @@ BindGroupLookup BindGroupCache::get_or_build(
     }
     insert_entry(h, std::move(entry));
     last_hash_ = h;
+    last_layout_key_ = layout_key;
     last_entry_ = ptr;
     peak_epoch_entries_ = std::max(peak_epoch_entries_, size_);
     raise_peak(peak_epoch_entries_);
     track_size();
     return result;
+}
+
+void BindGroupCache::classify_new_key_miss(const RootSignature& signature, const BindGroupPlan& plan, bool has_prev,
+                                           uint64_t prev_hash) {
+    const Slot* prev = has_prev ? find_slot(prev_hash) : nullptr;
+    if (prev == nullptr) {
+        ++miss_reasons_.first;
+        return;
+    }
+    const std::vector<uint64_t>& a = prev->entry->key;
+    const std::vector<uint64_t>& b = scratch_key_;
+    if (a.size() != b.size() || a.size() < 2 || a[1] != b[1]) {
+        ++miss_reasons_.plan;
+        return;
+    }
+    // Same plan: the same bound parameters in the same order (see get_or_build), then the heap-indexed pairs.
+    bool table = false, root_view = false, heap = false;
+    size_t k = 2;
+    uint64_t rem = plan.bound_parameter_mask();
+    const uint32_t param_count = signature.parameter_count();
+    while (rem != 0 && k < b.size()) {
+        const uint32_t i = static_cast<uint32_t>(std::countr_zero(rem));
+        rem &= rem - 1;
+        if (i >= param_count) {
+            break;
+        }
+        if (a[k] != b[k]) {
+            const RootParameterType t = signature.parameter(i).type;
+            if (t == RootParameterType::DescriptorTable) {
+                table = true;
+            } else if (t != RootParameterType::Constants32Bit) {
+                root_view = true;
+            }
+        }
+        ++k;
+    }
+    for (; k < b.size(); ++k) {
+        heap |= a[k] != b[k];
+    }
+    miss_reasons_.table += table ? 1u : 0u;
+    miss_reasons_.root_view += root_view ? 1u : 0u;
+    miss_reasons_.heap_index += heap ? 1u : 0u;
+    miss_reasons_.only_table += table && !root_view && !heap ? 1u : 0u;
+    miss_reasons_.only_root_view += root_view && !table && !heap ? 1u : 0u;
 }
 
 bool BindGroupCache::memory_words(const RootArgumentState& state, BindPoint bind_point, const BindGroupPlan& plan,
@@ -2781,8 +3029,8 @@ bool BindGroupCache::memory_words(const RootArgumentState& state, BindPoint bind
     if (slot_source_ == nullptr) {
         return false;
     }
-    bool any = false;
-    for (const BindGroupPlan::TableWindow& w : plan.table_windows()) {
+    scratch_batch_.clear();
+    for (const BindGroupPlan::TableWindow& w : plan.table_runs()) {
         const RootArgument& arg = state.argument(bind_point, w.parameter_index);
         if (arg.heap == nullptr || !slot_source_->reads(*arg.heap)) {
             continue;
@@ -2792,22 +3040,140 @@ bool BindGroupCache::memory_words(const RootArgumentState& state, BindPoint bind
             continue;
         }
         const uint32_t count = static_cast<uint32_t>(std::min<uint64_t>(w.count, arg.heap->capacity() - first));
-        slot_source_->snapshot(*arg.heap, static_cast<uint32_t>(first), count, &scratch_window_);
-        out->insert(out->end(), scratch_window_.begin(), scratch_window_.end());
-        any = true;
+        SlotWindowBatch::Read r;
+        r.heap = arg.heap;
+        r.first = static_cast<uint32_t>(first);
+        r.count = count;
+        r.offset = scratch_batch_.bytes.size();
+        r.size = size_t{count} * arg.heap->increment();
+        scratch_batch_.bytes.resize(r.offset + r.size);
+        scratch_batch_.reads.push_back(r);
     }
-    // Heap-indexed slots the title writes itself, after the windows.
+    // Heap-indexed slots the title writes itself, after the table runs.
     if (plan.has_heap_indexed()) {
         for (const ResolvedHeapSlot& rs : scratch_heap_slots_) {
             if (!rs.valid || !slot_source_->reads(*rs.heap)) {
                 continue;
             }
-            slot_source_->snapshot(*rs.heap, rs.index, 1, &scratch_window_);
-            out->insert(out->end(), scratch_window_.begin(), scratch_window_.end());
-            any = true;
+            SlotWindowBatch::Read r;
+            r.heap = rs.heap;
+            r.first = rs.index;
+            r.count = 1u;
+            r.offset = scratch_batch_.bytes.size();
+            r.size = size_t{1u} * rs.heap->increment();
+            scratch_batch_.bytes.resize(r.offset + r.size);
+            scratch_batch_.reads.push_back(r);
         }
     }
-    return any;
+    if (scratch_batch_.reads.empty()) {
+        return false;
+    }
+    if (scratch_batch_.reads.size() == 1) {
+        const SlotWindowBatch::Read& r = scratch_batch_.reads[0];
+        slot_source_->snapshot(*r.heap, r.first, r.count, &scratch_window_);
+        out->insert(out->end(), scratch_window_.begin(), scratch_window_.end());
+        return true;
+    }
+    slot_source_->snapshot_batch(&scratch_batch_);
+    for (const SlotWindowBatch::Read& r : scratch_batch_.reads) {
+        if (r.ok) {
+            const auto at = scratch_batch_.bytes.begin() + static_cast<std::ptrdiff_t>(r.offset);
+            out->insert(out->end(), at, at + static_cast<std::ptrdiff_t>(r.size));
+        } else {
+            slot_source_->snapshot(*r.heap, r.first, r.count, &scratch_window_);
+            out->insert(out->end(), scratch_window_.begin(), scratch_window_.end());
+        }
+    }
+    return true;
+}
+
+void DescriptorSlotSource::snapshot_batch(SlotWindowBatch* batch) const {
+    std::vector<uint8_t> window;
+    for (SlotWindowBatch::Read& r : batch->reads) {
+        r.ok = snapshot(*r.heap, r.first, r.count, &window) && window.size() == r.size;
+        if (r.ok && r.size != 0) {
+            std::memcpy(batch->bytes.data() + r.offset, window.data(), r.size);
+        }
+    }
+}
+
+namespace {
+
+// The runs refresh_table_entries reads for `group`, in its order: fn(heap, first, count) per
+// contiguous table run (by its re-resolved base), then the heap-indexed slots. Also fills the
+// resolved bases (once per unique parameter) / heap slots when asked.
+template <typename Fn>
+void for_each_table_read(const DescriptorHeapRegistry& heaps,
+                         const DescriptorSlotSource& source,
+                         const BindGroupPlan& plan,
+                         const CachedBindGroup& group,
+                         std::vector<std::pair<uint32_t, ResolvedDescriptor>>* bases,
+                         std::vector<std::pair<uint32_t, ResolvedDescriptor>>* heap_slots,
+                         Fn&& fn) {
+    uint32_t last_param = kNoIndex;
+    bool last_ok = false;
+    ResolvedDescriptor last_resolved{};
+    for (const BindGroupPlan::TableWindow& w : plan.table_runs()) {
+        if (w.parameter_index != last_param) {
+            last_param = w.parameter_index;
+            auto it = std::find_if(group.table_bases.begin(), group.table_bases.end(),
+                                   [&](const auto& b) { return b.first == w.parameter_index; });
+            last_ok = it != group.table_bases.end() &&
+                      heaps.resolve_gpu(GpuDescriptorHandle{it->second}, &last_resolved) == Status::Ok;
+            if (last_ok && bases != nullptr) {
+                bases->emplace_back(w.parameter_index, last_resolved);
+            }
+        }
+        if (!last_ok || !source.reads(*last_resolved.heap)) {
+            continue;
+        }
+        const uint64_t first = static_cast<uint64_t>(last_resolved.index) + w.first_offset;
+        if (first >= last_resolved.heap->capacity()) {
+            continue;
+        }
+        const uint32_t count =
+            static_cast<uint32_t>(std::min<uint64_t>(w.count, last_resolved.heap->capacity() - first));
+        fn(*last_resolved.heap, static_cast<uint32_t>(first), count);
+    }
+    // Heap-indexed slots, by the handle read at the build (the root constants are part of the key).
+    for (const CachedBindGroup::HeapSlot& s : group.heap_slots) {
+        ResolvedDescriptor r;
+        if (s.gpu_handle == 0 || heaps.resolve_gpu(GpuDescriptorHandle{s.gpu_handle}, &r) != Status::Ok) {
+            continue;
+        }
+        if (heap_slots != nullptr) {
+            heap_slots->emplace_back(s.entry, r);
+        }
+        if (source.reads(*r.heap)) {
+            fn(*r.heap, r.index, 1u);
+        }
+    }
+}
+
+}  // namespace
+
+size_t list_table_reads(const DescriptorHeapRegistry& heaps,
+                        const DescriptorSlotSource& source,
+                        const BindGroupPlan& plan,
+                        const CachedBindGroup& group,
+                        SlotWindowBatch* batch) {
+    if (!group.from_memory) {
+        return 0;
+    }
+    size_t n = 0;
+    for_each_table_read(heaps, source, plan, group, nullptr, nullptr,
+                        [&](const DescriptorHeap& heap, uint32_t first, uint32_t count) {
+                            SlotWindowBatch::Read r;
+                            r.heap = &heap;
+                            r.first = first;
+                            r.count = count;
+                            r.offset = batch->bytes.size();
+                            r.size = size_t{count} * heap.increment();
+                            batch->bytes.resize(r.offset + r.size);
+                            batch->reads.push_back(r);
+                            ++n;
+                        });
+    return n;
 }
 
 bool refresh_table_entries(const DescriptorHeapRegistry& heaps,
@@ -2816,50 +3182,49 @@ bool refresh_table_entries(const DescriptorHeapRegistry& heaps,
                            GpuVaResolver resolver,
                            void* resolver_user,
                            CachedBindGroup* group,
-                           bool force_rebuild) {
+                           bool force_rebuild,
+                           const SlotWindowBatch* batch,
+                           size_t batch_begin,
+                           size_t batch_end) {
     if (!group->from_memory) {
         return false;
     }
-    // Resolve every table base again (the heap may be gone) and read the windows.
-    std::vector<std::pair<uint32_t, ResolvedDescriptor>> bases;
-    std::vector<uint8_t> words;
-    std::vector<uint8_t> window;
-    for (const BindGroupPlan::TableWindow& w : plan.table_windows()) {
-        auto it = std::find_if(group->table_bases.begin(), group->table_bases.end(),
-                               [&](const auto& b) { return b.first == w.parameter_index; });
-        ResolvedDescriptor r;
-        if (it == group->table_bases.end() || heaps.resolve_gpu(GpuDescriptorHandle{it->second}, &r) != Status::Ok) {
-            continue;
-        }
-        bases.emplace_back(w.parameter_index, r);
-        if (!source.reads(*r.heap)) {
-            continue;
-        }
-        const uint64_t first = static_cast<uint64_t>(r.index) + w.first_offset;
-        if (first >= r.heap->capacity()) {
-            continue;
-        }
-        const uint32_t count = static_cast<uint32_t>(std::min<uint64_t>(w.count, r.heap->capacity() - first));
-        source.snapshot(*r.heap, static_cast<uint32_t>(first), count, &window);
-        words.insert(words.end(), window.begin(), window.end());
+    // Resolve every table base again (the heap may be gone) and read the runs. Per-thread scratch:
+    // this runs for every memory bind group of every executed list (#663).
+    thread_local std::vector<std::pair<uint32_t, ResolvedDescriptor>> bases;
+    thread_local std::vector<uint8_t> words;
+    thread_local std::vector<uint8_t> window;
+    thread_local std::vector<std::pair<uint32_t, ResolvedDescriptor>> heap_slots;
+    thread_local std::vector<BindGroupEntry> prev_entries;
+    bases.clear();
+    words.clear();
+    heap_slots.clear();
+    // Runs read ahead (list_table_reads) are taken in order; any other is read now.
+    size_t next = batch_begin;
+    if (batch != nullptr) {
+        batch_end = std::min(batch_end, batch->reads.size());
     }
-    // Heap-indexed slots, by the handle read at the build (the root constants are part of the key).
-    std::vector<std::pair<uint32_t, ResolvedDescriptor>> heap_slots;
-    for (const CachedBindGroup::HeapSlot& s : group->heap_slots) {
-        ResolvedDescriptor r;
-        if (s.gpu_handle == 0 || heaps.resolve_gpu(GpuDescriptorHandle{s.gpu_handle}, &r) != Status::Ok) {
-            continue;
-        }
-        heap_slots.emplace_back(s.entry, r);
-        if (source.reads(*r.heap)) {
-            source.snapshot(*r.heap, r.index, 1, &window);
-            words.insert(words.end(), window.begin(), window.end());
-        }
-    }
+    for_each_table_read(heaps, source, plan, *group, &bases, &heap_slots,
+                        [&](const DescriptorHeap& heap, uint32_t first, uint32_t count) {
+                            if (batch != nullptr && next < batch_end && batch->reads[next].heap == &heap &&
+                                batch->reads[next].first == first && batch->reads[next].count == count) {
+                                const SlotWindowBatch::Read& r = batch->reads[next++];
+                                if (r.ok) {
+                                    const auto at = batch->bytes.begin() + static_cast<std::ptrdiff_t>(r.offset);
+                                    words.insert(words.end(), at, at + static_cast<std::ptrdiff_t>(r.size));
+                                }
+                                return;
+                            }
+                            source.snapshot(heap, first, count, &window);
+                            words.insert(words.end(), window.begin(), window.end());
+                        });
     if (!force_rebuild && words == group->built_words) {
         return false;
     }
-    group->built_words = std::move(words);
+    if (!force_rebuild) {
+        prev_entries.assign(group->entries.begin(), group->entries.end());
+    }
+    group->built_words.swap(words);  // (the old words are dropped at the next call)
     group->null_entries = 0;
     for (size_t i = 0; i < group->entries.size() && i < plan.entries().size(); ++i) {
         const PlanEntry& p = plan.entries()[i];
@@ -2885,6 +3250,9 @@ bool refresh_table_entries(const DescriptorHeapRegistry& heaps,
         }
         group->null_entries += e.kind == BindResourceKind::Null ? 1u : 0u;
     }
+    if (!force_rebuild && bind_group_entries_equal(prev_entries, group->entries)) {
+        return false;
+    }
     return true;
 }
 
@@ -2894,7 +3262,7 @@ void BindGroupCache::clear(std::vector<uint32_t>* retired) {
             if (retired != nullptr && s.entry->gpu_id != 0) {
                 retired->push_back(s.entry->gpu_id);
             }
-            s.entry.reset();
+            recycle_entry(std::move(s.entry));
         }
         s.state = kBindSlotEmpty;
         s.hash = 0;
@@ -2902,17 +3270,22 @@ void BindGroupCache::clear(std::vector<uint32_t>* retired) {
     size_ = 0;
     tombstones_ = 0;
     last_hash_ = 0;
+    last_layout_key_ = 0;
     last_entry_ = nullptr;
+    last_hash_by_layout_.clear();
     std::fill(id_filter_.begin(), id_filter_.end(), uint64_t{0});
+    id_index_.clear();
     filter_notes_ = 0;
     track_size();
 }
 
 BindGroupCache::~BindGroupCache() {
     table_.clear();
+    free_entries_.clear();
     size_ = 0;
     tombstones_ = 0;
     last_hash_ = 0;
+    last_layout_key_ = 0;
     last_entry_ = nullptr;
     track_size();
 }
@@ -2937,8 +3310,9 @@ uint32_t BindGroupCache::erase(const CachedBindGroup* group) {
         if (last_entry_ == group) {
             last_entry_ = nullptr;
             last_hash_ = 0;
+            last_layout_key_ = 0;
         }
-        s->entry.reset();
+        recycle_entry(std::move(s->entry));
         s->state = kBindSlotTombstone;
         --size_;
         ++tombstones_;
@@ -2955,16 +3329,22 @@ size_t BindGroupCache::evict_resource(uint32_t resource_id, std::vector<uint32_t
     return evict_resources_and_views(std::span<const uint32_t>(&resource_id, 1), {}, retired);
 }
 
-void BindGroupCache::note_group_ids(const CachedBindGroup& g) noexcept {
-    auto set = [this](uint32_t id, bool view) noexcept {
+void BindGroupCache::note_group_ids(const CachedBindGroup& g) {
+    auto set = [this, &g](uint32_t id, bool view) {
         if (id != 0) {
             const size_t b = id_filter_bit(id, view);
             id_filter_[b >> 6] |= uint64_t{1} << (b & 63);
+            std::vector<uint64_t>& hashes = id_index_[id_index_key(id, view)];
+            if (hashes.empty() || hashes.back() != g.key_hash) {
+                hashes.push_back(g.key_hash);
+            }
         }
     };
     for (const BindGroupEntry& e : g.entries) {
         set(e.resource_id, false);
-        set(e.view.resource_id, false);
+        if (e.view.resource_id != e.resource_id) {
+            set(e.view.resource_id, false);
+        }
         set(e.view.counter_resource_id, false);
     }
     for (const CachedBindGroup::Relocation& r : g.relocations) {
@@ -2976,8 +3356,32 @@ void BindGroupCache::note_group_ids(const CachedBindGroup& g) noexcept {
     ++filter_notes_;
 }
 
-void BindGroupCache::rebuild_id_filter() noexcept {
+void BindGroupCache::note_group_bridge_ids(const CachedBindGroup& g) {
+    if (g.relocations.empty() && g.view_ids.empty()) {
+        return;
+    }
+    auto set = [this, &g](uint32_t id, bool view) {
+        if (id != 0) {
+            const size_t b = id_filter_bit(id, view);
+            id_filter_[b >> 6] |= uint64_t{1} << (b & 63);
+            std::vector<uint64_t>& hashes = id_index_[id_index_key(id, view)];
+            if (hashes.empty() || hashes.back() != g.key_hash) {
+                hashes.push_back(g.key_hash);
+            }
+        }
+    };
+    for (const CachedBindGroup::Relocation& r : g.relocations) {
+        set(r.buffer_id, false);
+    }
+    for (const uint32_t vid : g.view_ids) {
+        set(vid, true);
+    }
+    ++filter_notes_;
+}
+
+void BindGroupCache::rebuild_id_filter() {
     std::fill(id_filter_.begin(), id_filter_.end(), uint64_t{0});
+    id_index_.clear();
     for (const Slot& s : table_) {
         if (s.state == kBindSlotOccupied) {
             note_group_ids(*s.entry);
@@ -3070,8 +3474,36 @@ size_t BindGroupCache::evict_resources_and_views(std::span<const uint32_t> resou
         }
         return false;
     };
+    // Candidates from the exact index instead of a table scan: every group referencing one of the
+    // ids was noted with it. Visited in table order (slot address), as the scan did.
+    std::vector<Slot*>& candidates = scratch_evict_slots_;
+    candidates.clear();
+    auto gather = [&](uint32_t id, bool view) {
+        if (id == 0 || !filter_may_hold(id, view)) {
+            return;
+        }
+        const auto it = id_index_.find(id_index_key(id, view));
+        if (it == id_index_.end()) {
+            return;
+        }
+        for (const uint64_t h : it->second) {
+            if (Slot* s = find_slot(h)) {
+                candidates.push_back(s);
+            }
+        }
+        id_index_.erase(it);  // every group referencing the id is evicted below
+    };
+    for (const uint32_t id : resource_ids) {
+        gather(id, false);
+    }
+    for (const uint32_t id : view_ids) {
+        gather(id, true);
+    }
+    std::sort(candidates.begin(), candidates.end());
+    candidates.erase(std::unique(candidates.begin(), candidates.end()), candidates.end());
     size_t dropped = 0;
-    for (Slot& s : table_) {
+    for (Slot* sp : candidates) {
+        Slot& s = *sp;
         if (s.state == kBindSlotOccupied && references_any(*s.entry)) {
             if (retired != nullptr && s.entry->gpu_id != 0) {
                 retired->push_back(s.entry->gpu_id);
@@ -3082,8 +3514,9 @@ size_t BindGroupCache::evict_resources_and_views(std::span<const uint32_t> resou
             if (last_entry_ == s.entry.get()) {
                 last_entry_ = nullptr;
                 last_hash_ = 0;
+                last_layout_key_ = 0;
             }
-            s.entry.reset();
+            recycle_entry(std::move(s.entry));
             s.state = kBindSlotTombstone;
             --size_;
             ++tombstones_;
@@ -3106,29 +3539,61 @@ size_t BindGroupCache::evict_resources_and_views(std::span<const uint32_t> resou
     return dropped;
 }
 
-size_t BindGroupCache::end_epoch(size_t max_entries, std::vector<uint32_t>* retired) {
+size_t BindGroupCache::end_epoch(size_t max_entries, std::vector<uint32_t>* retired, size_t trim_over) {
     size_t dropped = 0;
-    if (size_ > max_entries) {
+    if (trim_over > max_entries) {
+        trim_over = max_entries;
+    }
+    auto evict_slot = [&](Slot& s) {
+        if (retired != nullptr && s.entry->gpu_id != 0) {
+            retired->push_back(s.entry->gpu_id);
+        }
+        if (last_entry_ == s.entry.get()) {
+            last_entry_ = nullptr;
+            last_hash_ = 0;
+            last_layout_key_ = 0;
+        }
+        recycle_entry(std::move(s.entry));
+        s.state = kBindSlotTombstone;
+        --size_;
+        ++tombstones_;
+        ++dropped;
+    };
+    if (size_ > trim_over) {
         for (Slot& s : table_) {
             if (s.state == kBindSlotOccupied && s.entry->last_used_epoch < epoch_) {
-                if (retired != nullptr && s.entry->gpu_id != 0) {
-                    retired->push_back(s.entry->gpu_id);
-                }
-                if (last_entry_ == s.entry.get()) {
-                    last_entry_ = nullptr;
-                    last_hash_ = 0;
-                }
-                s.entry.reset();
-                s.state = kBindSlotTombstone;
-                --size_;
-                ++tombstones_;
-                ++dropped;
+                evict_slot(s);
             }
         }
         if (size_ > max_entries) {
-            dropped += size_;
-            clear(retired);
-        } else if (size_ == 0 && tombstones_ > 0) {
+            if (max_entries == 0) {
+                dropped += size_;
+                clear(retired);
+            } else {
+                // Evict only the (size_ - max_entries) least-recently-used entries instead of
+                // wiping the entire cache when one epoch's working set exceeds max_entries.
+                std::vector<Slot*>& occupied = scratch_evict_slots_;
+                occupied.clear();
+                occupied.reserve(size_);
+                for (Slot& s : table_) {
+                    if (s.state == kBindSlotOccupied) {
+                        occupied.push_back(&s);
+                    }
+                }
+                const size_t to_drop = size_ - max_entries;
+                if (to_drop < occupied.size()) {
+                    std::nth_element(occupied.begin(), occupied.begin() + static_cast<std::ptrdiff_t>(to_drop),
+                                     occupied.end(), [](const Slot* a, const Slot* b) noexcept {
+                                         return a->entry->last_used_seq < b->entry->last_used_seq;
+                                     });
+                }
+                const size_t limit = std::min(to_drop, occupied.size());
+                for (size_t i = 0; i < limit; ++i) {
+                    evict_slot(*occupied[i]);
+                }
+            }
+        }
+        if (size_ == 0 && tombstones_ > 0) {
             for (Slot& s : table_) {
                 s.state = kBindSlotEmpty;
                 s.hash = 0;

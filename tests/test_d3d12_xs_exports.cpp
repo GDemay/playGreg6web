@@ -458,6 +458,41 @@ void test_create_device() {
     CHECK(t_balanced);
 }
 
+// Device::stats() is read by the fault/stop report while a submitter may hold the submit lock for
+// as long as the live pump stays full (std-pack boot: the report hung behind it and was never
+// written). It must return within its bounded wait, flag the skipped fields and still give the
+// lock-free counters.
+void test_device_stats_never_blocks_on_submit_lock() {
+    std::atomic<bool> block{false};  // outlive the Fixture (its teardown may still write packets)
+    std::atomic<bool> in_sink{false};
+    Fixture fx;
+    dg::DeviceOptions options;
+    options.sink = [&](const uint8_t*, size_t) {
+        if (!block.load()) return;
+        in_sink = true;
+        while (block.load()) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    };
+    dx::set_device_options(options);
+    const uint64_t device = fx.create_device();
+    dg::Device* dev = host_device(device);
+    CHECK(!dev->stats().submit_lock_busy);
+    const uint64_t presents_before = dev->stats().presents;
+    block = true;
+    std::thread submitter([&] { dev->present(); });  // holds the submit lock inside the sink
+    for (int i = 0; i < 2000 && !in_sink.load(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    CHECK(in_sink.load());
+    const auto t0 = std::chrono::steady_clock::now();
+    const dg::DeviceStats busy = dev->stats();
+    const auto waited = std::chrono::steady_clock::now() - t0;
+    CHECK(busy.submit_lock_busy);
+    CHECK(waited >= dg::Device::kStatsLockWait && waited < std::chrono::seconds(5));
+    CHECK(busy.presents == presents_before);  // lock-free counters are still read
+    block = false;
+    submitter.join();
+    const dg::DeviceStats free = dev->stats();
+    CHECK(!free.submit_lock_busy && free.presents == presents_before + 1);
+}
+
 void test_queue_allocator_fence() {
     Fixture fx;
     // Immediate completion; the lagged publish is covered by test_fence_publish_lag.
@@ -1274,6 +1309,29 @@ void test_resources() {
                                           GpuTextureDimension::Dim2D, false) != 0);
         CHECK(dev->address_texture_count() <= dg::Device::kMaxAddressTextures);
     }
+    // At the cap one miss drops a whole batch of the least recently used (one victim scan and one
+    // bind-group invalidation pass for the batch), new texture included the table holds
+    // kMaxAddressTextures - kAddressTextureEvictBatch, so the next misses evict nothing.
+    {
+        uint64_t n = 0;
+        const auto add = [&] {
+            const uint64_t va = view_memory + 0x1000000 + n++ * 0x1000;
+            return dev->ensure_address_texture(va, 77, 4, 4, 1, 1, 0x105, GpuTextureDimension::Dim2D, false);
+        };
+        while (dev->address_texture_count() < dg::Device::kMaxAddressTextures) {
+            CHECK(add() != 0);
+        }
+        const uint64_t newest_va = view_memory + 0x1000000 + (n - 1) * 0x1000;
+        const uint32_t newest =
+            dev->ensure_address_texture(newest_va, 77, 4, 4, 1, 1, 0x105, GpuTextureDimension::Dim2D, false);
+        CHECK(add() != 0);
+        const size_t after = dg::Device::kMaxAddressTextures - dg::Device::kAddressTextureEvictBatch;
+        CHECK(dev->address_texture_count() == after);
+        // The most recently used survives the batch (a hit: same id, no new entry).
+        CHECK(dev->ensure_address_texture(newest_va, 77, 4, 4, 1, 1, 0x105, GpuTextureDimension::Dim2D, false) ==
+              newest);
+        CHECK(dev->address_texture_count() == after);
+    }
     // An Xbox D16_UNORM_S8_UINT (118) depth-stencil texture at title memory is accepted.
     dg::GuestResourceDesc d16s8 = texture_desc(256, 256, 118, 0x2);
     const uint64_t ds16 = fx.create(device, Slot2::CreatePlacedResourceX, {I(tex_memory), I(put(d16s8)), I(0), I(0)},
@@ -1889,6 +1947,7 @@ void test_pooled_a8_zero_fill_uses_host_format() {
     const uint32_t reused_id = dev->ensure_address_texture(
         va2, 65u /*A8_UNORM*/, 64u, 64u, 1u, 6u, 0u, GpuTextureDimension::Dim2D, false);
     CHECK(reused_id == first_id);
+    dev->submit(gpu::CommandEncoder{});  // the zero writes go out with the next submission
 
     const auto ps = packets_since(fx, mark);
     std::vector<GpuWriteTexturePayload> writes;
@@ -1951,6 +2010,7 @@ void test_pooled_texture_gpu_clear() {
         return s;
     };
     auto check_cleared = [&](size_t mark, uint32_t id) {
+        dev->submit(gpu::CommandEncoder{});  // the clear goes out with the next submission
         const auto ps = packets_since(fx, mark);
         size_t clears = 0;
         for (const Packet& p : ps) {
@@ -1968,6 +2028,7 @@ void test_pooled_texture_gpu_clear() {
     const uint32_t small_id = dev->ensure_address_texture(va1, 28u, 32u, 32u, 1u, 1u, 0u, GpuTextureDimension::Dim2D, false);
     CHECK(small_id != 0);
     CHECK(playgta6::gpu::texture_pool_for(4096).release(shape_of(32, 32, 1), small_id, 4096, nullptr, nullptr));
+    dev->submit(gpu::CommandEncoder{});  // its create
     size_t mark = fx.captured.size();
     CHECK(dev->ensure_address_texture(va2, 28u, 32u, 32u, 1u, 1u, 0u, GpuTextureDimension::Dim2D, false) == small_id);
     check_cleared(mark, small_id);
@@ -1979,6 +2040,7 @@ void test_pooled_texture_gpu_clear() {
     const uint32_t big_id = dev->ensure_address_texture(va1 + 4096, 28u, 256u, 256u, 1u, 9u, 0u, GpuTextureDimension::Dim2D, false);
     CHECK(big_id != 0);
     CHECK(playgta6::gpu::large_texture_pool().release(shape_of(256, 256, 9), big_id, big, nullptr, nullptr));
+    dev->submit(gpu::CommandEncoder{});  // its create
     mark = fx.captured.size();
     CHECK(dev->ensure_address_texture(va3, 28u, 256u, 256u, 1u, 9u, 0u, GpuTextureDimension::Dim2D, false) == big_id);
     check_cleared(mark, big_id);
@@ -1991,6 +2053,59 @@ void test_pooled_texture_gpu_clear() {
     std::vector<uint64_t> drained_bytes;
     playgta6::gpu::small_texture_pool().drain(reinterpret_cast<uintptr_t>(dev), &drained_ids, &drained_bytes);
     playgta6::gpu::large_texture_pool().drain(reinterpret_cast<uintptr_t>(dev), &drained_ids, &drained_bytes);
+    scene.release_all();
+}
+
+// An address texture's create never goes to the sink from inside ensure_address_texture (which holds
+// address_textures_mutex_: a sink blocked by the live pump's backpressure stalled every thread
+// creating a view at an address behind it, one or two tiny batches per miss). It is queued and
+// written at the start of the next submission, before that submission's own packets; a hit queues
+// nothing.
+void test_address_texture_create_goes_with_next_submission() {
+    Fixture fx;
+    Scene scene(fx);
+    dg::Device* dev = host_device(scene.device);
+    CHECK(dev != nullptr);
+    if (dev == nullptr) {
+        return;
+    }
+    const uint64_t va = com::guest_alloc(65536);
+    CHECK(va != 0);
+    // The first packet of `ps` that creates or (pool reuse) zeroes texture `id`, else ps.size().
+    const auto first_of = [](const std::vector<Packet>& ps, uint32_t id) {
+        for (size_t i = 0; i < ps.size(); ++i) {
+            const Packet& p = ps[i];
+            if ((p.opcode == GpuOpcode::CreateTexture2 && payload_as<GpuCreateTexture2Payload>(p).id == id) ||
+                (p.opcode == kGpuOpcodeClearTexture && payload_as<GpuClearTexturePayload>(p).texture_id == id) ||
+                (p.opcode == GpuOpcode::WriteTexture && payload_as<GpuWriteTexturePayload>(p).texture_id == id)) {
+                return i;
+            }
+        }
+        return ps.size();
+    };
+    const size_t before = fx.captured.size();
+    const uint32_t id = dev->ensure_address_texture(va, 28u, 24u, 40u, 1u, 1u, 0u, GpuTextureDimension::Dim2D, false);
+    CHECK(id != 0);
+    CHECK(fx.captured.size() == before);  // nothing written from inside the lookup
+    gpu::CommandEncoder marker;
+    marker.present();
+    dev->submit(marker);
+    const std::vector<Packet> ps = packets_since(fx, before);
+    const size_t created = first_of(ps, id);
+    CHECK(created < ps.size());
+    size_t present = ps.size();
+    for (size_t i = 0; i < ps.size() && present == ps.size(); ++i) {
+        if (ps[i].opcode == GpuOpcode::Present) {
+            present = i;
+        }
+    }
+    CHECK(created < present && present < ps.size());  // ahead of the submission's own packets
+    // A hit: the same texture, nothing queued for the next submission.
+    CHECK(dev->ensure_address_texture(va, 28u, 24u, 40u, 1u, 1u, 0u, GpuTextureDimension::Dim2D, false) == id);
+    const size_t again = fx.captured.size();
+    dev->submit(marker);
+    const std::vector<Packet> ps2 = packets_since(fx, again);
+    CHECK(first_of(ps2, id) == ps2.size());
     scene.release_all();
 }
 
@@ -4308,6 +4423,69 @@ void test_xbox_native_pipelines() {
     scene.release_all({list, derived, pso, pso_moved, pso_depth});
 }
 
+// gpu_queries(): an occlusion heap gets a consumer query set (a statistics heap none), BeginQuery /
+// EndQuery / ResolveQueryData become packets in the list's stream, and a resolve into a readback
+// buffer is followed by the read-back of the resolved range into its memory.
+void test_query_packets() {
+    playgta6::gpu::set_gpu_queries(true);
+    {
+        Fixture fx;
+        Scene scene(fx);
+        size_t mark = fx.captured.size();
+        const uint64_t heap = fx.create(scene.device, Slot::CreateQueryHeap, {I(put(dg::GuestQueryHeapDesc{0, 4, 0}))},
+                                        dg::IID_ID3D12QueryHeap);
+        const uint64_t stats_heap = fx.create(scene.device, Slot::CreateQueryHeap,
+                                              {I(put(dg::GuestQueryHeapDesc{2, 4, 0}))}, dg::IID_ID3D12QueryHeap);
+        uint32_t set = 0;
+        size_t creates = 0;
+        for (const Packet& p : packets_since(fx, mark)) {
+            if (p.opcode != kGpuOpcodeCreateQuerySet) continue;
+            const auto c = payload_as<GpuCreateQuerySetPayload>(p);
+            CHECK(c.kind == GpuQuerySetKind::Occlusion && c.count == 4);
+            set = c.id;
+            ++creates;
+        }
+        CHECK(creates == 1 && set != 0);
+        const uint64_t readback = committed(fx, scene.device, 3, buffer_desc(64), 0x400);
+        const uint64_t list = scene.new_list();
+        CHECK(hr(fx.vcall(list, Slot2::Reset, {I(scene.allocator), I(0)})) == 0);
+        fx.vcall(list, XSlot::BeginQuery, {I(heap), I(1), I(2)});
+        fx.vcall(list, XSlot::BeginQuery + 1, {I(heap), I(1), I(2)});
+        fx.vcall(list, XSlot::BeginQuery, {I(stats_heap), I(3), I(0)});  // pipeline statistics: no packet
+        fx.vcall(list, XSlot::BeginQuery + 2, {I(heap), I(1), I(2), I(2), I(readback), I(16)});
+        fx.vcall(list, XSlot::BeginQuery + 2, {I(heap), I(1), I(3), I(2), I(readback), I(16)});  // past the heap
+        CHECK(hr(fx.vcall(list, Slot2::Close)) == 0);
+        mark = fx.captured.size();
+        scene.execute({list});
+        std::vector<uint32_t> ops;
+        for (const Packet& p : packets_since(fx, mark)) {
+            if (p.opcode == kGpuOpcodeQuery) {
+                const auto q = payload_as<GpuQueryPayload>(p);
+                CHECK(q.set_id == set && q.index == 2 && q.type == 1);
+                ops.push_back(q.op);
+            } else if (p.opcode == kGpuOpcodeResolveQuery) {
+                const auto r = payload_as<GpuResolveQueryPayload>(p);
+                CHECK(r.set_id == set && r.first == 2 && r.count == 2 && r.dst_offset == 16 &&
+                      r.buffer_id == object_of<dg::Resource>(readback)->id());
+                ops.push_back(2);
+            } else if (p.opcode == GpuOpcode::ReadbackBuffer) {
+                const auto rb = payload_as<GpuReadbackBufferPayload>(p);
+                CHECK(rb.src_offset == 16 && rb.size == 16);
+                ops.push_back(3);
+            }
+        }
+        CHECK((ops == std::vector<uint32_t>{0, 1, 2, 3}));
+        mark = fx.captured.size();
+        fx.vcall(heap, Slot::Release);  // the list still holds it: its query set goes with the list
+        scene.release_all({list, readback, stats_heap});
+        bool destroyed = false;
+        for (const Packet& p : packets_since(fx, mark))
+            destroyed = destroyed || (p.opcode == GpuOpcode::DestroyResource && payload_as<uint32_t>(p) == set);
+        CHECK(destroyed);
+    }
+    playgta6::gpu::set_gpu_queries(false);
+}
+
 void test_xbox_device_queue_and_list_slots() {
     Fixture fx;
     Scene scene(fx);
@@ -4420,12 +4598,28 @@ void test_xbox_device_queue_and_list_slots() {
     fx.vcall(list, XSlot::RSSetShadingRateImage, {I(0)});
     fx.vcall(list, XSlot::RegisterWrite, {I(0xC280), I(0x20000), I(0), I(0xFFFFFFFFFF00ULL)});
     fx.vcall(list, 132, {I(0x700000), I(0), I(0), I(0xFFFFFFFFFF00ULL)});
-    fx.vcall(list, XSlot::BeginQuery, {I(0), I(0), I(0)});
+    fx.vcall(list, 101, {I(2), I(1)});  // clear batch bracket: begin, end (recorded, no packet)
+    fx.vcall(list, 101, {I(2), I(0)});
+    const uint64_t q_begins = dg::work_total(dg::Work::QueryBegins), q_ends = dg::work_total(dg::Work::QueryEnds),
+                   q_resolves = dg::work_total(dg::Work::QueryResolves),
+                   q_occ = dg::work_total(dg::Work::QueryOcclusionOps),
+                   q_ts = dg::work_total(dg::Work::QueryTimestampOps),
+                   q_unwritten = dg::work_total(dg::Work::QueryResultsUnwritten);
+    fx.vcall(list, XSlot::BeginQuery, {I(0), I(1), I(0)});    // binary occlusion
+    fx.vcall(list, XSlot::BeginQuery + 1, {I(0), I(1), I(0)});  // EndQuery
+    fx.vcall(list, XSlot::BeginQuery + 1, {I(0), I(2), I(3)});  // EndQuery, timestamp
+    fx.vcall(list, XSlot::BeginQuery + 2, {I(0), I(2), I(0), I(4), I(0), I(0)});  // ResolveQueryData, 4 results
+    CHECK(dg::work_total(dg::Work::QueryBegins) == q_begins + 1 && dg::work_total(dg::Work::QueryEnds) == q_ends + 2 &&
+          dg::work_total(dg::Work::QueryResolves) == q_resolves + 1 &&
+          dg::work_total(dg::Work::QueryOcclusionOps) == q_occ + 2 &&
+          dg::work_total(dg::Work::QueryTimestampOps) == q_ts + 2 &&
+          dg::work_total(dg::Work::QueryResultsUnwritten) == q_unwritten + 4);
     fx.vcall(list, XSlot::ExecuteIndirect, {I(0), I(1), I(buf), I(0), I(0), I(0)});
     fx.vcall(list, Slot2::DrawInstanced, {I(3), I(1), I(0), I(0)});
     CHECK(hr(fx.vcall(list, Slot2::Close)) == 0);
     const auto calls = object_of<dg::CommandList>(list)->xbox_slot_calls();
-    CHECK(calls.size() == 2 && calls[0].first == 131 && calls[1].first == 132);
+    CHECK(calls.size() == 3 && calls[0].first == 101 && calls[0].second == 2 && calls[1].first == 131 &&
+          calls[2].first == 132);
     CHECK(counter(dev, dg::xbox::Counter::DepthBoundsIgnored) == 1 &&
           counter(dev, dg::xbox::Counter::ShadingRateIgnored) == 2 &&
           counter(dev, dg::xbox::Counter::IndirectSkipped) == 1);
@@ -4433,6 +4627,7 @@ void test_xbox_device_queue_and_list_slots() {
     scene.execute({list});
     CHECK(count_op(packets_since(fx, mark), GpuOpcode::Draw) == 1);  // the indirect draw has no packet
     CHECK(com::stub_hits(dg::kID3D12GraphicsCommandList, 131) == 0);
+    CHECK(com::stub_hits(dg::kID3D12GraphicsCommandList, 101) == 0);
 
     CHECK(t_balanced);
     scene.release_all({list, buf, heap, aliased});
@@ -5156,6 +5351,7 @@ void test_g49c_slot70_address_texture_draw() {
     const size_t mark_create = fx.captured.size();
     fx.vcall(scene.device, XSlot::SrvAtAddress,
              {I(put(rd)), I(put_bytes(srv_buf, sizeof(srv_buf))), I(harness.heap_cpu0)});
+    dev->submit(gpu::CommandEncoder{});  // the create goes out with the next submission
     const auto create_pkts = packets_since(fx, mark_create);
     CHECK(count_op(create_pkts, GpuOpcode::CreateTexture2) == 1);
     const d3d::ViewDescriptor* v0 = harness.host_heap->view(0);
@@ -5310,6 +5506,94 @@ void test_texture_cap_reallocates_host_texture() {
         }
     }
     CHECK(created_full && full_writes == kMips);
+    budget.reset();
+    scene.release_all();
+}
+
+// Two queues submit in either order: a submission re-creating a capped texture's host allocation and
+// another one syncing the same texture before the first is submitted. Writes made for the new
+// allocation must not reach the executor ahead of its create (WriteTexture mipLevel out of bounds when
+// it grows back), and no re-create may overtake writes another submission made for the current one.
+void test_texture_host_realloc_orders_with_other_submissions() {
+    Fixture fx;
+    dg::DeviceOptions opts;
+    opts.sink = [&fx](const uint8_t* data, size_t size) { fx.captured.emplace_back(data, data + size); };
+    opts.bridge.features = playgta6::gpu::pso::WgpuFeature::TextureCompressionBc;
+    dx::set_device_options(opts);
+    Scene scene(fx);
+    dg::Device* dev = host_device(scene.device);
+    gpu::TextureBudget& budget = gpu::texture_budget();
+    budget.reset();
+    constexpr uint32_t kBc1 = 71, kLayout = 0x102, kW = 512, kH = 512, kMips = 10;
+    const uint64_t mem = com::guest_alloc(4u << 20);
+    std::vector<uint8_t> texels(2u << 20, 0x5au);
+    CHECK(com::write_guest(mem, texels.data(), texels.size()));
+    const uint64_t full = gpu::texture_chain_bytes(kW, kH, 1, kMips, 4, 4, 8);
+    const uint64_t tight = full * 100 / 87 + 1;  // the texture alone is at the high-pressure tier
+    budget.set_budget_bytes(tight);
+    const uint32_t id = dev->ensure_address_texture(mem, kBc1, kW, kH, 1, kMips, kLayout, GpuTextureDimension::Dim2D, false);
+    if (id == 0) {
+        std::puts("test_texture_host_realloc_orders_with_other_submissions: BC1 unsupported here, skipped");
+        budget.reset();
+        scene.release_all();
+        return;
+    }
+    const auto ops = [id](const gpu::CommandEncoder& enc, GpuOpcode op) {
+        size_t n = 0;
+        size_t off = 0;
+        while (off + sizeof(GpuPacketHeader) <= enc.size()) {
+            GpuPacketHeader h{};
+            std::memcpy(&h, enc.data() + off, sizeof(h));
+            off += sizeof(h);
+            uint32_t target = 0;
+            std::memcpy(&target, enc.data() + off, sizeof(target));  // id / texture_id lead both payloads
+            n += static_cast<GpuOpcode>(h.opcode) == op && target == id ? 1u : 0u;
+            off += h.payload_bytes;
+        }
+        return n;
+    };
+    const auto submission = [dev, id](gpu::CommandEncoder* enc) {
+        dev->begin_submission();
+        dev->sync_bound_texture_memory(id, *enc);
+        dev->end_submission();
+    };
+    gpu::CommandEncoder shrink;
+    submission(&shrink);
+    CHECK(ops(shrink, GpuOpcode::CreateTexture2) == 1);  // capped: one level less on the host
+
+    // Memory frees: submission A grows the texture back and is still on its way to the executor when
+    // B, on another queue, syncs the changed texture and submits first.
+    budget.set_budget_bytes(full * 20);
+    gpu::CommandEncoder grow;
+    dev->begin_submission();
+    dev->sync_bound_texture_memory(id, grow);
+    CHECK(ops(grow, GpuOpcode::CreateTexture2) == 1 && ops(grow, GpuOpcode::WriteTexture) == kMips);
+    std::fill(texels.begin(), texels.end(), 0xa5u);
+    CHECK(com::write_guest(mem, texels.data(), texels.size()));
+    gpu::CommandEncoder overtaking;
+    std::thread([&] { submission(&overtaking); }).join();
+    CHECK(ops(overtaking, GpuOpcode::WriteTexture) == 0);  // would name level 9 of the 9-level texture
+    dev->end_submission();
+    gpu::CommandEncoder after;
+    submission(&after);
+    CHECK(ops(after, GpuOpcode::CreateTexture2) == 0 && ops(after, GpuOpcode::WriteTexture) != 0);
+
+    // The reverse order: B holds writes for the full texture when pressure returns; A must not
+    // re-create it smaller underneath them, and does so once B is submitted.
+    std::fill(texels.begin(), texels.end(), 0x3cu);
+    CHECK(com::write_guest(mem, texels.data(), texels.size()));
+    gpu::CommandEncoder pending;
+    dev->begin_submission();
+    dev->sync_bound_texture_memory(id, pending);
+    CHECK(ops(pending, GpuOpcode::WriteTexture) != 0);
+    budget.set_budget_bytes(tight);
+    gpu::CommandEncoder held;
+    std::thread([&] { submission(&held); }).join();
+    CHECK(ops(held, GpuOpcode::CreateTexture2) == 0);
+    dev->end_submission();
+    gpu::CommandEncoder settled;
+    submission(&settled);
+    CHECK(ops(settled, GpuOpcode::CreateTexture2) == 1);
     budget.reset();
     scene.release_all();
 }
@@ -5491,6 +5775,7 @@ void test_g51_slot70_unaligned_buffer_views() {
     const size_t mark_a = fx.captured.size();
     fx.vcall(scene.device, XSlot::SrvAtAddress,
              {I(put(buffer_desc(192))), I(put_bytes(srv48, sizeof(srv48))), I(cpu0)});
+    dev->submit(gpu::CommandEncoder{});  // a relocation's upload goes out with the next submission
     const auto pkts_a = packets_since(fx, mark_a);
 
     CHECK(dev->stats().bad_arguments == bad_before);
@@ -5536,6 +5821,7 @@ void test_g51_slot70_unaligned_buffer_views() {
     const size_t mark_b = fx.captured.size();
     fx.vcall(scene.device, XSlot::SrvAtAddress,
              {I(put(buffer_desc(256))), I(put_bytes(srv64, sizeof(srv64))), I(cpu0 + 32)});
+    dev->submit(gpu::CommandEncoder{});  // a relocation's upload goes out with the next submission
     const auto pkts_b = packets_since(fx, mark_b);
 
     CHECK(dev->stats().bad_arguments == bad_before);
@@ -5660,6 +5946,7 @@ void test_g51_slot70_address_only_buffer_view() {
     const size_t mark = fx.captured.size();
     fx.vcall(scene.device, XSlot::SrvAtAddress,
              {I(put(buffer_desc(256))), I(put_bytes(srv, sizeof(srv))), I(cpu0)});
+    dev->submit(gpu::CommandEncoder{});  // a relocation's upload goes out with the next submission
     const auto pkts = packets_since(fx, mark);
 
     CHECK(dev->stats().bad_arguments == bad_before);
@@ -6155,6 +6442,78 @@ void test_g55_root_sig_layout_caps() {
     scene.release_all({list, cpso, srv_heap, big_rs, blob});
 }
 
+// A new storage relocation home's upload never goes to the sink from inside relocate_storage_buffer
+// (which holds storage_relocation_mutex_: a sink blocked by the live pump's backpressure stalled every
+// thread binding a storage range behind it). It is queued and written at the start of the next
+// submission, before that submission's own packets, as one write; a hit queues nothing.
+void test_storage_relocation_upload_goes_with_next_submission() {
+    Fixture fx;
+    Scene scene(fx);
+    dg::Device* dev = host_device(scene.device);
+    std::vector<uint8_t> bytes(512);
+    for (size_t i = 0; i < bytes.size(); ++i) {
+        bytes[i] = static_cast<uint8_t>(i * 3u + 11u);
+    }
+    const uint64_t va = put_aligned(bytes, 256) + 0x40;  // unaligned: a relocated range
+    const auto write_to = [](const std::vector<std::vector<uint8_t>>& batches, size_t from, uint32_t id,
+                             uint64_t offset, std::vector<uint8_t>* data, size_t* batch) {
+        for (size_t b = from; b < batches.size(); ++b) {
+            const std::vector<uint8_t>& c = batches[b];
+            size_t off = 0;
+            while (off + sizeof(GpuPacketHeader) <= c.size()) {
+                GpuPacketHeader h{};
+                std::memcpy(&h, c.data() + off, sizeof(h));
+                const size_t body = off + sizeof(h);
+                if (static_cast<GpuOpcode>(h.opcode) == GpuOpcode::WriteBuffer && h.payload_bytes >= sizeof(GpuWriteBufferPayload)) {
+                    GpuWriteBufferPayload w{};
+                    std::memcpy(&w, c.data() + body, sizeof(w));
+                    if (w.id == id && w.dst_offset == offset) {
+                        data->assign(c.data() + body + sizeof(w), c.data() + body + sizeof(w) + w.data_len);
+                        *batch = b;
+                        return true;
+                    }
+                }
+                off = body + h.payload_bytes;
+            }
+        }
+        return false;
+    };
+    const size_t before = fx.captured.size();
+    const uint64_t uploads0 = dg::work_total(dg::Work::BufferUploads);
+    uint32_t id = 0;
+    uint64_t offset = 0;
+    CHECK(dev->relocate_storage_buffer(va, 200, &id, &offset, false));
+    CHECK(dg::work_total(dg::Work::BufferUploads) == uploads0 + 1);
+    CHECK(fx.captured.size() == before);  // nothing written from inside the relocation
+    std::vector<uint8_t> got;
+    size_t batch = 0;
+    gpu::CommandEncoder marker;
+    marker.present();
+    const size_t submit_at = fx.captured.size();
+    dev->submit(marker);
+    CHECK(write_to(fx.captured, submit_at, id, static_cast<uint32_t>(offset), &got, &batch));
+    CHECK(got.size() >= 200 && std::equal(got.begin(), got.begin() + 200, bytes.begin() + 0x40));
+    // The queued upload precedes the submission's own packets (the marker is in a later batch).
+    bool marker_after = false;
+    for (size_t b = batch + 1; b < fx.captured.size() && !marker_after; ++b) {
+        GpuPacketHeader h{};
+        if (fx.captured[b].size() >= sizeof(h)) {
+            std::memcpy(&h, fx.captured[b].data(), sizeof(h));
+            marker_after = static_cast<GpuOpcode>(h.opcode) == GpuOpcode::Present;
+        }
+    }
+    CHECK(marker_after);
+    // A hit: the same home, nothing queued for the next submission.
+    uint32_t id2 = 0;
+    uint64_t offset2 = 0;
+    CHECK(dev->relocate_storage_buffer(va, 200, &id2, &offset2, false));
+    CHECK(id2 == id && offset2 == offset);
+    const size_t again = fx.captured.size();
+    dev->submit(marker);
+    CHECK(!write_to(fx.captured, again, id, static_cast<uint32_t>(offset), &got, &batch));
+    scene.release_all();
+}
+
 // G58: the title's 2D/UI draws bind dynamic ring buffers in guest RAM by address only (no
 // ID3D12Resource) through IASetVertexBuffers / IASetIndexBuffer. They get runtime-owned
 // Vertex|Index|CopyDst mirrors uploaded at bind time; an advanced ring-buffer pointer inside a
@@ -6200,6 +6559,118 @@ void test_storage_relocation_reuse_waits_for_presents() {
     dev->on_frame_presented();
     CHECK(dev->relocate_storage_buffer(base + 0x40, 256, &id, &offset, false));
     CHECK(id == first.first && offset == first.second);
+    scene.release_all();
+}
+
+// A world frame binds more unaligned read-only storage views than the old 2048-entry hard bound:
+// within one frame (no present) every range must stay resident, so binding the same ranges again
+// copies nothing. With the old bound each pass evicted the ranges the next binds needed (every bind
+// a fresh upload of up to 16 MiB: 20 s per frame in the in-game load).
+void test_storage_relocation_keeps_large_frame_working_set() {
+    Fixture fx;
+    Scene scene(fx);
+    dg::Device* dev = host_device(scene.device);
+    constexpr size_t kRanges = 3000;
+    static_assert(kRanges > 4 * dg::Device::kStorageRelocationSoftEntries);
+    std::vector<uint8_t> ring((kRanges + 1) * 256);
+    for (size_t i = 0; i < ring.size(); ++i) {
+        ring[i] = static_cast<uint8_t>(i * 5u + 3u);
+    }
+    const uint64_t base = put_aligned(ring, 256);
+    std::vector<std::pair<uint32_t, uint64_t>> homes(kRanges);
+    for (size_t i = 0; i < kRanges; ++i) {
+        CHECK(dev->relocate_storage_buffer(base + i * 256 + 0x40, 256, &homes[i].first, &homes[i].second, false));
+    }
+    CHECK(dev->relocated_storage_count() == kRanges);
+    CHECK(dev->relocated_storage_bytes() == kRanges * 256);
+    const uint64_t uploads0 = dg::work_total(dg::Work::BufferUploads);
+    for (int pass = 0; pass < 2; ++pass) {
+        for (size_t i = 0; i < kRanges; ++i) {
+            uint32_t id = 0;
+            uint64_t offset = 0;
+            CHECK(dev->relocate_storage_buffer(base + i * 256 + 0x40, 256, &id, &offset, false));
+            CHECK(id == homes[i].first && offset == homes[i].second);
+        }
+    }
+    CHECK(dg::work_total(dg::Work::BufferUploads) == uploads0);
+    CHECK(dev->relocated_storage_count() == kRanges);
+    // Unused for three presents, the oldest home is handed to a new range (soft bound) and the
+    // byte total follows.
+    dev->on_frame_presented();
+    dev->on_frame_presented();
+    dev->on_frame_presented();
+    uint32_t id = 0;
+    uint64_t offset = 0;
+    CHECK(dev->relocate_storage_buffer(base + kRanges * 256 + 0x40, 128, &id, &offset, false));
+    CHECK(id == homes[0].first && offset == homes[0].second);
+    CHECK(dev->relocated_storage_count() == kRanges);
+    CHECK(dev->relocated_storage_bytes() == kRanges * 256);
+    scene.release_all();
+}
+
+// #2093: evicting small storage relocations returns their space. Growing size classes (each phase
+// needs bigger homes than the last, in one frame so the cache grows past the reuse scan window) evict
+// the old small homes without being able to reuse their slots; the shared 4 MiB chunks that end up
+// empty are destroyed, so the chunk set stays bounded and every live home keeps its bytes.
+void test_storage_relocation_evicted_chunks_are_released() {
+    Fixture fx;
+    Scene scene(fx);
+    dg::Device* dev = host_device(scene.device);
+    constexpr size_t kPerPhase = 1500;  // > the 1024-entry reuse scan window
+    constexpr size_t kPhases = 16;
+    constexpr uint64_t kUnit = 256;
+    std::vector<uint8_t> ring(kPerPhase * kUnit * (kPhases * (kPhases + 1) / 2) + 4096);
+    for (size_t i = 0; i < ring.size(); ++i) {
+        ring[i] = static_cast<uint8_t>(i * 13u + 5u);
+    }
+    const uint64_t base = put_aligned(ring, 256);
+    uint64_t cursor = 0;
+    struct Live {
+        uint64_t va, size;
+        uint32_t id;
+        uint64_t off;
+    };
+    std::vector<Live> last_phase;
+    size_t max_chunks = 0;
+    for (size_t p = 1; p <= kPhases; ++p) {
+        dev->on_frame_presented();
+        dev->on_frame_presented();
+        dev->on_frame_presented();
+        last_phase.clear();
+        for (size_t i = 0; i < kPerPhase; ++i) {
+            const uint64_t size = kUnit * p;
+            const uint64_t va = base + cursor;
+            cursor += size;
+            uint32_t id = 0;
+            uint64_t offset = 0;
+            CHECK(dev->relocate_storage_buffer(va, size, &id, &offset, false));
+            CHECK(offset + size <= (uint64_t{4} << 20));
+            CHECK(dev->storage_relocation_home(id));
+            last_phase.push_back({va, size, id, offset});
+        }
+        max_chunks = std::max(max_chunks, dev->relocated_storage_chunk_count());
+    }
+    // Leaking every evicted slot would need ~ sum(1500 * 256 * p) = 52 MiB = 13 chunks.
+    CHECK(max_chunks <= 8);
+    // The newest homes are distinct, non-overlapping slots and bind again unchanged.
+    std::map<std::pair<uint32_t, uint64_t>, uint64_t> slots;
+    for (const Live& l : last_phase) {
+        uint32_t id = 0;
+        uint64_t offset = 0;
+        CHECK(dev->relocate_storage_buffer(l.va, l.size, &id, &offset, false));
+        CHECK(id == l.id && offset == l.off);
+        slots[{id, offset}] = l.size;
+    }
+    CHECK(slots.size() == last_phase.size());
+    uint32_t prev_id = 0;
+    uint64_t prev_end = 0;
+    for (const auto& [home, size] : slots) {
+        if (home.first == prev_id) {
+            CHECK(home.second >= prev_end);
+        }
+        prev_id = home.first;
+        prev_end = home.second + size;
+    }
     scene.release_all();
 }
 
@@ -6546,12 +7017,12 @@ void test_window_write_marks_flush() {
             scene.execute({list});
             CHECK(writes(m).empty() && res->shadow_resident_bytes() == 0);
         }
-        // A marked write is uploaded; only the written 64 KiB chunk of the shadow gets host memory.
+        // A marked write is uploaded; only its written 4 KiB shadow page gets host memory.
         CHECK(com::write_guest(C + 5 * k64K + 0x2000, one));
         size_t mark = fx.captured.size();
         scene.execute({list});
         CHECK((writes(mark) == std::vector<uint32_t>{static_cast<uint32_t>(k64K + 0x2000)}));
-        CHECK(res->shadow_resident_bytes() == k64K);
+        CHECK(res->shadow_resident_bytes() == 4096);
         // A write back to zero in an allocated chunk is still seen.
         {
             const uint32_t zero = 0;
@@ -6574,6 +7045,7 @@ void test_window_write_marks_flush() {
         mark = fx.captured.size();
         scene.execute({list});
         CHECK((writes(mark) == std::vector<uint32_t>{0}));
+        CHECK(res->shadow_resident_bytes() == 2 * 4096);
         // An unmarked write is not compared...
         auto* raw = static_cast<uint32_t*>(gw::translate(C + 5 * k64K + 0x3000));
         CHECK(raw != nullptr);
@@ -6587,6 +7059,7 @@ void test_window_write_marks_flush() {
         scene.execute({list});
         CHECK((writes(mark) == std::vector<uint32_t>{static_cast<uint32_t>(k64K + 0x3000)}));
         CHECK(gw::verify_misses() == 1);
+        CHECK(res->shadow_resident_bytes() == 3 * 4096);
         gw::set_write_marks_verified(false);
         // Remapping a slot marks it: other bytes appear there and are uploaded.
         CHECK(pg6_xbox_XMemMapPhysicalPagesScatter(&slots[0], 1, &pfn[1]) == 1);
@@ -6927,6 +7400,23 @@ void test_window_texture_sync_markpass_and_inplace_hash() {
             const auto wt = payload_as<GpuWriteTexturePayload>(wts[0]);
             CHECK(wt.origin_y == 64 && wt.height == 64 && wt.bytes_per_row == kW);
         }
+
+        // Compute read-back ownership on write-tracked memory: repeat binds of our own re-tile's bytes
+        // upload nothing (after the first, without a surface hash); a guest write after them is uploaded.
+        dev->note_texture_readback_pending(tex_id);
+        std::fill(pixels.begin(), pixels.end(), uint8_t{0x5Cu});
+        CHECK(com::write_guest(arena_mem, pixels.data(), pixels.size()));
+        dev->note_texture_readback_retiled(tex_id, arena_mem, pixels.size());
+        for (int i = 0; i < 3; ++i) {
+            gpu::CommandEncoder e;
+            CHECK(!dev->sync_bound_texture_memory(tex_id, e));
+            CHECK(write_texture_packets(e, tex_id).empty());
+        }
+        const uint8_t guest_byte = 0x11u;
+        CHECK(com::write_guest(arena_mem + size_t{100} * kW, &guest_byte, 1));
+        gpu::CommandEncoder e4;
+        CHECK(dev->sync_bound_texture_memory(tex_id, e4));
+        CHECK(!write_texture_packets(e4, tex_id).empty());
 
         fx.vcall(tex_obj, Slot::Release);
         scene.release_all();
@@ -9464,6 +9954,10 @@ void test_native_flush_page_index() {
         CHECK(dev->relocate_uniform(uni, 64, 64, &id_u, &off_u));
         CHECK(dev->relocate_uniform(uni2, 64, 64, &id_u2, &off_u2));
         CHECK(dev->relocate_uniform(uni3, 64, 64, &id_u3, &off_u3));
+        uint32_t id_s = 0;  // a relocated storage range, added further down
+        uint64_t off_s = 0;
+        uint32_t id_ia = 0;  // a relocated IA range, added further down
+        uint64_t off_ia = 0;
         struct Write {
             uint32_t id;
             uint32_t offset;
@@ -9483,7 +9977,8 @@ void test_native_flush_page_index() {
                 if (static_cast<GpuOpcode>(h.opcode) == GpuOpcode::WriteBuffer) {
                     GpuWriteBufferPayload w{};
                     std::memcpy(&w, enc.data() + off, sizeof(w));
-                    if (w.id == id_a || w.id == id_b || w.id == id_u || w.id == id_u2 || w.id == id_u3) {
+                    if (w.id == id_a || w.id == id_b || w.id == id_u || w.id == id_u2 || w.id == id_u3 ||
+                        (id_s != 0 && w.id == id_s) || (id_ia != 0 && w.id == id_ia)) {
                         out.push_back({w.id, w.dst_offset, h.payload_bytes - static_cast<uint32_t>(sizeof(w))});
                     }
                 }
@@ -9575,6 +10070,71 @@ void test_native_flush_page_index() {
         CHECK(com::write_guest(mem + k64K, two));
         CHECK(com::write_guest(uni, two));
         CHECK(flush().size() == 3);  // A, B, the uniform range in B
+        CHECK(flush().empty());
+        // A relocated storage range outside every buffer: page-indexed like the uniform ranges
+        // (compared while unprimed, then skipped until a take reports one of its pages written).
+        const uint64_t sto = mem + 3 * k64K + 2 * kPage + 0x100;
+        CHECK(dev->relocate_storage_buffer(sto, 256, &id_s, &off_s, false));
+        CHECK(flush().empty());  // index (its bytes were uploaded when it was relocated)
+        CHECK(flush().empty());  // prime
+        {
+            const uint64_t s_skipped0 = dg::work_total(dg::Work::FlushStorageSkipped);
+            CHECK(flush().empty());
+            if (mode != dg::FlushMode::Full && tracking) {
+                CHECK(dg::work_total(dg::Work::FlushStorageSkipped) - s_skipped0 == 1);
+            } else {
+                CHECK(dg::work_total(dg::Work::FlushStorageSkipped) == s_skipped0);
+            }
+        }
+        const uint64_t t_changed0 = dg::work_total(dg::Work::FlushStorageTrackedChanged);
+        const uint64_t t_identical0 = dg::work_total(dg::Work::FlushStorageTrackedIdentical);
+        CHECK(com::write_guest(sto + 8, two));
+        CHECK(only(flush(), id_s, static_cast<uint32_t>(off_s)));
+        CHECK(flush().empty());
+        CHECK(com::write_guest(sto + 8, two));  // same bytes: compared, nothing uploaded
+        CHECK(flush().empty());
+        if (mode == dg::FlushMode::Index && tracking) {
+            // The tracking proved both writes; the hash found the first changed and the second identical.
+            CHECK(dg::work_total(dg::Work::FlushStorageTrackedChanged) - t_changed0 == 1);
+            CHECK(dg::work_total(dg::Work::FlushStorageTrackedIdentical) - t_identical0 == 1);
+        }
+        if (auto* host_s = static_cast<uint8_t*>(com::guest_to_host(sto, 256))) {
+            host_s[200] = 0x77;  // a host write straight into the memory
+            CHECK(only(flush(), id_s, static_cast<uint32_t>(off_s)));
+        }
+        CHECK(flush().empty());
+        // A relocated IA (vertex / index) range outside every buffer: page-indexed like uniform
+        // and storage ranges (compared while unprimed, then skipped until a take reports a page).
+        const uint64_t ia = mem + 3 * k64K + 3 * kPage + 0x100;
+        CHECK(dev->relocate_ia_buffer(ia, 256, &id_ia, &off_ia) && off_ia == 0);
+        CHECK(flush().empty());  // index (its bytes were uploaded when it was relocated)
+        CHECK(flush().empty());  // prime
+        {
+            const uint64_t ia_skipped0 = dg::work_total(dg::Work::FlushIaSkipped);
+            CHECK(flush().empty());
+            if (mode != dg::FlushMode::Full && tracking) {
+                CHECK(dg::work_total(dg::Work::FlushIaSkipped) - ia_skipped0 == 1);
+            } else {
+                CHECK(dg::work_total(dg::Work::FlushIaSkipped) == ia_skipped0);
+            }
+        }
+        CHECK(com::write_guest(ia + 8, two));
+        CHECK(only(flush(), id_ia, 0));
+        CHECK(flush().empty());
+        CHECK(com::write_guest(ia + 8, two));  // same bytes: compared, nothing uploaded
+        CHECK(flush().empty());
+        if (auto* host_ia = static_cast<uint8_t*>(com::guest_to_host(ia, 256))) {
+            host_ia[200] = 0x77;  // a host write straight into the memory
+            CHECK(only(flush(), id_ia, 0));
+        }
+        CHECK(flush().empty());
+        // Multi-flush skip: primed buffers stay skipped across several submissions without losing
+        // write-cursor accuracy when one page is modified later.
+        for (int i = 0; i < 5; ++i) {
+            CHECK(flush().empty());
+        }
+        CHECK(com::write_guest(mem + 2 * kPage + 12, one));
+        CHECK(only(flush(), id_a, static_cast<uint32_t>(2 * kPage)));
         CHECK(flush().empty());
         // A uniform range relocated after the others were primed: compared at the next flush (it is
         // unprimed, so the indexed flush visits it without a take naming its page), then skipped.
@@ -9786,6 +10346,479 @@ void test_native_flush_edge_cases() {
     dg::set_flush_mode(dg::FlushMode::Index);
 }
 
+// #2233: Resource::flush_shadow O(dirty_pages) path (0 dirty pages must not fall through to full
+// compare, 1 dirty page in a large buffer, coalesced adjacent dirty pages, unaligned tail page,
+// and verify mode catching unmarked writes), plus IA page-index straddling / mode-switch / crosscheck.
+void test_flush_shadow_dirty_indices_and_ia_index() {
+    constexpr uint64_t kPage = 4096, k64K = 64ull << 10;
+    struct Write {
+        uint32_t offset;
+        uint32_t bytes;
+    };
+    auto decode_writes = [](const gpu::CommandEncoder& enc, uint32_t target_id) {
+        std::vector<Write> out;
+        size_t off = 0;
+        while (off + sizeof(GpuPacketHeader) <= enc.size()) {
+            GpuPacketHeader h{};
+            std::memcpy(&h, enc.data() + off, sizeof(h));
+            off += sizeof(h);
+            if (static_cast<GpuOpcode>(h.opcode) == GpuOpcode::WriteBuffer) {
+                GpuWriteBufferPayload w{};
+                std::memcpy(&w, enc.data() + off, sizeof(w));
+                if (w.id == target_id) {
+                    out.push_back({w.dst_offset, h.payload_bytes - static_cast<uint32_t>(sizeof(w))});
+                }
+            }
+            off += h.payload_bytes;
+        }
+        return out;
+    };
+
+    // Part A: Direct Resource::flush_shadow on native write-tracked buffers (and full-compare fallback on POSIX).
+    playgta6::os::set_write_tracking(true);
+    {
+        Fixture fx;
+        Scene scene(fx);
+        const uint64_t mem = com::guest_alloc(8 * k64K);
+        CHECK(mem != 0);
+        int32_t result = -1;
+        constexpr uint64_t kLargeSize = 64 * kPage;  // 256 KiB
+        constexpr uint64_t kTailSize = 3 * kPage + 100;
+        const uint64_t large_va = mem;
+        const uint64_t tail_va = mem + 5 * k64K;
+        const uint64_t large_obj = fx.create(scene.device, Slot2::CreatePlacedResourceX,
+                                             {I(large_va), I(put(buffer_desc(kLargeSize))), I(0), I(0)},
+                                             dg::IID_ID3D12Resource, &result);
+        CHECK(result == 0);
+        const uint64_t tail_obj = fx.create(scene.device, Slot2::CreatePlacedResourceX,
+                                            {I(tail_va), I(put(buffer_desc(kTailSize))), I(0), I(0)},
+                                            dg::IID_ID3D12Resource, &result);
+        CHECK(result == 0);
+        dg::Resource* r_large = object_of<dg::Resource>(large_obj);
+        dg::Resource* r_tail = object_of<dg::Resource>(tail_obj);
+        const uint32_t id_large = r_large->id();
+        const uint32_t id_tail = r_tail->id();
+
+        // Initial flushes prime write_tracked_ on platforms with OS write tracking. Two of them: the first read
+        // of a lazily committed range commits it after that flush's take, so the next flush still reports
+        // every page as written (conservative, harmless); only the one after sees a quiet buffer.
+        for (int prime = 0; prime < 2; ++prime) {
+            gpu::CommandEncoder enc;
+            CHECK(r_large->flush_shadow(enc) == 0);
+            CHECK(r_tail->flush_shadow(enc) == 0);
+        }
+        uintptr_t lo = 0, hi = 0;
+        const bool tracking = r_large->write_tracked_host_range(&lo, &hi);
+
+        // 1. 0 dirty pages: must return 0 without falling through to full compare_pages.
+        {
+            const uint64_t full0 = dg::work_total(dg::Work::ShadowFullCompares);
+            const uint64_t cmp0 = dg::work_total(dg::Work::ShadowComparedBytes);
+            gpu::CommandEncoder enc;
+            CHECK(r_large->flush_shadow(enc) == 0);
+            CHECK(decode_writes(enc, id_large).empty());
+            if (tracking) {
+                CHECK(dg::work_total(dg::Work::ShadowFullCompares) == full0);
+                CHECK(dg::work_total(dg::Work::ShadowComparedBytes) == cmp0);
+            }
+        }
+
+        // 2. 1 dirty page in a large buffer (page 37 of 64).
+        const uint32_t v1 = 0x12345678u, v2 = 0x87654321u;
+        CHECK(com::write_guest(large_va + 37 * kPage + 16, v1));
+        {
+            const uint64_t full0 = dg::work_total(dg::Work::ShadowFullCompares);
+            const uint64_t cmp0 = dg::work_total(dg::Work::ShadowComparedBytes);
+            gpu::CommandEncoder enc;
+            CHECK(r_large->flush_shadow(enc) == kPage);
+            const auto ws = decode_writes(enc, id_large);
+            CHECK(ws.size() == 1 && ws[0].offset == static_cast<uint32_t>(37 * kPage) &&
+                  ws[0].bytes == static_cast<uint32_t>(kPage));
+            if (tracking) {
+                CHECK(dg::work_total(dg::Work::ShadowFullCompares) == full0);
+                CHECK(dg::work_total(dg::Work::ShadowComparedBytes) - cmp0 == kPage);
+            }
+        }
+
+        // 3. Coalesced adjacent dirty pages (10, 11, 12) + separate page (20).
+        CHECK(com::write_guest(large_va + 10 * kPage + 4, v1));
+        CHECK(com::write_guest(large_va + 11 * kPage + 8, v1));
+        CHECK(com::write_guest(large_va + 12 * kPage + 12, v1));
+        CHECK(com::write_guest(large_va + 20 * kPage + 16, v2));
+        {
+            const uint64_t full0 = dg::work_total(dg::Work::ShadowFullCompares);
+            const uint64_t cmp0 = dg::work_total(dg::Work::ShadowComparedBytes);
+            gpu::CommandEncoder enc;
+            CHECK(r_large->flush_shadow(enc) == 4 * kPage);
+            const auto ws = decode_writes(enc, id_large);
+            CHECK(ws.size() == 2 && ws[0].offset == static_cast<uint32_t>(10 * kPage) &&
+                  ws[0].bytes == static_cast<uint32_t>(3 * kPage) &&
+                  ws[1].offset == static_cast<uint32_t>(20 * kPage) && ws[1].bytes == static_cast<uint32_t>(kPage));
+            if (tracking) {
+                CHECK(dg::work_total(dg::Work::ShadowFullCompares) == full0);
+                CHECK(dg::work_total(dg::Work::ShadowComparedBytes) - cmp0 == 4 * kPage);
+            }
+        }
+
+        // 4. Unaligned tail page (100 bytes), and coalescing page 2 + tail page 3.
+        CHECK(com::write_guest(tail_va + 3 * kPage + 96, v1));
+        {
+            const uint64_t full0 = dg::work_total(dg::Work::ShadowFullCompares);
+            gpu::CommandEncoder enc;
+            CHECK(r_tail->flush_shadow(enc) == 100);
+            const auto ws = decode_writes(enc, id_tail);
+            CHECK(ws.size() == 1 && ws[0].offset == static_cast<uint32_t>(3 * kPage) && ws[0].bytes == 100);
+            if (tracking) {
+                CHECK(dg::work_total(dg::Work::ShadowFullCompares) == full0);
+            }
+        }
+        CHECK(com::write_guest(tail_va + 2 * kPage + 4, v2));
+        CHECK(com::write_guest(tail_va + 3 * kPage + 92, v2));
+        {
+            const uint64_t full0 = dg::work_total(dg::Work::ShadowFullCompares);
+            gpu::CommandEncoder enc;
+            CHECK(r_tail->flush_shadow(enc) == kPage + 100);
+            const auto ws = decode_writes(enc, id_tail);
+            CHECK(ws.size() == 1 && ws[0].offset == static_cast<uint32_t>(2 * kPage) &&
+                  ws[0].bytes == static_cast<uint32_t>(kPage + 100));
+            if (tracking) {
+                CHECK(dg::work_total(dg::Work::ShadowFullCompares) == full0);
+            }
+        }
+
+        fx.vcall(tail_obj, Slot::Release);
+        fx.vcall(large_obj, Slot::Release);
+        scene.release_all();
+        com::guest_free(mem);
+    }
+
+    // Part B: Translated-window dirty-page-index path + verify mode (exercises sparse candidate path
+    // on every platform, including POSIX hosts without MEM_WRITE_WATCH).
+    {
+        namespace gw = playgta6::os::guest_window;
+        namespace xw = playgta6::os::xmem_windows;
+        namespace sc = playgta6::os::scarlett;
+        constexpr uint64_t k16G = 16ull << 30;
+        constexpr uint32_t kType = 0x20402000u;
+        playgta6::os::set_write_tracking(false);
+        sc::xmem_reset_for_testing();
+        gw::reset_for_testing();
+        gw::set_enabled(true);
+        xw::set_policy(xw::PlacementPolicy::PhantomGpuTranslatedCpu);
+        void* cpu = pg6_xbox_XMemVirtualAlloc(nullptr, k16G, kType, 0x21u, 0x4u);
+        void* gpu = pg6_xbox_XMemVirtualAlloc(nullptr, k16G, kType, 0x3u, 0x801u);
+        const uint64_t C = playgta6::os::win32::get_vmem_arena()->guest_address(cpu);
+        const uint64_t G = playgta6::os::win32::get_vmem_arena()->guest_address(gpu);
+        CHECK(C == gw::kWindowBase && xw::is_phantom(G, k16G));
+        size_t count = 4;
+        uint64_t pfn[4] = {};
+        CHECK(pg6_xbox_XMemAllocatePhysicalPages(0x380u, &count, pfn) == 1 && count == 4);
+        const uint64_t slots[] = {C + 4 * k64K, C + 5 * k64K, C + 6 * k64K, C + 7 * k64K};
+        CHECK(pg6_xbox_XMemMapPhysicalPagesScatter(slots, 4, pfn) == 1);
+        {
+            Fixture fx;
+            Scene scene(fx);
+            dg::Device* dev = host_device(scene.device);
+            int32_t result = -1;
+            constexpr uint64_t kWinBufSize = 3 * k64K + 100;  // 4 slots, 100-byte unaligned tail
+            const uint64_t wbuf = fx.create(scene.device, Slot2::CreatePlacedResourceX,
+                                            {I(G + 4 * k64K), I(put(buffer_desc(kWinBufSize))), I(0), I(0)},
+                                            dg::IID_ID3D12Resource, &result);
+            CHECK(result == 0);
+            dg::Resource* r_win = object_of<dg::Resource>(wbuf);
+            const uint32_t id_win = r_win->id();
+            auto flush_dev = [&] {
+                gpu::CommandEncoder enc;
+                dev->begin_submission();
+                dev->flush_cpu_buffers(enc);
+                dev->end_submission();
+                return decode_writes(enc, id_win);
+            };
+
+            // Initial flush primes window_marked_.
+            CHECK(flush_dev().empty());
+
+            // 0 dirty slots via direct flush_shadow: must NOT fall through to full compare_pages.
+            {
+                const uint64_t full0 = dg::work_total(dg::Work::ShadowFullCompares);
+                const uint64_t cmp0 = dg::work_total(dg::Work::ShadowComparedBytes);
+                gpu::CommandEncoder enc;
+                CHECK(r_win->flush_shadow(enc) == 0);
+                CHECK(dg::work_total(dg::Work::ShadowFullCompares) == full0);
+                CHECK(dg::work_total(dg::Work::ShadowComparedBytes) == cmp0);
+            }
+
+            // 1 dirty slot via direct flush_shadow: compares only that 64 KiB slot (not 3*64 KiB + 100),
+            // uploads only the changed 4 KiB page, and never falls through to full compare_pages.
+            const uint32_t val = 0xAABBCCDDu;
+            CHECK(com::write_guest(C + 5 * k64K + kPage + 8, val));
+            {
+                const uint64_t full0 = dg::work_total(dg::Work::ShadowFullCompares);
+                const uint64_t cmp0 = dg::work_total(dg::Work::ShadowComparedBytes);
+                gpu::CommandEncoder enc;
+                CHECK(r_win->flush_shadow(enc) == kPage);
+                const auto ws = decode_writes(enc, id_win);
+                CHECK(ws.size() == 1 && ws[0].offset == static_cast<uint32_t>(k64K + kPage) &&
+                      ws[0].bytes == static_cast<uint32_t>(kPage));
+                CHECK(dg::work_total(dg::Work::ShadowFullCompares) == full0);
+                CHECK(dg::work_total(dg::Work::ShadowComparedBytes) - cmp0 == k64K);
+            }
+
+            // Coalesce across slot boundary into the unaligned 100-byte tail page.
+            CHECK(com::write_guest(C + 7 * k64K - kPage + 8, val));
+            CHECK(com::write_guest(C + 7 * k64K + 96, val));
+            {
+                const auto ws = flush_dev();
+                CHECK(ws.size() == 1 && ws[0].offset == static_cast<uint32_t>(3 * k64K - kPage) &&
+                      ws[0].bytes == static_cast<uint32_t>(kPage + 100));
+            }
+
+            // Verify mode with 1 marked slot + 1 unmarked direct write: uploads both, flags only the unmarked one.
+            CHECK(com::write_guest(C + 4 * k64K + 8, val));
+            auto* raw_slot2 = static_cast<uint32_t*>(gw::translate(C + 6 * k64K + 16));
+            CHECK(raw_slot2 != nullptr);
+            *raw_slot2 = 0x55AA1122u;
+            gw::set_write_marks_verified(true);
+            {
+                const uint64_t misses0 = gw::verify_misses();
+                const auto ws = flush_dev();
+                CHECK(ws.size() == 2 && ws[0].offset == 0 && ws[0].bytes == static_cast<uint32_t>(kPage) &&
+                      ws[1].offset == static_cast<uint32_t>(2 * k64K) && ws[1].bytes == static_cast<uint32_t>(kPage));
+                CHECK(gw::verify_misses() == misses0 + 1);
+            }
+
+            // Verify mode with 0 marked slots + 1 unmarked direct write: still catches and uploads it.
+            auto* raw_slot1 = static_cast<uint32_t*>(gw::translate(C + 5 * k64K + 32));
+            CHECK(raw_slot1 != nullptr);
+            *raw_slot1 = 0x99887766u;
+            {
+                const uint64_t misses1 = gw::verify_misses();
+                const auto ws = flush_dev();
+                CHECK(ws.size() == 1 && ws[0].offset == static_cast<uint32_t>(k64K) &&
+                      ws[0].bytes == static_cast<uint32_t>(kPage));
+                CHECK(gw::verify_misses() == misses1 + 1);
+            }
+            gw::set_write_marks_verified(false);
+
+            fx.vcall(wbuf, Slot::Release);
+            scene.release_all();
+        }
+        sc::xmem_reset_for_testing();
+        gw::reset_for_testing();
+        xw::set_policy(xw::PlacementPolicy::Arena);
+        playgta6::os::set_write_tracking(true);
+    }
+
+    // Part C: CrossCheck every=2, mode switches (Index -> Full -> Index) after multi-flush skips,
+    // and page-straddling IA relocation.
+    {
+        dg::set_flush_mode(dg::FlushMode::CrossCheck);
+        dg::set_flush_crosscheck_every(2);
+        const uint64_t misses0 = dg::work_total(dg::Work::FlushCrosscheckMisses);
+        Fixture fx;
+        Scene scene(fx);
+        dg::Device* dev = host_device(scene.device);
+        const uint64_t mem = com::guest_alloc(4 * k64K);
+        CHECK(mem != 0);
+        int32_t result = -1;
+        const uint64_t buf = fx.create(scene.device, Slot2::CreatePlacedResourceX,
+                                       {I(mem), I(put(buffer_desc(4 * kPage))), I(0), I(0)},
+                                       dg::IID_ID3D12Resource, &result);
+        CHECK(result == 0);
+        const uint32_t id_buf = object_of<dg::Resource>(buf)->id();
+        const uint64_t ia_straddle = mem + 2 * k64K + kPage - 32;  // straddles two 4 KiB pages
+        uint32_t id_ia = 0;
+        uint64_t off_ia = 0;
+        CHECK(dev->relocate_ia_buffer(ia_straddle, 64, &id_ia, &off_ia) && off_ia == 0);
+
+        auto flush_both = [&](std::vector<Write>* buf_out, std::vector<Write>* ia_out) {
+            gpu::CommandEncoder enc;
+            dev->begin_submission();
+            dev->flush_cpu_buffers(enc);
+            dev->end_submission();
+            *buf_out = decode_writes(enc, id_buf);
+            *ia_out = decode_writes(enc, id_ia);
+        };
+        std::vector<Write> wb, wia;
+        // Index + prime + 4 alternating indexed / crosscheck clean flushes.
+        for (int i = 0; i < 6; ++i) {
+            flush_both(&wb, &wia);
+            CHECK(wb.empty() && wia.empty());
+        }
+        // Switch Index/CrossCheck -> Full after skipped flushes: writes must still be uploaded.
+        const uint32_t one = 1, two = 2;
+        dg::set_flush_mode(dg::FlushMode::Full);
+        CHECK(com::write_guest(mem + 3 * kPage + 8, one));
+        CHECK(com::write_guest(ia_straddle + 40, one));  // second page of straddling IA range
+        flush_both(&wb, &wia);
+        CHECK(wb.size() == 1 && wb[0].offset == static_cast<uint32_t>(3 * kPage));
+        CHECK(wia.size() == 1 && wia[0].offset == 0 && wia[0].bytes == 64);
+
+        // Switch Full -> CrossCheck (every=2), re-prime, skip 3 flushes, then write to first page of straddling IA.
+        dg::set_flush_mode(dg::FlushMode::CrossCheck);
+        for (int i = 0; i < 5; ++i) {
+            flush_both(&wb, &wia);
+            CHECK(wb.empty() && wia.empty());
+        }
+        CHECK(com::write_guest(ia_straddle + 4, two));  // first page of straddling IA range
+        flush_both(&wb, &wia);
+        CHECK(wb.empty() && wia.size() == 1 && wia[0].offset == 0 && wia[0].bytes == 64);
+        CHECK(com::write_guest(mem + kPage + 16, two));
+        flush_both(&wb, &wia);
+        CHECK(wb.size() == 1 && wb[0].offset == static_cast<uint32_t>(kPage) && wia.empty());
+        flush_both(&wb, &wia);
+        CHECK(wb.empty() && wia.empty());
+        CHECK(dg::work_total(dg::Work::FlushCrosscheckMisses) == misses0);
+
+        fx.vcall(buf, Slot::Release);
+        scene.release_all();
+        com::guest_free(mem);
+        dg::set_flush_mode(dg::FlushMode::Index);
+        dg::set_flush_crosscheck_every(1);
+    }
+}
+
+// #2383 (Refs #663): Every skipped ExecuteIndirect call is attributed to a per-reason Work counter
+// in boot reports, and empty AS/MS/CS subobjects in pipeline streams do not misclassify pipelines
+// or trip "amplification shaders".
+void test_execute_indirect_skip_reasons_and_mesh_stream_parsing() {
+    namespace xb = dg::xbox;
+    CHECK(std::string(dg::work_name(dg::Work::IndirectMeshSkipped)) == "indirect_mesh_skipped");
+    CHECK(std::string(dg::work_name(dg::Work::IndirectType105Skipped)) == "indirect_type105_skipped");
+    CHECK(std::string(dg::work_name(dg::Work::IndirectOtherSkipped)) == "indirect_other_skipped");
+
+    Fixture fx;
+    Scene scene(fx);
+    dg::Device* dev = host_device(scene.device);
+    int32_t result = -1;
+
+    // 1. Per-reason ExecuteIndirect skip attribution & exact sum invariant.
+    const uint64_t list = scene.new_list();
+    const uint64_t buf = committed(fx, scene.device, 1, buffer_desc(1024), 0x800);
+    auto make_sig = [&](uint32_t stride, uint32_t count, const uint32_t* words, size_t nwords) {
+        dg::GuestCommandSignatureDesc d{stride, count, put_bytes(words, nwords * sizeof(uint32_t)), 0};
+        return fx.create(scene.device, Slot::CreateCommandSignature, {I(put(d)), I(0)},
+                         dg::IID_ID3D12CommandSignature, &result);
+    };
+    const uint32_t mesh_arg[4] = {dg::CommandSignature::kIndirectArgDispatchMesh, 0, 0, 0};
+    const uint32_t t105_arg[4] = {dg::CommandSignature::kIndirectArgXbox105, 0, 0, 0};
+    const uint32_t draw_arg[4] = {dg::CommandSignature::kIndirectArgDraw, 0, 0, 0};
+    const uint32_t vi_args[8] = {dg::CommandSignature::kIndirectArgVertexBufferView, 0, 0, 0,
+                                 dg::CommandSignature::kIndirectArgDraw, 0, 0, 0};
+    const uint32_t rv_args[8] = {dg::CommandSignature::kIndirectArgCbv, 0, 0, 0,
+                                 dg::CommandSignature::kIndirectArgDraw, 0, 0, 0};
+    const uint64_t mesh_sig = make_sig(12, 1, mesh_arg, 4);
+    const uint64_t t105_sig = make_sig(12, 1, t105_arg, 4);
+    const uint64_t draw_sig = make_sig(16, 1, draw_arg, 4);
+    const uint64_t vi_sig = make_sig(32, 2, vi_args, 8);
+    const uint64_t rv_sig = make_sig(32, 2, rv_args, 8);
+    CHECK(mesh_sig != 0 && t105_sig != 0 && draw_sig != 0 && vi_sig != 0 && rv_sig != 0);
+
+    // Unresolved compute PSO (shader not registered): type-105 must attribute to IndirectType105Skipped.
+    const std::vector<uint8_t> unres_cs{'D', 'X', 'B', 'C', 0x99, 0x77};
+    dg::GuestComputePipelineStateDesc cd{};
+    cd.pRootSignature = scene.rs;
+    cd.CS = {put_bytes(unres_cs.data(), unres_cs.size()), unres_cs.size()};
+    const uint64_t unres_cs_pso = fx.create(scene.device, Slot2::CreateComputePipelineState, {I(put(cd))},
+                                            dg::IID_ID3D12PipelineState, &result);
+    CHECK(result == 0 && unres_cs_pso != 0 && !object_of<dg::PipelineState>(unres_cs_pso)->resolved());
+
+    const uint64_t total0 = dg::work_total(dg::Work::IndirectExecutionsSkipped);
+    const uint64_t mesh0 = dg::work_total(dg::Work::IndirectMeshSkipped);
+    const uint64_t t105_0 = dg::work_total(dg::Work::IndirectType105Skipped);
+    const uint64_t other0 = dg::work_total(dg::Work::IndirectOtherSkipped);
+    const uint64_t vi0 = dg::work_total(dg::Work::IndirectVertexIndexArgsSkipped);
+    const uint64_t rv0 = dg::work_total(dg::Work::IndirectRootViewArgsSkipped);
+
+    CHECK(hr(fx.vcall(list, Slot2::Reset, {I(scene.allocator), I(scene.pso)})) == 0);
+    // Mesh signature with a regular (non-mesh) graphics PSO -> IndirectMeshSkipped.
+    fx.vcall(list, XSlot::ExecuteIndirect, {I(mesh_sig), I(1), I(buf), I(0), I(0), I(0)});
+    // Type-105 signature with no mesh PSO and no compute PSO -> IndirectType105Skipped.
+    fx.vcall(list, XSlot::ExecuteIndirect, {I(t105_sig), I(1), I(buf), I(0), I(0), I(0)});
+    // Type-105 signature with an unresolved compute PSO -> still IndirectType105Skipped (not Other).
+    staged_set_pipeline_state(fx, fx.thread, list, unres_cs_pso);
+    fx.vcall(list, XSlot::ExecuteIndirect, {I(t105_sig), I(1), I(buf), I(0), I(0), I(0)});
+    // Null signature and misaligned offset -> IndirectOtherSkipped.
+    fx.vcall(list, XSlot::ExecuteIndirect, {I(0), I(1), I(buf), I(0), I(0), I(0)});
+    fx.vcall(list, XSlot::ExecuteIndirect, {I(draw_sig), I(1), I(buf), I(2), I(0), I(0)});
+    // Per-command view and root-view signatures -> their respective counters.
+    fx.vcall(list, XSlot::ExecuteIndirect, {I(vi_sig), I(1), I(buf), I(0), I(0), I(0)});
+    fx.vcall(list, XSlot::ExecuteIndirect, {I(rv_sig), I(1), I(buf), I(0), I(0), I(0)});
+    // Zero max_count -> clean no-op (not counted in skipped).
+    fx.vcall(list, XSlot::ExecuteIndirect, {I(draw_sig), I(0), I(buf), I(0), I(0), I(0)});
+    CHECK(hr(fx.vcall(list, Slot2::Close)) == 0);
+
+    const uint64_t d_total = dg::work_total(dg::Work::IndirectExecutionsSkipped) - total0;
+    const uint64_t d_mesh = dg::work_total(dg::Work::IndirectMeshSkipped) - mesh0;
+    const uint64_t d_t105 = dg::work_total(dg::Work::IndirectType105Skipped) - t105_0;
+    const uint64_t d_other = dg::work_total(dg::Work::IndirectOtherSkipped) - other0;
+    const uint64_t d_vi = dg::work_total(dg::Work::IndirectVertexIndexArgsSkipped) - vi0;
+    const uint64_t d_rv = dg::work_total(dg::Work::IndirectRootViewArgsSkipped) - rv0;
+    CHECK(d_mesh == 1 && d_t105 == 2 && d_other == 2 && d_vi == 1 && d_rv == 1);
+    CHECK(d_total == 7 && d_total == d_mesh + d_t105 + d_other + d_vi + d_rv);
+    CHECK(counter(dev, xb::Counter::IndirectMeshSkipped) == 1);
+    CHECK(counter(dev, xb::Counter::IndirectType105Skipped) == 2);
+    CHECK(counter(dev, xb::Counter::IndirectSkipped) == 2);
+    CHECK(counter(dev, xb::Counter::IndirectVertexIndexArgsSkipped) == 1);
+    CHECK(counter(dev, xb::Counter::IndirectRootViewArgsSkipped) == 1);
+    CHECK(counter(dev, xb::Counter::IndirectZeroCount) == 1);
+
+    // 2. Pipeline stream parsing: empty AS subobject (D3DX12_MESH_SHADER_PIPELINE_STATE_DESC style)
+    // must NOT set amplification=true, while a populated AS subobject still does.
+    auto stream_desc = [&](const std::vector<uint8_t>& b) {
+        return put(xb::GuestPipelineStateStreamDesc{b.size(), put_bytes(b.data(), b.size())});
+    };
+    const std::vector<uint8_t> ms_bytes{'D', 'X', 'B', 'C', 0x4D, 0x53};
+    const std::vector<uint8_t> as_bytes{'D', 'X', 'B', 'C', 0x41, 0x53};
+    const dg::GuestShaderBytecode empty_bc{0, 0};
+    const dg::GuestShaderBytecode ms_bc{put_bytes(ms_bytes.data(), ms_bytes.size()), ms_bytes.size()};
+    const dg::GuestShaderBytecode as_bc{put_bytes(as_bytes.data(), as_bytes.size()), as_bytes.size()};
+
+    xb::StreamPipeline parsed{};
+    std::string error;
+
+    // 2a. Empty AS + populated MS -> Mesh without amplification.
+    StreamBuilder mesh_empty_as;
+    mesh_empty_as.add<uint64_t>(0, 8, scene.rs);
+    mesh_empty_as.add(23, 8, empty_bc);
+    mesh_empty_as.add(24, 8, ms_bc);
+    mesh_empty_as.finish();
+    CHECK(xb::parse_pipeline_stream(mesh_empty_as.bytes.data(), mesh_empty_as.bytes.size(), &parsed, &error));
+    CHECK(parsed.kind == xb::StreamPipelineKind::Mesh && !parsed.amplification &&
+          parsed.mesh.pShaderBytecode == ms_bc.pShaderBytecode && parsed.mesh.BytecodeLength == ms_bc.BytecodeLength);
+    const uint64_t mpso_no_as = fx.create(scene.device, XSlot::CreatePsoStream,
+                                          {I(stream_desc(mesh_empty_as.bytes))}, dg::IID_ID3D12PipelineState, &result);
+    CHECK(result == 0 && mpso_no_as != 0);
+    CHECK(object_of<dg::PipelineState>(mpso_no_as)->unsupported_reason() != "amplification shaders");
+
+    // 2b. Populated AS + populated MS -> Mesh with amplification=true (still placeholder "amplification shaders").
+    StreamBuilder mesh_with_as;
+    mesh_with_as.add<uint64_t>(0, 8, scene.rs);
+    mesh_with_as.add(23, 8, as_bc);
+    mesh_with_as.add(24, 8, ms_bc);
+    mesh_with_as.finish();
+    CHECK(xb::parse_pipeline_stream(mesh_with_as.bytes.data(), mesh_with_as.bytes.size(), &parsed, &error));
+    CHECK(parsed.kind == xb::StreamPipelineKind::Mesh && parsed.amplification);
+    const uint64_t mpso_as = fx.create(scene.device, XSlot::CreatePsoStream, {I(stream_desc(mesh_with_as.bytes))},
+                                       dg::IID_ID3D12PipelineState, &result);
+    CHECK(result == 0 && mpso_as != 0);
+    CHECK(object_of<dg::PipelineState>(mpso_as)->unsupported_reason() == "amplification shaders");
+
+    // 2c. Unified graphics stream with VS plus empty AS, MS, and CS subobjects -> Graphics, !amplification.
+    StreamBuilder unified_gfx;
+    unified_gfx.add<uint64_t>(0, 8, scene.rs);
+    unified_gfx.add(1, 8, dg::GuestShaderBytecode{put_bytes(scene.vs_bytes.data(), scene.vs_bytes.size()),
+                                                  scene.vs_bytes.size()});
+    unified_gfx.add(6, 8, empty_bc);
+    unified_gfx.add(23, 8, empty_bc);
+    unified_gfx.add(24, 8, empty_bc);
+    unified_gfx.finish();
+    CHECK(xb::parse_pipeline_stream(unified_gfx.bytes.data(), unified_gfx.bytes.size(), &parsed, &error));
+    CHECK(parsed.kind == xb::StreamPipelineKind::Graphics && !parsed.amplification);
+
+    scene.release_all({list, buf, mesh_sig, t105_sig, draw_sig, vi_sig, rv_sig, unres_cs_pso, mpso_no_as, mpso_as});
+}
+
 int main() {
     // The flush of CPU-visible buffers uses the arena's write tracking where it exists (the boot
     // harness turns it on); exercise that path here too.
@@ -9800,9 +10833,11 @@ int main() {
     test_shared_view_write_tracking_flush();
     test_native_flush_page_index();
     test_native_flush_edge_cases();
+    test_flush_shadow_dirty_indices_and_ia_index();
     test_export_registration();
     test_create_device();
     test_queue_allocator_fence();
+    test_device_stats_never_blocks_on_submit_lock();
     test_descriptor_heaps();
     test_root_signatures_and_blobs();
     test_queries_and_footprints();
@@ -9816,6 +10851,7 @@ int main() {
     test_a8_upload_widened();
     test_pooled_a8_zero_fill_uses_host_format();
     test_pooled_texture_gpu_clear();
+    test_address_texture_create_goes_with_next_submission();
     test_gpu_va_watch_hooks();
     test_srgb_sibling_view_formats();
     test_bc_upload_needs_feature();
@@ -9841,6 +10877,7 @@ int main() {
     test_tables_from_descriptor_memory();
     test_xbox_pipeline_dump();
     test_xbox_device_queue_and_list_slots();
+    test_query_packets();
     test_xmem_window_alias_wiring();
     test_xbox_compute_pipeline_dump_and_pack_resolve();
     test_slot70_71_address_texture_view_registry();
@@ -9850,6 +10887,7 @@ int main() {
     test_g49c_slot70_address_texture_draw();
     test_g49c_raw_tsharp_descriptor_memory_draw();
     test_texture_cap_reallocates_host_texture();
+    test_texture_host_realloc_orders_with_other_submissions();
     test_g51_slot70_unaligned_buffer_views();
     test_g51_slot70_address_only_buffer_view();
     test_g53_compute_meta_tail_28_digest_join();
@@ -9857,6 +10895,9 @@ int main() {
     test_g55_root_sig_layout_caps();
     test_g58_relocate_ia_vb_ib();
     test_storage_relocation_reuse_waits_for_presents();
+    test_storage_relocation_upload_goes_with_next_submission();
+    test_storage_relocation_keeps_large_frame_working_set();
+    test_storage_relocation_evicted_chunks_are_released();
     test_g84_readback_ring_hardening();
     test_g84_xbox_3d_methods_hardening();
     test_g79_copy_texture_region_3d_array_cube_and_bc_miptail();
@@ -9868,6 +10909,7 @@ int main() {
     test_xbox_wait_frame_event_no_2fps_stall();
     test_xbox_presentx_color_space_and_planes();
     test_xbox_presentx_base_plane_opaque_alpha();
+    test_execute_indirect_skip_reasons_and_mesh_stream_parsing();
     if (g_failures != 0) {
         std::fprintf(stderr, "test_d3d12_xs_exports: %d failure(s)\n", g_failures);
         return 1;

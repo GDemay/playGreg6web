@@ -266,7 +266,7 @@ Logic: `tools/repo_update.py` (tests: `tests/test_repo_update.py`).
 - **Guest fault.** The window stays open on the last frame with the title `GUEST FAULT ...`; the console prints the
   `tools/fault_report.py` output right away. Close the window to exit (the report is then finalised as usual).
 
-Other options: `-InputScript none|start-screen|menu-flow|menu-flow-2|menu-flow-3|menu-flow-4|menu-to-ingame`
+Other options: `-InputScript none|start-screen|menu-flow|menu-flow-2|menu-flow-3|menu-flow-4|menu-to-ingame|menu-to-ingame-setup`
 (scripted setup input instead of waiting for you; default `none`), `-MaxMs` (default 2 h; closes the window
 when reached), `-NoBuild`, `-TrustBuild`, `-DryRun`, `-BuildDir`. The report lands in `<build-dir>/runs/<name>/`
 (`boot-report.json`: presents, `audio_out` counters). Stop with Ctrl+C or by closing the window.
@@ -298,6 +298,22 @@ target of the 12th render pass of the frame), `last`, `<texture id>`, `depth:<id
 reverse-Z or tight depth), `@layer=2`, `@mip=1`. Offline: `pg6_native_exec --trace f.pg6trace --show-target pass:5
 --digest-at 30` runs headless and the digest / non-black counts it prints are those of the shown target (the headless swapchain).
 Details: `docs/NATIVE_EXECUTOR_DESIGN.md`, "Present any target".
+
+Headless, all targets at once: `--dump-targets-at 2450,2500` (with `--live-executor` or `--window`, also
+`pg6_native_exec`) writes every render target of those presents (each colour attachment and the depth of every pass)
+and every storage texture a dispatch wrote as PNGs into `<screenshot dir>/targets/present-N/` (`--dump-targets-dir D`).
+`index.txt` there lists each pass with the draws / dispatches that ran and were skipped (pipeline failed / pending, usage
+scope) up to the next pass, and per target `BLACK` / `FLAT` / `ok`, its max and mean: the first `BLACK` stage is where
+to look. PNGs are scaled by the target's own max, so dim HDR targets stay visible.
+
+## One boot at a time: the machine-wide boot lock
+
+`tools/run_native_boot.py` (and so `play_local.ps1` and the `update_prebuilt.ps1` smoke gate) takes a lock file,
+`%LOCALAPPDATA%\playgta6oot.lock` (PID, start time, run name), around the game launch only (not the build), so several agents
+or terminals on one PC do not skew each other's timings or trip watchdogs. A second boot prints who holds the lock and waits
+(`--boot-lock-timeout-min`, default 60, then it errors). A lock whose PID is dead (crash, kill) is detected and broken; it is
+released on exit. The wait is recorded in `boot-report.json` as `boot_lock.waited_s`. For intentional parallel runs pass
+`--no-boot-lock` or set `PG6_NO_BOOT_LOCK=1`. Note that an interactive `--play` session holds the lock while the window is open.
 
 ## Native boot: fast, safe repeat builds
 

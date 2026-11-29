@@ -28,7 +28,8 @@
 //   --skip-shader-file <path>  same, one `<hash> [reason] [issue]` per line; the repo list runtime/gpu/native_exec/shader_quarantine.txt is loaded too when present (--no-quarantine-list skips it)
 //   --profile-guest[=hz] opt-in sampling profiler (Windows, default 1000 Hz): suspends each guest thread, maps the host RIP and stack to
 //                        lifted functions (sub_<guest VA>) / runtime / OS and writes `guest_profile` (flat + inclusive top-N per thread)
-//                        into the boot report plus <report>.guest-profile.collapsed.txt (flamegraph.pl input)
+//                        into the boot report plus <report>.guest-profile.collapsed.txt (flamegraph.pl input); with
+//                        --live-executor / --window the executor's pump thread is sampled too (thread_id 4294901761)
 //   --no-present-pacing  presents do not wait for the 60 Hz vblank (benchmarks; gpu/present_pacing.h)
 //   --flush-full         CPU-visible buffer flush compares every buffer / uniform range at every
 //                        submission (the pre-#1963 behaviour; A/B runs)
@@ -72,10 +73,15 @@
 //   --live-digest <file>  (with --window, tools/live_vs_replay.py) per-frame replay digests of the live executor
 //   --screenshot-at N[,N...]  with --window: save those present indices (0-based) as PNG; F12 saves the current frame
 //                to %LOCALAPPDATA%\playgta6\screenshots
+//   --dump-targets-at N[,N...] [--dump-targets-dir D]  (with --window / --live-executor) at those presents write every render
+//                target and dispatch-written storage texture of the frame as PNG + index.txt (value stats, draws run / skipped
+//                per pass) into D/present-N (default <screenshot dir>/targets; gpu/native_exec/target_dump_model.h)
 //   --present-mode auto|fifo|mailbox|immediate / --max-fps N (0 = off)  with --window: surface present mode, host-side cap
 //   --overlay            (with --window) start with the on-screen stats overlay on (F3 toggles it, rebindable [hotkeys] overlay; gpu/native_exec/overlay_model.h)
 //   --show-target <selector>  (with --window) present a render target / texture instead of the swapchain image (read-only; Ctrl+F7 mip, Ctrl+F8 layer, Ctrl+F9/F10 target, rebindable in keymap.ini [hotkeys]; gpu/native_exec/show_target_model.h)
 //   --window-script <script>  (with --window) timed resize / minimize / restore / fullscreen / probe actions (gpu/native_exec/window_script.h)
+//   --no-fragment-binding-shift  (with --window / --live-executor) keep the fragment @group(0) numbering of a
+//                        pack translated before #1868 instead of renumbering those stages from @binding(128)
 //   --live-executor [--window-size WxH]  the same live path as --window (LivePump + native executor, the guest's GPU stream,
 //                        --live-digest / --screenshot-at / --gpu-validation / gpu_time / --gpu-capture / --host-input), but
 //                        presenting into the executor's offscreen swapchain texture (same format, size and blit): no window.
@@ -104,6 +110,7 @@
 #include <chrono>
 #include <cinttypes>
 #include <csignal>
+#include "guest/fault_gate.h"
 #include <exception>
 #include <cstdint>
 #include <cstdio>
@@ -136,6 +143,7 @@
 #include "guest/guest_callbacks.h"
 #include "guest/host_input.h"
 #include "guest/host_probe.h"
+#include "guest/hw_watch.h"
 #include "guest/input_record.h"
 #include "gpu/native_exec/pipe_budget_model.h"
 #include "gpu/native_exec/present_model.h"
@@ -189,6 +197,7 @@
 #include "guest/minidump_writer.h"
 #ifdef _WIN32
 #include "guest/exit_backstop.h"
+#include "guest/terminate_hook.h"
 #endif
 #else
 #include <execinfo.h>
@@ -291,8 +300,14 @@ struct Options {
     bool no_async_pipelines = false;    // --no-async-pipelines: live executor creates pipelines synchronously
     std::string shader_pack;        // --shader-pack: WGPK whose keys resolve pipeline stages
     bool gpu_validation = false;    // --gpu-validation: strict Dawn validation in the live executor
+    int64_t submit_budget_ms = -1;  // --submit-budget-ms N: per-submit GPU time budget (ExecutorOptions::submit_budget_ns; 0 off, -1 default)
+    bool split_passes = false;      // --split-passes / --no-split-passes: one command buffer per pass (ExecutorOptions::split_passes, off by default)
+    bool usage_snapshots = false;   // --usage-snapshots / --no-usage-snapshots: usage-scope snapshots (ExecutorOptions::usage_snapshots, off by default)
     bool gpu_error_scopes = false;  // --gpu-error-scopes: attribute device errors (phase, present, shader hashes) in the report
     bool live_executor = false;     // --live-executor: --window's live path into the offscreen swapchain (no window)
+    // --no-fragment-binding-shift: keep a pre-#1868 pack's fragment @group(0) numbering (see
+    // gpu::shift_legacy_fragment_bindings); by default the live executor renumbers those stages.
+    bool fragment_binding_shift = true;
     bool window = false;            // --window: live GPU stream to the native executor (PLAYGTA6_NATIVE_EXECUTOR builds)
     std::string show_target;        // --show-target <selector>
     playgta6::gpu::native_exec::ShaderQuarantine quarantine;  // --skip-shader / --skip-shader-file / repo list
@@ -303,6 +318,8 @@ struct Options {
     playgta6::gpu::native_exec::PresentChoice present_mode = playgta6::gpu::native_exec::PresentChoice::Auto;  // --present-mode
     uint32_t max_fps = 0;           // --max-fps: host-side present cap (0 = off)
     std::vector<uint64_t> screenshot_at;  // --screenshot-at: present indices saved as PNG (F12 always works)
+    std::vector<uint64_t> dump_targets_at;  // --dump-targets-at: presents whose render / storage targets are dumped
+    std::string dump_targets_dir;   // --dump-targets-dir
     bool host_input = false;        // --host-input: real XInput pad + keyboard (guest/host_input.h)
     std::string keymap_file;        // --keymap: key/mouse rebinding file for --host-input (guest/keymap.h)
     std::string record_input;       // --record-input: write the real --host-input readings (guest/input_record.h)
@@ -318,7 +335,11 @@ struct Options {
     std::string record_indirect_targets;  // --record-indirect-targets <file>
     bool dump_on_fault = false;  // --dump-on-fault: also write a minidump on a guest fault
     bool fault_record = true;    // --no-fault-record: no fault_record / entry ring (benchmarks)
+    std::vector<std::string> probe_specs;  // --probe SPEC (repeatable), --probe-file FILE (one spec per line)
+    std::string probe_out;                 // --probe-out FILE (default <report>.probe.jsonl)
     std::vector<playgta6::guest::WatchRange> watch;  // --watch-guest-va <addr>[:len] (repeatable)
+    std::vector<playgta6::guest::HwWatchSpec> hw_watch;  // --hw-watch [name=]ADDR[,OFF...][:LEN] (up to 4)
+    std::string hw_watch_out;                             // --hw-watch-out FILE (default <report>.hwwatch.jsonl)
     bool present_honor_interval = false;  // --present-interval honor|min1 (default min1)
     bool test_stall = false;  // --test-stall: test seam, the boot thread hangs once the boot is active
     bool test_stall_report = false;  // --test-stall-report: also hang the report path (exit backstop, 2 s)
@@ -329,6 +350,15 @@ Options g_options;
 std::string g_minidump_path;  // set once a fault minidump was written (recorded in fault_record)
 std::string g_guest_profile_json;  // --profile-guest: set by finish_profile, injected into the boot report
 std::atomic<bool> g_finishing{false};
+guest::FaultGate g_report_gate;  // who owns the final report (fault, stop or normal end)
+// Claims the report: true for the first caller. Another thread parks (the owner writes the report
+// and ends the process; the exit backstop covers an owner that hangs); the owner itself (a fault
+// inside its own report path) gets false and must end the process without reporting again.
+bool claim_report() {
+    if (g_finishing.exchange(true)) return false;
+    g_report_gate.try_claim();
+    return true;
+}
 int g_result = 0;
 
 void usage() {
@@ -337,14 +367,14 @@ void usage() {
                  "                     [--cmdline <text>] [--survey] [--max-calls N] [--max-ms N]\n"
                  "                     [--watchdog-ms N] [--stack BYTES] [--host-stack-mb N]\n"
                  "                     [--report <file>] [--summary <file>] [--no-tls-callbacks]\n"
-                 "                     [--no-entry] [--quiet] [--no-fault-record] [--dump-on-fault] [--watch-guest-va <addr>[:len]] [--record-indirect-targets <file>] [--no-present-pacing] [--no-xmem-shared-pages] [--flush-full|--flush-crosscheck [n]]\n"
+                 "                     [--no-entry] [--quiet] [--no-fault-record] [--dump-on-fault] [--watch-guest-va <addr>[:len]] [--probe ADDR[:name][:args=N][:ret][:mem=REG+OFF,LEN][:when=REG+OFF,MIN][:caller=ADDR]] [--probe-file FILE] [--probe-out FILE] [--hw-watch [name=]ADDR[,OFF...][:LEN]] [--hw-watch-out FILE] [--record-indirect-targets <file>] [--no-present-pacing] [--no-xmem-shared-pages] [--flush-full|--flush-crosscheck [n]]\n"
                  "                     [--gpu-capture <file> [--gpu-capture-frames N] [--gpu-capture-payloads]\n"
                  "                      [--gpu-capture-start-ms N | --gpu-capture-start-at-script]]\n"
                  "                     [--native-pipelines] [--fence-lag] [--eager-gpu-objects]\n"
                  "                     [--dump-pipelines <dir outside the repo, or under work/>]\n"
                  "                     [--pipeline-warm-list <file|off>]\n"
                  "                     [--dawn-cache <dir|off>] [--dawn-cache-max-mb N] [--no-async-pipelines]\n"
-                 "                     [--pipeline-wait-ms N|inf] [--pipeline-wait-fullscreen-ms N|inf]\n"
+                 "                     [--pipeline-wait-ms N|inf] [--pipeline-wait-fullscreen-ms N|inf] [--submit-budget-ms N]\n"
                  "                     [--shader-pack <file.wgsl.pack>] [--input-script <file>] [--host-input]\n"
                  "                     [--record-input <file>] [--keymap <file>]\n"
                  "                     [--wgpu-features <mask>] [--audio-dump <file.wav>] [--audio-out]\n"
@@ -387,6 +417,49 @@ bool parse(int argc, char** argv, Options& o) {
             playgta6::guest::WatchRange r;
             if (!playgta6::guest::parse_watch_spec(argv[++i], &r)) return false;
             o.watch.push_back(r);
+        } else if (a == "--probe" && i + 1 < argc) {
+            playgta6::guest::ProbeSpec ps;
+            std::string perr;
+            if (!playgta6::guest::parse_probe_spec(argv[++i], &ps, &perr)) {
+                std::fprintf(stderr, "--probe %s: %s\n", argv[i], perr.c_str());
+                return false;
+            }
+            o.probe_specs.push_back(argv[i]);
+        } else if (a == "--probe-file" && i + 1 < argc) {
+            std::ifstream pf(argv[++i]);
+            if (!pf) {
+                std::fprintf(stderr, "--probe-file: cannot open %s\n", argv[i]);
+                return false;
+            }
+            std::string line;
+            while (std::getline(pf, line)) {
+                const size_t hash = line.find('#');
+                if (hash != std::string::npos) line.resize(hash);
+                while (!line.empty() && (line.back() == ' ' || line.back() == '\t' || line.back() == '\r')) line.pop_back();
+                const size_t b0 = line.find_first_not_of(" \t");
+                if (b0 == std::string::npos) continue;
+                line = line.substr(b0);
+                playgta6::guest::ProbeSpec ps;
+                std::string perr;
+                if (!playgta6::guest::parse_probe_spec(line, &ps, &perr)) {
+                    std::fprintf(stderr, "--probe-file %s: '%s': %s\n", argv[i], line.c_str(), perr.c_str());
+                    return false;
+                }
+                o.probe_specs.push_back(line);
+            }
+        } else if (a == "--probe-out" && i + 1 < argc) {
+            o.probe_out = argv[++i];
+        } else if (a == "--hw-watch" && i + 1 < argc) {
+            playgta6::guest::HwWatchSpec hs;
+            std::string herr;
+            if (!playgta6::guest::parse_hw_watch_spec(argv[++i], &hs, &herr) ||
+                o.hw_watch.size() >= playgta6::guest::kHwWatchSlots) {
+                std::fprintf(stderr, "--hw-watch '%s': %s\n", argv[i], herr.empty() ? "at most 4 slots" : herr.c_str());
+                return false;
+            }
+            o.hw_watch.push_back(hs);
+        } else if (a == "--hw-watch-out" && i + 1 < argc) {
+            o.hw_watch_out = argv[++i];
         } else if (a == "--present-interval" && i + 1 < argc) {
             const std::string v = argv[++i];
             if (v != "honor" && v != "min1") return false;
@@ -427,10 +500,25 @@ bool parse(int argc, char** argv, Options& o) {
             o.window = true;
         } else if (a == "--live-executor") {
             o.live_executor = true;
+        } else if (a == "--no-fragment-binding-shift") {
+            o.fragment_binding_shift = false;
         } else if (a == "--gpu-validation") {
             o.gpu_validation = true;
         } else if (a == "--gpu-error-scopes") {
             o.gpu_error_scopes = true;
+        } else if (a == "--submit-budget-ms" && i + 1 < argc) {
+            char* end = nullptr;
+            const long long v = std::strtoll(argv[++i], &end, 10);
+            if (!end || *end || v < 0) return false;
+            o.submit_budget_ms = v;
+        } else if (a == "--split-passes") {
+            o.split_passes = true;
+        } else if (a == "--no-split-passes") {
+            o.split_passes = false;
+        } else if (a == "--usage-snapshots") {
+            o.usage_snapshots = true;
+        } else if (a == "--no-usage-snapshots") {
+            o.usage_snapshots = false;
         } else if (a == "--no-async-pipelines") {
             o.no_async_pipelines = true;
         } else if (a == "--pipeline-wait-ms" && i + 1 < argc) {
@@ -447,6 +535,14 @@ bool parse(int argc, char** argv, Options& o) {
                 std::fprintf(stderr, "%s\n", err.c_str());
                 return false;
             }
+        } else if (a == "--dump-targets-at" && i + 1 < argc) {
+            std::string err;
+            if (!playgta6::gpu::native_exec::parse_screenshot_at(argv[++i], &o.dump_targets_at, &err)) {
+                std::fprintf(stderr, "--dump-targets-at: %s\n", err.c_str());
+                return false;
+            }
+        } else if (a == "--dump-targets-dir" && i + 1 < argc) {
+            o.dump_targets_dir = argv[++i];
         } else if (a == "--test-stall") {
             o.test_stall = true;
         } else if (a == "--test-stall-report") {  // implies --test-stall
@@ -767,6 +863,19 @@ void profile_thread_started(uint32_t thread_id) {
     if (g_options.test_stall) {  // tests/test_boot_watchdog_e2e.cpp: a stalled run for the watchdog path
         for (;;) std::this_thread::sleep_for(std::chrono::hours(1));
     }
+    HANDLE h = nullptr;
+    if (DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &h,
+                        THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION, FALSE, 0)) {
+        std::lock_guard<std::mutex> lock(g_profile_mutex);
+        g_profile_threads.push_back({thread_id, h});
+    }
+}
+
+// --profile / --profile-guest also sample one host thread that runs no guest code: the live executor's pump
+// (packet translation, Dawn encoding and submits, read-back waits), reported as thread kProfilePumpThreadId.
+constexpr uint32_t kProfilePumpThreadId = 0xFFFF0001u;
+void profile_host_thread_started(uint32_t thread_id) {
+    if (g_options.profile.empty() && !g_options.profile_guest) return;
     HANDLE h = nullptr;
     if (DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &h,
                         THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION, FALSE, 0)) {
@@ -1144,6 +1253,8 @@ void finish_profile() {
     std::fprintf(stderr, "[harness] thread profile written to %s\n", g_options.profile.c_str());
 }
 #else
+constexpr uint32_t kProfilePumpThreadId = 0xFFFF0001u;
+void profile_host_thread_started(uint32_t) {}
 void profile_thread_started(uint32_t) {}
 void start_profile() {}
 void finish_profile() {}
@@ -1156,11 +1267,12 @@ std::string g_audio_out_error;
 #ifdef PLAYGTA6_NATIVE_EXECUTOR
 namespace ne = playgta6::gpu::native_exec;
 ne::LivePump<ne::NativeExecutor> g_live;
-bool g_live_started = false;
+std::atomic<bool> g_live_started{false};  // also read by the prewarm thread
 std::atomic<bool> g_window_focused{true};
 std::atomic<playgta6::guest::host_input::HostInputSource*> g_host_source{nullptr};
 std::mutex g_live_final_mutex;
 std::string g_live_final_stats = "null";  // the executor's stats_json, captured when the pump stops
+std::string g_live_fatal;  // non-empty: the executor stopped on an unrecoverable fault (under g_live_final_mutex)
 std::atomic<bool> g_live_deadline_active{false};
 std::atomic<bool> g_live_stats_active{false};  // the 5 s [live] fps line thread  // the --max-ms watcher thread of a live run
 std::atomic<bool> g_guest_faulted{false};  // set before the window is held open on a fault
@@ -1274,6 +1386,8 @@ bool start_live_window() {
     options.overlay = g_options.overlay;
     options.max_fps = g_options.max_fps;
     options.screenshot_at = g_options.screenshot_at;
+    options.dump_targets_at = g_options.dump_targets_at;
+    options.dump_targets_dir = g_options.dump_targets_dir;
     // Persistent Dawn blob cache per title / Dawn build / adapter (repeat runs skip the DXC and driver
     // compiles), and pipelines compiled on Dawn's worker threads while the pump keeps consuming packets.
     if (g_options.dawn_cache != "off") {
@@ -1286,6 +1400,9 @@ bool start_live_window() {
     options.pipeline_wait_fullscreen_ns = g_options.pipeline_wait_fullscreen_ns;
     options.gpu_validation = g_options.gpu_validation;
     options.gpu_error_scopes = g_options.gpu_error_scopes;
+    options.split_passes = g_options.split_passes;
+    if (g_options.submit_budget_ms >= 0) options.submit_budget_ns = static_cast<uint64_t>(g_options.submit_budget_ms) * 1000000ull;
+    options.usage_snapshots = g_options.usage_snapshots;
     options.frame_digest_path = g_options.live_digest;
     options.gpu_time_split = g_options.gpu_time_split;
     options.window_script = g_options.window_script;
@@ -1295,10 +1412,15 @@ bool start_live_window() {
     g_live.set_finish_hook([](ne::NativeExecutor& exec) {
         std::lock_guard<std::mutex> lock(g_live_final_mutex);
         g_live_final_stats = exec.stats_json();
+        if (exec.faulted()) {
+            const std::string lost = exec.stats().device_lost_message;
+            g_live_fatal = "GPU device lost and not recoverable" + (lost.empty() ? std::string() : " (" + lost + ")");
+        }
     });
     std::string error;
     const bool ok = g_live.start(
         [options](std::string* err) -> std::unique_ptr<ne::NativeExecutor> {
+            profile_host_thread_started(kProfilePumpThreadId);  // the factory runs on the pump thread
             ne::NativeExecutor::CreateStatus status;
             auto exec = ne::NativeExecutor::create(options, &status, err);
             if (exec) {
@@ -1319,6 +1441,18 @@ bool start_live_window() {
             return exec;
         },
         [] {
+            // poll() is false for a closed window and for an executor that cannot continue (a device loss
+            // it could not recover from): the latter is a fault, not a clean stop_requested bound.
+            std::string fatal;
+            {
+                std::lock_guard<std::mutex> lock(g_live_final_mutex);
+                fatal = g_live_fatal;
+            }
+            if (!fatal.empty()) {
+                std::fprintf(stderr, "[harness] native executor fatal: %s: stopping the boot\n", fatal.c_str());
+                guest::request_boot_stop_fault("gpu_device_lost", fatal);
+                return;
+            }
             std::fprintf(stderr, "[harness] window closed: stopping the boot\n");
             guest::request_boot_stop();
         },
@@ -1333,11 +1467,21 @@ bool start_live_window() {
     // textures over 64 KiB are pooled too. Not with a GPU capture, whose replays may run in a browser
     // worker that does not have the packet.
     playgta6::gpu::set_gpu_texture_clear(g_options.gpu_capture.empty());
+    // Likewise CopyTexture: texture-to-texture copies the blit / storage routes cannot serve.
+    playgta6::gpu::set_gpu_texture_copy(g_options.gpu_capture.empty());
+    playgta6::gpu::set_gpu_texture_copy_transcode(g_options.gpu_capture.empty());  // native executor only
+    // Likewise query heaps: occlusion / timestamp queries run on the executor's query sets.
+    playgta6::gpu::set_gpu_queries(g_options.gpu_capture.empty());
     // frame_breakdown: the executor's busy time and the packet bytes, sampled at every present.
-    guest::set_frame_counter_source([](uint64_t* executor_ns, uint64_t* submitted_bytes) {
+    guest::set_frame_counter_source([](guest::FrameCounters* out) {
         const ne::LivePumpStats st = g_live.stats();
-        *executor_ns = st.execute_ns;
-        *submitted_bytes = st.submitted_bytes;
+        out->executor_ns = st.execute_ns;
+        out->submitted_bytes = st.submitted_bytes;
+        const ne::ExecutorTimeSplit split = ne::executor_time_split();
+        out->executor_encode_ns = split.encode_ns;
+        out->executor_bind_groups_ns = split.bind_groups_ns;
+        out->executor_textures_ns = split.textures_ns;
+        out->executor_events_ns = split.events_ns;
     });
     // Every 5 s: where the frame time goes (so a run below 60 fps names its cap): presents/s, the share of
     // wall time the guest's submit() was blocked behind a full executor queue, and the share it slept in
@@ -1565,13 +1709,15 @@ void arm_exit_backstop(int code) { g_backstop_code.store(code); }
 // Reports a host fault once and terminates; later/concurrent faults just terminate.
 [[noreturn]] void host_fault(const char* kind, uint64_t address, uint64_t pc, int code) {
     arm_exit_backstop(code);
-    if (!g_finishing.exchange(true)) {
+    if (claim_report()) {
         if (guest::report_host_fault(kind, address, pc)) {
             write_outputs(true);
         } else {
             std::fprintf(stderr, "[harness] host fault %s at 0x%" PRIx64 " (pc 0x%" PRIx64 ") outside a boot\n",
                          kind, address, pc);
         }
+    } else if (!g_report_gate.owned_by_me()) {
+        guest::FaultGate::park_forever();  // the owner is writing the report and ends the process
     }
     terminate_now(code);
 }
@@ -1584,13 +1730,19 @@ void arm_exit_backstop(int code) { g_backstop_code.store(code); }
 }
 
 void abort_signal_report(int) {
+    // The CRT resets the handler to default before calling it: put it back so a second aborting
+    // thread is reported (parks behind the owner) instead of fast-failing with 0xC0000409.
+    std::signal(SIGABRT, &abort_signal_report);
     host_fault("host_abort", 0, 0, kExitHostFault);
 }
 
 // BootConfig::off_thread_fault: the boot already recorded the fault of a non-boot guest thread.
 void off_thread_fault() {
-    if (!g_finishing.exchange(true)) {
+    arm_exit_backstop(static_cast<int>(guest::BootStatus::Fault));
+    if (claim_report()) {
         write_outputs(true);
+    } else if (!g_report_gate.owned_by_me()) {
+        guest::FaultGate::park_forever();  // the owner is reporting and ends the process
     }
     terminate_now(static_cast<int>(guest::BootStatus::Fault));
 }
@@ -1831,6 +1983,10 @@ void run_boot_thread() {
     cfg.log_progress = !g_options.quiet;
     cfg.fault_record = g_options.fault_record;
     cfg.watch_guest_va = g_options.watch;
+    cfg.probe_specs = g_options.probe_specs;
+    cfg.probe_out = g_options.probe_specs.empty() ? std::string()
+                    : !g_options.probe_out.empty() ? g_options.probe_out
+                                                   : (g_options.report.empty() ? std::string("probe") : g_options.report) + ".probe.jsonl";
     cfg.record_indirect_targets = g_options.record_indirect_targets;
     cfg.capture_host_stack = &capture_host_stack;
     cfg.import_trace_limit = g_options.import_trace.empty() ? 0 : g_options.import_trace_limit;
@@ -1842,7 +1998,28 @@ void run_boot_thread() {
     playgta6::os::gdk::provider::parse_user_age_group(g_options.user_age_group, &cfg.user_age_group);
     cfg.off_thread_fault = &off_thread_fault;
     cfg.guest_thread_started = &profile_thread_started;
+    if (!g_options.hw_watch.empty()) {
+        const std::string out = !g_options.hw_watch_out.empty() ? g_options.hw_watch_out
+                                : (g_options.report.empty() ? std::string("hwwatch") : g_options.report) + ".hwwatch.jsonl";
+        const bool started = guest::start_hw_watch(
+            g_options.hw_watch, out,
+            // Identity-mapped guest memory: a checked host read (heap pages the arena's protection
+            // check refuses, e.g. physical views, still resolve), never a fault.
+            [](uint64_t va, void* dst, size_t len) {
+#ifdef _WIN32
+                SIZE_T got = 0;
+                return ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<LPCVOID>(va), dst, len, &got) != 0 &&
+                       got == len;
+#else
+                return os::win32::get_vmem_arena()->read(va, dst, len);
+#endif
+            },
+            [] { return guest::boot_elapsed_ms(); });
+        std::fprintf(stderr, "[harness] --hw-watch: %zu slot(s) -> %s%s\n", g_options.hw_watch.size(), out.c_str(),
+                     started ? "" : " (not started)");
+    }
     const guest::BootResult result = guest::run_boot(cfg);
+    guest::stop_hw_watch();
 #ifdef PLAYGTA6_NATIVE_EXECUTOR
     hold_window_on_fault(result.status == guest::BootStatus::Fault, result.summary);
     stop_live_window();
@@ -1960,8 +2137,19 @@ int main(int argc, char** argv) {
 #ifdef _WIN32
     install_host_fault_handlers();
 #endif
+#ifdef _WIN32
+    guest::terminate_hook::install(&terminate_handler_report);  // every thread, not just this one
+#else
     std::set_terminate(&terminate_handler_report);
+#endif
     std::signal(SIGABRT, &abort_signal_report);
+#ifdef _WIN32
+    // abort() without a handler fast-fails (0xC0000409, no report, WER): exit with 3 instead.
+    _set_abort_behavior(0, _WRITE_ABORT_MSG | _CALL_REPORTFAULT);
+    _set_invalid_parameter_handler([](const wchar_t*, const wchar_t*, const wchar_t*, unsigned, uintptr_t) {
+        host_fault("host_invalid_parameter", 0, 0, kExitHostFault);
+    });
+#endif
     {
         gpu::d3d12_guest::DeviceOptions device_options;
         device_options.refuse_native_pipelines = !g_options.native_pipelines;
@@ -2031,7 +2219,18 @@ int main(int argc, char** argv) {
                     std::fprintf(stderr, "[harness] %s: %s\n", sidecar.c_str(), error.c_str());
                     return kExitUsage;
                 }
-                std::fprintf(stderr, "[harness] stage reflection %s: %zu stage(s)\n", sidecar.c_str(), reflection->size());
+                // The native executor renumbers pack shaders on request (pack_key_code(key, shift)):
+                // fragment stages of a pack numbered before #1868 move to @binding(128+) so their
+                // bindings never collide with the vertex stage's in the joined layout.
+                // Only with that executor attached (--window / --live-executor); a capture replayed in
+                // the browser worker keeps the pack's numbering (as does --no-fragment-binding-shift).
+                const size_t shifted =
+                    (g_options.window || g_options.live_executor) && g_options.fragment_binding_shift
+                        ? gpu::shift_legacy_fragment_bindings(reflection.get(), gpu::kLegacyFragmentBindingShift,
+                                                              device_options.shader_pack.get())
+                        : 0;
+                std::fprintf(stderr, "[harness] stage reflection %s: %zu stage(s), %zu legacy fragment stage(s) renumbered\n",
+                             sidecar.c_str(), reflection->size(), shifted);
                 uint64_t reflection_bytes = uint64_t{reflection->bucket_count()} * 8;
                 for (const auto& kv : *reflection) {
                     reflection_bytes += 24 + sizeof(gpu::StageReflection) +
@@ -2067,7 +2266,15 @@ int main(int argc, char** argv) {
                              case gpu::bridge::PrewarmPipelineResult::Lost: return gpu::PrewarmBuild::Lost;
                              default: return gpu::PrewarmBuild::Failed;
                          }
-                     }});
+                     },
+#ifdef PLAYGTA6_NATIVE_EXECUTOR
+                     // --live-executor: build only while the pump is idle, so a prewarm compile never
+                     // queues ahead of the title's own batches (it starved the menu-to-ingame load).
+                     []() { return !g_live_started || g_live.idle(); }
+#else
+                     {}
+#endif
+                    });
             }
         }
         gpu::d3d12_xs_exports::set_device_options(std::move(device_options));
@@ -2134,6 +2341,8 @@ int main(int argc, char** argv) {
                 t.xma_enable_commands = xc.enables + xc.mask_enables;
                 t.xma_read_advances = xc.read_advances;
                 t.xma_frames = xc.frames;
+                t.xma_frames_decoded = xc.frames_decoded;
+                t.xma_bad_frames = xc.bad_frames;
                 t.xma_blocks_written = xc.blocks_written;
                 t.xma_input_exhausted = xc.input_exhausted;
                 o += ",\n  \"audio\": " + ar::to_json(t, ar::windows().nonsilent_windows(), ar::windows().clamped.load());
@@ -2326,6 +2535,9 @@ int main(int argc, char** argv) {
         if (g_options.gpu_capture_start_at_script) {
             script_player->set_on_capture([] { gpu::frame_capture_begin(); });
         }
+        // A scripted tap is shorter than a slow frame (100 ms vs ~450 ms in the scene): latch every
+        // press edge so the title's next GameInput reading still sees it once, as with --host-input.
+        script_player->set_on_write([] { playgta6::os::scarlett::sample_game_input_presses(); });
         script_player->set_log(true);
         script_player->start();
     } else if (g_options.host_input) {

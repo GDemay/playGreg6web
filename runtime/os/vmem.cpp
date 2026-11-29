@@ -180,10 +180,30 @@ void take_written_pages_ranges(const std::vector<std::pair<uintptr_t, uintptr_t>
     if (cursor->watch_epoch != ~uint64_t{0} && !cursor->peek_watch) {
         backing::take_precollected_pages(ranges, cursor->watch_epoch, &batched, pages);
     }
+    // #663: the others (shared views in them, or outside a collected range) in one batched take when
+    // there are views among them, else one take each.
+    thread_local std::vector<std::pair<uintptr_t, uintptr_t>> rest;
+    rest.clear();
+    for (size_t i = 0; i < ranges.size(); ++i) {
+        if ((batched.empty() || batched[i] == 0) && ranges[i].second > ranges[i].first) {
+            rest.push_back(ranges[i]);
+        }
+    }
+    bool rest_taken = false;
+    if (!rest.empty()) {
+        uint64_t vc = cursor->view_clock;
+        uint64_t ep = cursor->watch_epoch;
+        rest_taken = backing::take_written_pages_batch(rest, &vc, cursor->watch_epoch == ~uint64_t{0} ? nullptr : &ep,
+                                                       cursor->peek_watch, pages);
+    }
     std::vector<uint64_t> offsets;
     for (size_t i = 0; i < ranges.size(); ++i) {
         if (!batched.empty() && batched[i] != 0) {
             (*ok)[i] = 1;
+            continue;
+        }
+        if (rest_taken) {
+            (*ok)[i] = ranges[i].second > ranges[i].first ? 1 : 0;
             continue;
         }
         const auto& [lo, hi] = ranges[i];
@@ -210,6 +230,10 @@ WriteBatch::WriteBatch(std::vector<std::pair<uintptr_t, uintptr_t>>* ranges) {
 
 WriteBatch::~WriteBatch() {
     backing::precollect_end();
+}
+
+void thread_write_watch_stats(uint64_t* calls, uint64_t* scanned_bytes) {
+    backing::thread_watch_stats(calls, scanned_bytes);
 }
 
 bool take_written_pages(const void* host, uint64_t len, WriteCursor* cursor, std::vector<uint64_t>* offsets) {
@@ -262,6 +286,7 @@ VirtualMemoryArena::VirtualMemoryArena(uint64_t default_base,
         default_base_ = kDefaultArenaBase;
     }
     space_base_ = default_base_;
+    occupied_prefix_end_ = default_base_;
 
     uint64_t size = 0;
     if (space_size == 0 || !align_up_checked(space_size, kAllocationGranularity, size) ||
@@ -473,14 +498,21 @@ bool VirtualMemoryArena::range_overlaps_locked(uint64_t start, uint64_t end) con
     return false;
 }
 
-uint64_t VirtualMemoryArena::find_free_va_locked(uint64_t granularity_size) const {
+uint64_t VirtualMemoryArena::find_free_va_locked(uint64_t granularity_size) {
     const uint64_t space_end = shared_zone_size_ != 0 ? shared_zone_base_ : space_base_ + space_size_;
-    uint64_t candidate = default_base_;
-    for (const auto& [base, res] : reservations_) {
+    uint64_t candidate = occupied_prefix_end_;
+    // Hinted inserts and placeholder coalesces may cover the cached boundary.
+    auto it = reservations_.upper_bound(candidate);
+    if (it != reservations_.begin()) --it;
+    for (; it != reservations_.end(); ++it) {
+        const auto& res = it->second;
         const uint64_t res_end = res.base + res.granularity_size;
         if (res_end <= candidate) {
             continue;
         }
+        // Learn only contiguous occupied prefixes, never skip a hole that a smaller
+        // future request could use. Do this lazily so hinted reservations pay no search.
+        if (res.base <= occupied_prefix_end_) occupied_prefix_end_ = res_end;
         if (candidate <= UINT64_MAX - granularity_size &&
             candidate + granularity_size <= res.base) {
             break;
@@ -849,6 +881,7 @@ bool VirtualMemoryArena::release_locked(uint64_t base_addr) {
     deferred_noaccess_bytes_ -= res_deferred_noaccess;
     committed_bytes_ -= res_committed;
     invalidate_lookup_cache_locked();
+    occupied_prefix_end_ = std::min(occupied_prefix_end_, base_addr);
     reservations_.erase(it);
     return true;
 }
@@ -1482,6 +1515,33 @@ bool VirtualMemoryArena::read(uint64_t addr, void* dst, size_t len) const {
         return false;
     }
     return backing::read_backing(translate(addr), dst, len, DiagnosticReads::active());
+}
+
+void VirtualMemoryArena::read_many(ReadRequest* requests, size_t count) const {
+    if (count == 0) {
+        return;
+    }
+    std::unique_lock<std::mutex> lock(mutex_, std::defer_lock);
+    const bool diagnostic = DiagnosticReads::active();
+    if (diagnostic) [[unlikely]] {
+        if (!try_lock_bounded(lock)) {
+            for (size_t i = 0; i < count; ++i) {
+                requests[i].ok = requests[i].len == 0;
+            }
+            return;
+        }
+    } else {
+        lock.lock();
+    }
+    for (size_t i = 0; i < count; ++i) {
+        ReadRequest& r = requests[i];
+        if (r.len == 0) {
+            r.ok = true;
+            continue;
+        }
+        r.ok = r.dst != nullptr && pages_allow_locked(r.addr, r.len, false) &&
+               backing::read_backing(translate(r.addr), r.dst, r.len, diagnostic);
+    }
 }
 
 bool VirtualMemoryArena::write(uint64_t addr, const void* src, size_t len) {

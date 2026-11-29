@@ -47,12 +47,25 @@ const char* work_name(Work w) {
     case Work::IndirectExecutionsEmitted: return "indirect_executions_emitted";
     case Work::IndirectVertexIndexArgsSkipped: return "indirect_vertex_index_args_skipped";
     case Work::IndirectRootViewArgsSkipped: return "indirect_root_view_args_skipped";
+    case Work::IndirectMeshSkipped: return "indirect_mesh_skipped";
+    case Work::IndirectType105Skipped: return "indirect_type105_skipped";
+    case Work::IndirectOtherSkipped: return "indirect_other_skipped";
     case Work::TextureUploads: return "texture_uploads";
     case Work::TextureSyncViewSkips: return "texture_sync_view_skips";
     case Work::TextureSyncViewTracked: return "texture_sync_view_tracked";
     case Work::TextureSyncUntracked: return "texture_sync_untracked";
+    case Work::TextureSyncOwnedChecks: return "texture_sync_owned_checks";
+    case Work::TextureSyncOwnedHashSkips: return "texture_sync_owned_hash_skips";
     case Work::BufferUploads: return "buffer_uploads";
     case Work::CopiesSkipped: return "copies_skipped";
+    case Work::CopySkipGateOff: return "copy_skip_gate_off";
+    case Work::CopySkipNoGpuTexture: return "copy_skip_no_gpu_texture";
+    case Work::CopySkipMsaa: return "copy_skip_msaa";
+    case Work::CopySkipSwapchain: return "copy_skip_swapchain";
+    case Work::CopySkipDimension: return "copy_skip_dimension";
+    case Work::CopySkipFormat: return "copy_skip_format";
+    case Work::CopySkipOverlap: return "copy_skip_overlap";
+    case Work::CopySkipEmitFailed: return "copy_skip_emit_failed";
     case Work::ResourcesCreated: return "resources_created";
     case Work::ResourcesDestroyed: return "resources_destroyed";
     case Work::ReflectionTableSlotsOutsideRs: return "reflection_table_slots_outside_rs";
@@ -63,6 +76,22 @@ const char* work_name(Work w) {
     case Work::BindGroupCacheHits: return "bind_group_cache_hits";
     case Work::BindGroupCacheMisses: return "bind_group_cache_misses";
     case Work::BindGroupsCreated: return "bind_groups_created";
+    case Work::BindGroupMissFirst: return "bind_group_miss_first";
+    case Work::BindGroupMissPlan: return "bind_group_miss_plan";
+    case Work::BindGroupMissTable: return "bind_group_miss_table";
+    case Work::BindGroupMissRootView: return "bind_group_miss_root_view";
+    case Work::BindGroupMissHeapIndex: return "bind_group_miss_heap_index";
+    case Work::BindGroupMissOnlyTable: return "bind_group_miss_only_table";
+    case Work::BindGroupMissOnlyRootView: return "bind_group_miss_only_root_view";
+    case Work::BindGroupMissContent: return "bind_group_miss_content";
+    case Work::BindGroupsEmptyCreated: return "bind_groups_empty_created";
+    case Work::BindGroupsRefreshCreated: return "bind_groups_refresh_created";
+    case Work::BindGroupsSameAsPrev: return "bind_groups_same_as_prev";
+    case Work::BindGroupsOffsetsOnly: return "bind_groups_offsets_only";
+    case Work::BindGroupsOffsetsOnlyRoot: return "bind_groups_offsets_only_root";
+    case Work::BindGroupsMemoryCreated: return "bind_groups_memory_created";
+    case Work::BindGroupsShared: return "bind_groups_shared";
+    case Work::BindGroupsRecreated: return "bind_groups_recreated";
     case Work::PipelinesCreated: return "pipelines_created";
     case Work::ReflectionRootDescriptorTables: return "reflection_root_descriptor_tables";
     case Work::ReflectionVertexInputsDefaulted: return "reflection_vertex_inputs_defaulted";
@@ -77,6 +106,15 @@ const char* work_name(Work w) {
     case Work::DepthTwinBindings: return "depth_twin_bindings";
     case Work::DepthTwinCopiesIn: return "depth_twin_copies_in";
     case Work::DepthTwinCopiesOut: return "depth_twin_copies_out";
+    case Work::QueryBegins: return "query_begins";
+    case Work::QueryEnds: return "query_ends";
+    case Work::QueryResolves: return "query_resolves";
+    case Work::QueryOcclusionOps: return "query_occlusion_ops";
+    case Work::QueryTimestampOps: return "query_timestamp_ops";
+    case Work::QueryOtherOps: return "query_other_ops";
+    case Work::QueryResultsUnwritten: return "query_results_unwritten";
+    case Work::QueryPackets: return "query_packets";
+    case Work::QueryResultsWritten: return "query_results_written";
     case Work::ComputeTextureReadbacks: return "compute_texture_readbacks";
     case Work::ComputeTextureRetiled: return "compute_texture_retiled";
     case Work::ComputeTextureRetileDiscarded: return "compute_texture_retile_discarded";
@@ -95,22 +133,54 @@ const char* work_name(Work w) {
     case Work::FlushBuffersUntracked: return "flush_buffers_untracked";
     case Work::FlushUniformsCompared: return "flush_uniforms_compared";
     case Work::FlushUniformsSkipped: return "flush_uniforms_skipped";
+    case Work::FlushStorageCompared: return "flush_storage_compared";
+    case Work::FlushStorageSkipped: return "flush_storage_skipped";
+    case Work::FlushStorageTrackedIdentical: return "flush_storage_tracked_identical";
+    case Work::FlushStorageTrackedChanged: return "flush_storage_tracked_changed";
+    case Work::StorageRelocationMisses: return "storage_relocation_misses";
+    case Work::StorageReuseScanSteps: return "storage_reuse_scan_steps";
+    case Work::FlushIaCompared: return "flush_ia_compared";
+    case Work::FlushIaSkipped: return "flush_ia_skipped";
     case Work::FlushCrosscheckLate: return "flush_crosscheck_late";
     case Work::FlushCrosscheckMisses: return "flush_crosscheck_misses";
     case Work::FlushIndexedCalls: return "flush_indexed_calls";
     case Work::FlushIndexedNs: return "flush_indexed_ns";
     case Work::FlushBufferNs: return "flush_buffer_ns";
     case Work::FlushUniformNs: return "flush_uniform_ns";
+    case Work::FlushPrecollectCalls: return "flush_precollect_calls";
+    case Work::FlushPrecollectBytes: return "flush_precollect_bytes";
+    case Work::FlushPrecollectNs: return "flush_precollect_ns";
     case Work::Count: break;
     }
     return "?";
 }
 
-namespace {
 void count_object_reuse(const bridge::BridgeStats& a, const bridge::BridgeStats& b) {
     count_work(Work::BindGroupCacheHits, b.bind_group_cache_hits - a.bind_group_cache_hits);
     count_work(Work::BindGroupCacheMisses, b.bind_group_cache_misses - a.bind_group_cache_misses);
-    count_work(Work::BindGroupsCreated, b.bind_groups_created - a.bind_groups_created);
+    if (b.bind_groups_created != a.bind_groups_created || b.bind_groups_refresh_created != a.bind_groups_refresh_created ||
+        b.bind_groups_shared != a.bind_groups_shared) {
+        count_work(Work::BindGroupsShared, b.bind_groups_shared - a.bind_groups_shared);
+        count_work(Work::BindGroupsCreated, b.bind_groups_created - a.bind_groups_created);
+        count_work(Work::BindGroupMissFirst, b.bg_miss_first - a.bg_miss_first);
+        count_work(Work::BindGroupMissPlan, b.bg_miss_plan - a.bg_miss_plan);
+        count_work(Work::BindGroupMissTable, b.bg_miss_table - a.bg_miss_table);
+        count_work(Work::BindGroupMissRootView, b.bg_miss_root_view - a.bg_miss_root_view);
+        count_work(Work::BindGroupMissHeapIndex, b.bg_miss_heap_index - a.bg_miss_heap_index);
+        count_work(Work::BindGroupMissOnlyTable, b.bg_miss_only_table - a.bg_miss_only_table);
+        count_work(Work::BindGroupMissOnlyRootView, b.bg_miss_only_root_view - a.bg_miss_only_root_view);
+        count_work(Work::BindGroupMissContent, b.bg_miss_content - a.bg_miss_content);
+        count_work(Work::BindGroupsEmptyCreated, b.bind_groups_empty_created - a.bind_groups_empty_created);
+        count_work(Work::BindGroupsRefreshCreated, b.bind_groups_refresh_created - a.bind_groups_refresh_created);
+        count_work(Work::BindGroupsSameAsPrev, b.bind_groups_same_as_prev - a.bind_groups_same_as_prev);
+        count_work(Work::BindGroupsOffsetsOnly, b.bind_groups_offsets_only - a.bind_groups_offsets_only);
+        count_work(Work::BindGroupsOffsetsOnlyRoot, b.bind_groups_offsets_only_root - a.bind_groups_offsets_only_root);
+        count_work(Work::BindGroupsMemoryCreated, b.bind_groups_memory_created - a.bind_groups_memory_created);
+        count_work(Work::BindGroupsRecreated,
+                   (b.bind_groups_resource_retired - a.bind_groups_resource_retired) +
+                       (b.bind_groups_relocation_moved - a.bind_groups_relocation_moved) +
+                       (b.bind_groups_residency_changed - a.bind_groups_residency_changed));
+    }
     count_work(Work::PipelinesCreated, b.pipelines_created - a.pipelines_created);
     count_work(Work::MipClampedBinds, b.mip_clamped_binds - a.mip_clamped_binds);
     count_work(Work::StorageViewsDepthUntwinned, b.storage_views_depth_untwinned - a.storage_views_depth_untwinned);
@@ -122,6 +192,8 @@ void count_object_reuse(const bridge::BridgeStats& a, const bridge::BridgeStats&
     count_work(Work::StencilTwinCopiesOut, b.stencil_twin_copies_out - a.stencil_twin_copies_out);
     count_work(Work::StencilTwinDraws, b.stencil_twin_draws - a.stencil_twin_draws);
 }
+
+namespace {
 
 // Counts the outcome of one recorded draw from the state bridge's statistics: emitted if the
 // bridge drew, dropped by the bridge if it skipped, otherwise `fallback` (set by the caller's own
@@ -812,7 +884,7 @@ struct SubresourceCopySpec {
 };
 
 struct TextureCopyPlan {
-    enum class Mode : uint8_t { None, RenderBlit, ComputeStorage };
+    enum class Mode : uint8_t { None, RenderBlit, ComputeStorage, NativeCopy };
     Mode mode = Mode::None;
     CopySampleKind src_kind = CopySampleKind::Unsupported;
     CopySampleKind dst_kind = CopySampleKind::Unsupported;
@@ -821,9 +893,77 @@ struct TextureCopyPlan {
     const char* storage_fmt_name = nullptr;
     bool is_3d = false;
     bool dst_swapchain = false;
+    // NativeCopy: block size of the (equal) formats, and whether a copy must cover whole subresources.
+    uint32_t block_w = 1;
+    uint32_t block_h = 1;
+    bool whole_only = false;
+    // Mode::None: why no route exists (the Work::CopySkip* counter).
+    Work skip = Work::CopySkipEmitFailed;
 };
 
+// A plain copyTextureToTexture (kGpuOpcodeCopyTexture) for what the shader routes cannot write: the
+// destination is neither a render target nor a UAV (or the source has no shader-resource use).
+TextureCopyPlan plan_native_texture_copy(Device& dev, const Resource* dst, const Resource* src) {
+    TextureCopyPlan plan{};
+    if (!gpu_texture_copy()) {
+        plan.skip = Work::CopySkipGateOff;
+        return plan;
+    }
+    if (dst == nullptr || src == nullptr || dst->is_buffer() || src->is_buffer() || !dst->has_gpu_texture() ||
+        !src->has_gpu_texture()) {
+        plan.skip = Work::CopySkipNoGpuTexture;
+        return plan;
+    }
+    if (src->desc().SampleCount > 1u || dst->desc().SampleCount > 1u) {
+        plan.skip = Work::CopySkipMsaa;
+        return plan;
+    }
+    bridge::TextureInfo dst_info{}, src_info{};
+    if (!dev.state_bridge().texture_info(dst->id(), &dst_info) ||
+        !dev.state_bridge().texture_info(src->id(), &src_info)) {
+        plan.skip = Work::CopySkipNoGpuTexture;
+        return plan;
+    }
+    if (dst_info.swapchain || src_info.swapchain) {
+        plan.skip = Work::CopySkipSwapchain;
+        return plan;
+    }
+    const bool both_2d = src_info.dimension == GpuTextureDimension::Dim2D &&
+                         dst_info.dimension == GpuTextureDimension::Dim2D;
+    const bool both_3d = src_info.dimension == GpuTextureDimension::Dim3D &&
+                         dst_info.dimension == GpuTextureDimension::Dim3D;
+    if (!both_2d && !both_3d) {
+        plan.skip = Work::CopySkipDimension;
+        return plan;
+    }
+    const uint32_t features = dev.state_bridge().options().features;
+    const pso::WgpuTextureFormat src_wgpu = resource_wgpu_format(src, features);
+    const pso::WgpuTextureFormat dst_wgpu = resource_wgpu_format(dst, features);
+    if (src_wgpu == pso::WgpuTextureFormat::Undefined || dst_wgpu == pso::WgpuTextureFormat::Undefined ||
+        linear_copy_view_format(src_wgpu) != linear_copy_view_format(dst_wgpu)) {
+        plan.skip = Work::CopySkipFormat;
+        return plan;  // not copy-compatible (equal up to sRGB-ness)
+    }
+    const DxgiFormatLayout l = dxgi_format_layout(dst->desc().Format);
+    plan.mode = TextureCopyPlan::Mode::NativeCopy;
+    plan.is_3d = both_3d;
+    plan.block_w = l.known ? std::max<uint32_t>(1u, l.block_width) : 1u;
+    plan.block_h = l.known ? std::max<uint32_t>(1u, l.block_height) : 1u;
+    plan.whole_only = is_depth_dxgi_format(dst->desc().Format) || is_depth_dxgi_format(src->desc().Format);
+    return plan;
+}
+
+TextureCopyPlan plan_gpu_texture_copy_shader(Device& dev, const Resource* dst, const Resource* src);
+
 TextureCopyPlan plan_gpu_texture_copy(Device& dev, const Resource* dst, const Resource* src) {
+    TextureCopyPlan plan = plan_gpu_texture_copy_shader(dev, dst, src);
+    if (plan.mode != TextureCopyPlan::Mode::None) {
+        return plan;
+    }
+    return plan_native_texture_copy(dev, dst, src);
+}
+
+TextureCopyPlan plan_gpu_texture_copy_shader(Device& dev, const Resource* dst, const Resource* src) {
     TextureCopyPlan plan{};
     if (dst == nullptr || src == nullptr || dst->is_buffer() || src->is_buffer() || !dst->has_gpu_texture() ||
         !src->has_gpu_texture()) {
@@ -910,6 +1050,28 @@ bool emit_gpu_texture_subresource_copy(Device& dev, const TextureCopyPlan& plan,
     if (!dev.state_bridge().translate_host_mip(src_id, &host_src_mip) ||
         !dev.state_bridge().translate_host_mip(dst_id, &host_dst_mip)) {
         return true;  // mip trimmed by texture_budget: cleanly skipped
+    }
+
+    if (plan.mode == TextureCopyPlan::Mode::NativeCopy) {
+        if (plan.whole_only && !spec.full_subresource) {
+            return false;  // depth/stencil are copied whole (copyTextureToTexture)
+        }
+        GpuCopyTexturePayload c{};
+        c.dst_id = dst_id;
+        c.src_id = src_id;
+        c.dst_mip = host_dst_mip;
+        c.src_mip = host_src_mip;
+        c.dst_x = spec.dst_x;
+        c.dst_y = spec.dst_y;
+        c.dst_z = spec.dst_z;
+        c.src_x = spec.src_x;
+        c.src_y = spec.src_y;
+        c.src_z = spec.src_z;
+        c.width = align_up_u32(spec.width, plan.block_w);
+        c.height = align_up_u32(spec.height, plan.block_h);
+        c.depth_or_layers = spec.depth;
+        enc.emit_packet(kGpuOpcodeCopyTexture, &c, sizeof(c));
+        return true;
     }
 
     if (plan.mode == TextureCopyPlan::Mode::RenderBlit) {
@@ -1091,6 +1253,9 @@ bool emit_gpu_texture_subresource_copy(Device& dev, const TextureCopyPlan& plan,
         }
         enc.draw(3, 1, 0, pack_signed_delta_i16(dx, dy));
         enc.emit_packet(GpuOpcode::EndRenderPass, nullptr, 0);
+        // The group is single-use (one per copy): the executor resolved it at SetBindGroup2, so
+        // destroying it now frees the Dawn bind group and prunes its journaled create packet.
+        enc.destroy_resource(group_id);
         return true;
     }
 
@@ -1239,6 +1404,7 @@ bool emit_gpu_texture_subresource_copy(Device& dev, const TextureCopyPlan& plan,
     const uint32_t gy = (spec.height + wg_xy - 1u) / wg_xy;
     const uint32_t gz = plan.is_3d ? (spec.depth + 3u) / 4u : 1u;
     enc.dispatch_compute(gx, gy, gz);
+    enc.destroy_resource(group_id);  // single-use group (see the render path)
     return true;
 }
 
@@ -1433,14 +1599,50 @@ void CommandQueue::execute(const std::vector<uint64_t>& lists) {
         resolved.push_back(list);
     }
     // One submission: changed CPU-visible buffers, then each list's CPU-sourced copies and packets.
-    std::vector<CommandEncoder> parts(1 + resolved.size());
+    // The encoders are this thread's, kept between submissions: a fresh one regrew from 4 KiB by realloc
+    // in every flush (copying its uploads again at each doubling, ~11% of the flush). submit_parts hands
+    // the bytes on before returning. A nested execute on the thread gets encoders of its own.
+    thread_local std::vector<CommandEncoder> t_parts;
+    thread_local bool t_parts_busy = false;
+    std::vector<CommandEncoder> own_parts;
+    const bool reuse = !t_parts_busy;
+    std::vector<CommandEncoder>& parts = reuse ? t_parts : own_parts;
+    struct PartsRelease {
+        bool reuse;
+        std::vector<CommandEncoder>& parts;
+        ~PartsRelease() {
+            if (!reuse) {
+                return;
+            }
+            // Bounded: an encoder past kRetain (a load-time burst of uploads) gives its memory back.
+            constexpr size_t kRetain = size_t{32} << 20;
+            for (CommandEncoder& e : parts) {
+                if (e.capacity() > kRetain) {
+                    e.reset_and_shrink(kRetain);
+                }
+            }
+            t_parts_busy = false;
+        }
+    } parts_release{reuse, parts};
+    if (reuse) {
+        t_parts_busy = true;
+    }
+    if (parts.size() < 1 + resolved.size()) {
+        parts.resize(1 + resolved.size());
+    }
+    for (size_t i = 0; i < 1 + resolved.size(); ++i) {
+        parts[i].clear();
+    }
     device_->begin_submission();
     for (CommandList* list : resolved) {
         list->issue_readbacks();  // G66: numbered (and counted) before any signal can follow them
     }
+    // #663: the flush's collect of the OS write bits stays in force for the append below (ends with
+    // the submission), so the bound-texture takes there read stamps instead of calling the OS each.
+    std::optional<os::WriteBatch> write_batch;
     {
         const os::ThreadSpan part_span(os::SpanKind::D3dFlush);
-        device_->flush_cpu_buffers(parts[0]);
+        device_->flush_cpu_buffers(parts[0], &write_batch);
     }
     std::vector<d3d::StateDiagnostic> state_diags;
     {
@@ -1449,10 +1651,10 @@ void CommandQueue::execute(const std::vector<uint64_t>& lists) {
             resolved[i]->append_submission(parts[i + 1], &state_diags);
         }
     }
-    device_->end_submission();
+    write_batch.reset();
     std::vector<std::pair<const uint8_t*, size_t>> spans;
-    for (const CommandEncoder& e : parts) {
-        spans.emplace_back(e.data(), e.size());
+    for (size_t i = 0; i < 1 + resolved.size(); ++i) {
+        spans.emplace_back(parts[i].data(), parts[i].size());
     }
     for (CommandList* list : resolved) {
         spans.emplace_back(list->encoder().data(), list->encoder().size());
@@ -1468,6 +1670,7 @@ void CommandQueue::execute(const std::vector<uint64_t>& lists) {
         const os::ThreadSpan part_span(os::SpanKind::D3dSubmit);
         device_->submit_parts(ordered);
     }
+    device_->end_submission();  // after the submit: its texture writes are in the executor's stream
     for (CommandList* list : resolved) {
         list->apply_immediate_writes();
     }
@@ -1532,6 +1735,7 @@ void CommandList::reset(PipelineState* initial_state) {
     compute_pso_ = nullptr;
     aux_of(this).reset_all();
     bridge_.Reset(nullptr);
+    bridge_.SetMeshPipelineState(nullptr);
     open_ = true;
     if (initial_state != nullptr) {
         bind_pipeline(initial_state);
@@ -2474,8 +2678,11 @@ void CommandList::CopyResource(InterfaceArg<IResourceHost> dst_arg, InterfaceArg
         if (is_depth_dxgi_format(dst->desc().Format)) {
             aux_of(this).depth_twin.note_depth_copied(dst->id(), 0, 0, 0, 0);
         }
+        count_work(plan.mode == TextureCopyPlan::Mode::None ? plan.skip : Work::CopySkipEmitFailed);
         device_->note_unsupported_copy(
-            "CopyResource: GPU texture-to-texture copy requires render-attachment or storage destination (skipped)");
+            "CopyResource: GPU texture-to-texture copy has no route (skipped): " + std::string(work_name(plan.skip)) +
+            ", DXGI " + std::to_string(dst->desc().Format) + " <- " + std::to_string(src->desc().Format) +
+            ", dst flags " + std::to_string(static_cast<uint32_t>(dst->desc().Flags)));
         return;
     }
     device_->note_unsupported_copy("CopyResource: only CPU-visible buffer sources are supported (skipped)");
@@ -2549,6 +2756,57 @@ void CommandList::CopyTextureRegion(com::CallContext& ctx) {
         box.bottom = std::min(box.bottom, src_sub.phys_h);
         box.back = std::min(box.back, src_sub.mip_d);
 
+        // Compressed <-> uncompressed copy of equal bytes per block: the executor copies through a buffer.
+        if (gpu_texture_copy_transcode() && src_l.block_bytes != 0 && src_l.block_bytes == dst_l.block_bytes &&
+            (src_l.block_width != dst_l.block_width || src_l.block_height != dst_l.block_height) &&
+            (src_l.block_width == 1 || dst_l.block_width == 1) && (src_l.block_height == 1 || dst_l.block_height == 1) &&
+            !src_sub.is_3d && !dst_sub.is_3d && !src_sub.is_1d && !dst_sub.is_1d && src_tex != dst_tex &&
+            src_l.planes == 1 && dst_l.planes == 1 && !is_depth_dxgi_format(src_tex->desc().Format) &&
+            !is_depth_dxgi_format(dst_tex->desc().Format) && src_tex->desc().SampleCount <= 1u &&
+            dst_tex->desc().SampleCount <= 1u && src_tex->has_gpu_texture() && dst_tex->has_gpu_texture()) {
+            bridge::TextureInfo ti_dst{}, ti_src{};
+            if (device_->state_bridge().texture_info(dst_tex->id(), &ti_dst) &&
+                device_->state_bridge().texture_info(src_tex->id(), &ti_src) && !ti_dst.swapchain && !ti_src.swapchain &&
+                ti_dst.dimension == GpuTextureDimension::Dim2D && ti_src.dimension == GpuTextureDimension::Dim2D) {
+                // Whole blocks of the source box: a column / row of the box is one block of both textures.
+                const uint32_t cols = std::min((align_up_u32(box.right - box.left, src_l.block_width) / src_l.block_width),
+                                               std::min((src_sub.phys_w - box.left) / src_l.block_width,
+                                                        (dst_sub.phys_w - dst_x) / dst_l.block_width));
+                const uint32_t rows = std::min((align_up_u32(box.bottom - box.top, src_l.block_height) / src_l.block_height),
+                                               std::min((src_sub.phys_h - box.top) / src_l.block_height,
+                                                        (dst_sub.phys_h - dst_y) / dst_l.block_height));
+                uint32_t host_src_mip = src_sub.mip;
+                uint32_t host_dst_mip = dst_sub.mip;
+                if (cols == 0 || rows == 0 ||
+                    !device_->state_bridge().translate_host_mip(src_tex->id(), &host_src_mip) ||
+                    !device_->state_bridge().translate_host_mip(dst_tex->id(), &host_dst_mip)) {
+                    return;  // empty, or a mip trimmed by texture_budget: cleanly skipped
+                }
+                GpuCopyTexturePayload c{};
+                c.dst_id = dst_tex->id();
+                c.src_id = src_tex->id();
+                c.dst_mip = host_dst_mip;
+                c.src_mip = host_src_mip;
+                c.dst_x = dst_x;
+                c.dst_y = dst_y;
+                c.dst_z = dst_sub.layer;
+                c.src_x = box.left;
+                c.src_y = box.top;
+                c.src_z = src_sub.layer;
+                c.width = cols * src_l.block_width;
+                c.height = rows * src_l.block_height;
+                c.depth_or_layers = 1;
+                c.reserved = kCopyTextureTranscode;
+                pinned_.push_back(com::Ref<com::ComObject>::share(src_tex));
+                pinned_.push_back(com::Ref<com::ComObject>::share(dst_tex));
+                device_->sync_bound_texture_memory(src_tex->id(), encoder_);
+                bridge_.ResourceBarrier(0, nullptr);
+                encoder_.emit_packet(kGpuOpcodeCopyTexture, &c, sizeof(c));
+                device_->note_texture_copy_destination(dst_tex->id());
+                return;
+            }
+        }
+
         uint32_t copy_w = align_up_u32(box.right - box.left, src_l.block_width);
         uint32_t copy_h = align_up_u32(box.bottom - box.top, src_l.block_height);
         uint32_t copy_d = box.back - box.front;
@@ -2571,6 +2829,7 @@ void CommandList::CopyTextureRegion(com::CallContext& ctx) {
                 aux_of(this).depth_twin.note_depth_copied(dst_tex->id(), dst_sub.mip, 1u,
                                                           dst_sub.is_3d ? dst_z : dst_sub.layer, copy_d);
             }
+            count_work(Work::CopySkipOverlap);
             device_->note_unsupported_copy(
                 "CopyTextureRegion: same-subresource overlapping texture copy cannot alias in WebGPU (skipped)");
             return;
@@ -2612,8 +2871,11 @@ void CommandList::CopyTextureRegion(com::CallContext& ctx) {
             aux_of(this).depth_twin.note_depth_copied(dst_tex->id(), dst_sub.mip, 1u,
                                                       dst_sub.is_3d ? dst_z : dst_sub.layer, copy_d);
         }
+        count_work(plan.mode == TextureCopyPlan::Mode::None ? plan.skip : Work::CopySkipEmitFailed);
         device_->note_unsupported_copy(
-            "CopyTextureRegion: GPU texture-to-texture copy requires render-attachment or storage destination (skipped)");
+            "CopyTextureRegion: GPU texture-to-texture copy has no route (skipped): " + std::string(work_name(plan.skip)) +
+            ", DXGI " + std::to_string(dst_tex->desc().Format) + " <- " + std::to_string(src_tex->desc().Format) +
+            ", dst flags " + std::to_string(static_cast<uint32_t>(dst_tex->desc().Flags)));
         return;
     }
     if (tex == nullptr || buf == nullptr || dst.Type != 0 || src.Type != 1 || tex->is_buffer() || !buf->is_buffer()) {
@@ -3075,14 +3337,125 @@ void CommandList::ClearUnorderedAccessView(com::CallContext&) {
     }
 }
 
-void CommandList::QueryOperation(com::CallContext&) {
-    // Queries (BeginQuery / EndQuery / ResolveQueryData) have no packet; results stay zero.
+namespace {
+// D3D12_QUERY_TYPE: 0 OCCLUSION, 1 BINARY_OCCLUSION, 2 TIMESTAMP, 3.. pipeline statistics / stream output.
+void count_query_type(uint64_t type) {
+    count_work(type <= 1u ? Work::QueryOcclusionOps : type == 2u ? Work::QueryTimestampOps : Work::QueryOtherOps);
+}
+}  // namespace
+
+// Queries run on the consumer's query sets (gpu_queries(), kGpuOpcodeQuery / kGpuOpcodeResolveQuery):
+// occlusion and timestamp heaps. Without one (no consumer support, pipeline / stream-output statistics)
+// begin / end are only counted and a resolve writes nothing: the destination keeps its previous bytes,
+// nothing is invented as a query result.
+namespace {
+const QueryHeap* query_heap_arg(uint64_t pointer) {
+    auto arg = InterfaceArg<IQueryHeapHost>::resolve(pointer);
+    return arg ? static_cast<const QueryHeap*>(arg.get()) : nullptr;
+}
+
+// The consumer query set a query of D3D12 `type` on `heap` runs on (0: none).
+uint32_t query_set_for(const QueryHeap* heap, uint64_t type, uint64_t index, uint64_t count) {
+    if (heap == nullptr || heap->query_set_id() == 0 || index > heap->desc().Count ||
+        count > heap->desc().Count - index) {
+        return 0;
+    }
+    const bool occlusion = type <= 1u && heap->query_set_kind() == GpuQuerySetKind::Occlusion;
+    const bool timestamp = type == 2u && heap->query_set_kind() == GpuQuerySetKind::Timestamp;
+    return occlusion || timestamp ? heap->query_set_id() : 0u;
+}
+}  // namespace
+
+// The D3D12_QUERY_TYPE and UINT arguments are 32-bit: the upper half of their registers is not theirs.
+static uint32_t u32_arg(com::CallContext& ctx, int i) {
+    return static_cast<uint32_t>(ctx.int_arg(i));
+}
+
+void CommandList::emit_query(com::CallContext& ctx, uint32_t op) {
+    // this, heap, type, index
+    const QueryHeap* heap = query_heap_arg(ctx.int_arg(1));
+    const uint32_t type = u32_arg(ctx, 2);
+    const uint32_t set = query_set_for(heap, type, u32_arg(ctx, 3), 1);
+    if (!usable() || set == 0 || (op == 0 && type == 2u)) {
+        return;  // a timestamp only ends (BeginQuery on one is invalid D3D12)
+    }
+    pinned_.push_back(com::Ref<com::ComObject>::share(const_cast<QueryHeap*>(heap)));
+    GpuQueryPayload p{};
+    p.set_id = set;
+    p.index = u32_arg(ctx, 3);
+    p.op = op;
+    p.type = type;
+    bridge_.QueryPacket(kGpuOpcodeQuery, &p, sizeof(p), 0, false);
+    count_work(Work::QueryPackets);
+}
+
+void CommandList::BeginQuery(com::CallContext& ctx) {
+    count_work(Work::QueryBegins);
+    count_query_type(u32_arg(ctx, 2));
+    emit_query(ctx, 0);
+}
+
+void CommandList::EndQuery(com::CallContext& ctx) {
+    count_work(Work::QueryEnds);
+    count_query_type(u32_arg(ctx, 2));
+    emit_query(ctx, 1);
+}
+
+void CommandList::ResolveQueryData(com::CallContext& ctx) {
+    // this, heap, type, start index, count, destination buffer, destination offset.
+    count_work(Work::QueryResolves);
+    const uint32_t type = u32_arg(ctx, 2);
+    const uint64_t first = u32_arg(ctx, 3);
+    const uint64_t count = u32_arg(ctx, 4);
+    const uint64_t offset = ctx.int_arg(6);
+    count_query_type(type);
+    if (!usable()) {
+        return;
+    }
+    const QueryHeap* heap = query_heap_arg(ctx.int_arg(1));
+    Resource* dst = resource(InterfaceArg<IResourceHost>::resolve(ctx.int_arg(5)));
+    const uint32_t set = query_set_for(heap, type, first, count);
+    const bool dst_ok = dst != nullptr && dst->is_buffer() && (offset & 7u) == 0 && count <= (1u << 12) &&
+                        offset <= dst->desc().Width && count * 8 <= dst->desc().Width - offset;
+    if (set == 0 || !dst_ok || count == 0) {
+        count_work(Work::QueryResultsUnwritten, static_cast<uint32_t>(count));
+        device_->note_bad_argument(std::string("ResolveQueryData: ") +
+                                   (set == 0 ? "no GPU query set for type " + std::to_string(type)
+                                             : std::string("invalid destination"))  +
+                                   ", results not written (destination keeps its previous bytes)");
+        return;
+    }
+    pinned_.push_back(com::Ref<com::ComObject>::share(const_cast<QueryHeap*>(heap)));
+    pinned_.push_back(com::Ref<com::ComObject>::share(dst));
+    GpuResolveQueryPayload p{};
+    p.set_id = set;
+    p.type = type;
+    p.first = static_cast<uint32_t>(first);
+    p.count = static_cast<uint32_t>(count);
+    p.buffer_id = dst->id();
+    p.dst_offset = offset;
+    bridge_.QueryPacket(kGpuOpcodeResolveQuery, &p, sizeof(p), dst->id(), true);
+    count_work(Work::QueryPackets);
+    count_work(Work::QueryResultsWritten, static_cast<uint32_t>(count));
+    if (dst->cpu_address() != 0) {
+        // A CPU-visible destination (a readback heap): the resolved bytes also go back to its memory.
+        GpuReadbackBufferPayload rb{};
+        rb.buffer_id = dst->id();
+        rb.src_offset = offset;
+        rb.size = count * 8;
+        if (readback_target(dst->cpu_address() + offset, count * 8, &rb.dst_addr, &rb.done_addr)) {
+            record_readback(GpuOpcode::ReadbackBuffer, &rb, sizeof(rb), dst->id(), dst->cpu_address() + offset,
+                            count * 8);
+        }
+    }
 }
 
 void CommandList::append_submission(CommandEncoder& out, std::vector<d3d::StateDiagnostic>* state_diagnostics) {
     // Root tables over descriptor memory: the GPU reads the slots when the list executes, so they are
     // read again now and the recorded bind groups are rewritten where the title changed them.
+    const bridge::BridgeStats refresh_before = bridge_.stats();
     bridge_.refresh_memory_bind_groups(out);
+    count_object_reuse(refresh_before, bridge_.stats());
     CommandListAux& aux = aux_of(this);
     for (size_t idx = 0; idx < deferred_.size(); ++idx) {
         const DeferredWrite& w = deferred_[idx];
@@ -3839,9 +4212,9 @@ constexpr com::MethodDesc kCommandListMethods[] = {
     CL::method<&H::ResourceBarrier>("ResourceBarrier"),                               // 26
     CL::stub("ExecuteBundle"),                                                        // 27
     // Xbox order from here on (d3d12_xs_xbox.h): queries and predication moved up, public 28..51 +4.
-    CL::method<&H::QueryOperation>("BeginQuery"),                                     // 28
-    CL::method<&H::QueryOperation>("EndQuery"),                                       // 29
-    CL::method<&H::QueryOperation>("ResolveQueryData"),                               // 30
+    CL::method<&H::BeginQuery>("BeginQuery"),                                     // 28
+    CL::method<&H::EndQuery>("EndQuery"),                                       // 29
+    CL::method<&H::ResolveQueryData>("ResolveQueryData"),                               // 30
     CL::method<&H::SetPredication>("SetPredication (inferred)"),                      // 31
     CL::method<&H::SetDescriptorHeaps>("SetDescriptorHeaps"),                         // 32
     CL::method<&H::SetComputeRootSignature>("SetComputeRootSignature"),               // 33
@@ -3890,7 +4263,13 @@ constexpr com::MethodDesc kCommandListMethods[] = {
     CL::stub(nullptr), CL::stub(nullptr), CL::stub(nullptr),                          // 87..89
     CL::stub(nullptr), CL::stub(nullptr), CL::stub(nullptr), CL::stub(nullptr),       // 90..93
     CL::stub(nullptr), CL::stub(nullptr), CL::stub(nullptr), CL::stub(nullptr),       // 94..97
-    CL::stub(nullptr), CL::stub(nullptr), CL::stub(nullptr), CL::stub(nullptr),       // 98..101
+    CL::stub(nullptr), CL::stub(nullptr), CL::stub(nullptr),                          // 98..100
+    // Slot 101 brackets a batch of clears: the render-target clear function (return address 0x1450a6657) calls it
+    // with (2, 1) on the context's command list before three or more ClearRenderTargetView (52) /
+    // ClearDepthStencilView (51) calls and with (2, 0) after them; the result is ignored. The method's name is not
+    // established (no public header has it), and every clear in the bracket is recorded on its own, so it is
+    // recorded without effect (d3d12_xs_xbox.h, docs/gpu_commands.md).
+    CL::method<&H::XboxSlot<101>>("Xbox slot 101 (clear batch bracket)"),             // 101
     CL::stub(nullptr), CL::stub(nullptr), CL::stub(nullptr), CL::stub(nullptr),       // 102..105
     CL::stub(nullptr), CL::stub(nullptr), CL::stub(nullptr), CL::stub(nullptr),       // 106..109
     CL::stub(nullptr), CL::stub(nullptr), CL::stub(nullptr), CL::stub(nullptr),       // 110..113

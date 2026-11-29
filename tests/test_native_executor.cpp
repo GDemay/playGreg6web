@@ -7,11 +7,14 @@
 #include <chrono>
 #include <thread>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
 #include <string>
+#include <tuple>
+#include <utility>
 #include <vector>
 
 #include "gpu/cmd_encoder.h"
@@ -20,6 +23,8 @@
 #include "gpu/state_bridge.h"
 #include "gpu/gpu_time.h"
 #include "gpu/native_exec/native_executor.h"
+#include "gpu/native_exec/binding_access_model.h"
+#include "gpu/native_exec/fragment_outputs_model.h"
 #include "gpu/state_bridge.h"
 #include "gpu/native_exec/reflection_model.h"
 #include "gpu/native_exec/shader_quarantine.h"
@@ -167,6 +172,7 @@ void test_buffers(NativeExecutor& ex) {
     ex.wait_idle();
     ex.poll();
     CHECK(ex.stats().device_errors == errors_before + 1);
+    CHECK(ex.stats_json().find("\"device_error_kinds\": {\"total\": ") != std::string::npos);  // the kind is recorded
     CHECK(ex.read_buffer(7, 0, 16, &got, &err) && got == want);
 
     // Re-creating an id replaces the buffer; DestroyResource removes it.
@@ -383,6 +389,85 @@ void test_textured_draw(NativeExecutor& ex) {
     CHECK(frame_is(ex, {0, 0, 0, 255}));
 }
 
+// A bind group Dawn rejects at creation (its view's base mip is past the texture's mips) is tracked as
+// invalid: the draw it is set for is skipped and counted, the other draws of the frame render, and the
+// frame's command buffer stays valid (no cascade error, the frame is not black). A view whose mip count
+// runs past the texture's mips is clamped to the mips that exist (a valid group).
+void test_invalid_bind_group_skipped(NativeExecutor& ex) {
+    const ExecutorStats before = ex.stats();
+    gpu::CommandEncoder setup;
+    emit(setup, GpuOpcode::CreateTexture2,
+         bytes_of(texture2(900, 2, 2, GpuTextureUsage::TextureBinding | GpuTextureUsage::CopyDst | GpuTextureUsage::CopySrc, 22)));
+    std::vector<uint8_t> texels(256 + 8, 0);
+    for (int y = 0; y < 2; ++y)
+        for (int x = 0; x < 2; ++x) {
+            texels[y * 256 + x * 4 + 1] = 255;  // (0, 255, 0, 255)
+            texels[y * 256 + x * 4 + 3] = 255;
+        }
+    GpuWriteTexturePayload wt;
+    std::memset(&wt, 0, sizeof wt);
+    wt.texture_id = 900;
+    wt.width = 2;
+    wt.height = 2;
+    wt.depth_or_layers = 1;
+    wt.bytes_per_row = 256;
+    wt.rows_per_image = 2;
+    wt.data_len = static_cast<uint32_t>(texels.size());
+    std::vector<uint8_t> wtv = bytes_of(wt);
+    wtv.insert(wtv.end(), texels.begin(), texels.end());
+    emit(setup, GpuOpcode::WriteTexture, wtv);
+    GpuCreateSampler2Payload sp;
+    std::memset(&sp, 0, sizeof sp);
+    sp.id = 901;
+    sp.max_anisotropy = 1;
+    sp.lod_max_clamp = 32.0f;
+    emit(setup, GpuOpcode::CreateSampler2, bytes_of(sp));
+    setup.create_shader_module(902, GpuShaderStage::Vertex, kTexturedTriangle);
+    setup.create_shader_module(903, GpuShaderStage::Fragment, kTexturedTriangle);
+    create_layouts(setup, 904, 905,
+                   {layout_entry(0, GpuShaderStageBits::Fragment, GpuBindingLayoutType::Texture, 0, 2),
+                    layout_entry(1, GpuShaderStageBits::Fragment, GpuBindingLayoutType::Sampler, 0)});
+    emit(setup, GpuOpcode::CreateRenderPipeline2, bytes_of(pipeline_to_bgra(906, 902, 903, 905)));
+    create_bind_group(setup, 907, 904, {bg_entry(0, GpuBindResourceType::TextureView, 900), bg_entry(1, GpuBindResourceType::Sampler, 901)});
+    auto bad_view = bg_entry(0, GpuBindResourceType::TextureView, 900);
+    bad_view.view.base_mip_level = 5;  // the texture has one mip: an invalid view, an invalid group
+    bad_view.view.mip_level_count = 1;
+    create_bind_group(setup, 908, 904, {bad_view, bg_entry(1, GpuBindResourceType::Sampler, 901)});
+    auto long_view = bg_entry(0, GpuBindResourceType::TextureView, 900);
+    long_view.view.mip_level_count = 4;  // past the one mip: clamped, a valid group
+    create_bind_group(setup, 909, 904, {long_view, bg_entry(1, GpuBindResourceType::Sampler, 901)});
+    run(ex, setup);
+    ex.wait_idle();
+    ex.poll();
+    const ExecutorStats mid = ex.stats();
+    CHECK(mid.invalid_bind_groups == before.invalid_bind_groups + 1);  // 908 only
+    CHECK(mid.device_errors == before.device_errors + 1);               // its creation error, counted once
+
+    gpu::CommandEncoder frame;
+    frame.begin_frame();
+    auto pass = swapchain_pass(GpuLoadOp::Clear, 0, 0, 0, 1);
+    frame.emit_packet(GpuOpcode::BeginRenderPass, &pass, sizeof pass);
+    frame.set_pipeline(906);
+    set_bind_group2(frame, 0, 908);  // invalid: never encoded, the draw is skipped
+    frame.draw(3);
+    set_bind_group2(frame, 0, 909);  // the clamped view: draws
+    frame.draw(3);
+    set_bind_group2(frame, 0, 907);
+    frame.draw(3);
+    frame.emit_packet(GpuOpcode::EndRenderPass, nullptr, 0);
+    frame.present();
+    run(ex, frame);
+    ex.wait_idle();
+    ex.poll();
+    const ExecutorStats& after = ex.stats();
+    CHECK(after.skip_invalid_bind_group == mid.skip_invalid_bind_group + 1);
+    CHECK(after.skip_invalid_bind_group_sets == mid.skip_invalid_bind_group_sets + 1);
+    CHECK(after.draws == mid.draws + 2);
+    CHECK(after.device_errors == mid.device_errors);  // the command buffer is valid: no cascade
+    CHECK(frame_is(ex, {0, 255, 0, 255}));             // the other draws rendered
+    CHECK(ex.stats_json().find("\"skip_invalid_bind_group\": ") != std::string::npos);
+}
+
 const char* kCompute = R"(
 @group(0) @binding(0) var<storage, read_write> out: array<u32>;
 @compute @workgroup_size(4) fn cs_main(@builtin(local_invocation_index) i: u32) { out[i] = i * 2u + 1u; }
@@ -423,6 +508,622 @@ void test_compute(NativeExecutor& ex) {
     CHECK(ex.stats().dispatches == before.dispatches + 1);
     CHECK(ex.stats().dispatches_skipped == before.dispatches_skipped + 1);
     CHECK(ex.stats().device_errors == before.device_errors);
+}
+
+// A texture copy ends the open compute pass; the title's compute pipeline is still current, so the dispatches after
+// the copy (direct and indirect) run on it instead of hitting Dawn's "No pipeline set".
+void test_compute_pipeline_survives_copy(NativeExecutor& ex) {
+    const ExecutorStats before = ex.stats();
+    gpu::CommandEncoder setup;
+    setup.create_buffer(170, GpuBufferUsage::Storage | GpuBufferUsage::CopySrc, 16);
+    setup.create_buffer(171, GpuBufferUsage::Indirect | GpuBufferUsage::CopyDst, 12);
+    const uint32_t args[3] = {1, 1, 1};
+    setup.write_buffer(171, 0, args, 12);
+    setup.create_shader_module(172, GpuShaderStage::Compute, kCompute);
+    create_layouts(setup, 173, 174, {layout_entry(0, GpuShaderStageBits::Compute, GpuBindingLayoutType::Buffer, 1)});
+    GpuCreateComputePipeline2Payload cp;
+    std::memset(&cp, 0, sizeof cp);
+    cp.id = 175;
+    cp.cs_module_id = 172;
+    cp.pipeline_layout_id = 174;
+    emit(setup, GpuOpcode::CreateComputePipeline2, bytes_of(cp));
+    create_bind_group(setup, 176, 173, {bg_entry(0, GpuBindResourceType::Buffer, 170)});
+    emit(setup, GpuOpcode::CreateTexture2,
+         bytes_of(texture2(177, 4, 4, GpuTextureUsage::TextureBinding | GpuTextureUsage::CopyDst | GpuTextureUsage::CopySrc, 22)));
+    emit(setup, GpuOpcode::CreateTexture2,
+         bytes_of(texture2(178, 4, 4, GpuTextureUsage::TextureBinding | GpuTextureUsage::CopyDst, 22)));
+    run(ex, setup);
+
+    auto copy = [] {
+        GpuCopyTexturePayload c;
+        std::memset(&c, 0, sizeof c);
+        c.dst_id = 178;
+        c.src_id = 177;
+        c.width = 2;
+        c.height = 2;
+        c.depth_or_layers = 1;
+        return c;
+    };
+    gpu::CommandEncoder frame;
+    frame.begin_frame();
+    frame.set_compute_pipeline(175);
+    set_bind_group2(frame, 0, 176);
+    frame.dispatch_compute(1, 1, 1);
+    emit(frame, kGpuOpcodeCopyTexture, bytes_of(copy()));
+    frame.dispatch_compute(1, 1, 1);
+    emit(frame, kGpuOpcodeCopyTexture, bytes_of(copy()));
+    frame.indirect(GpuOpcode::DispatchIndirect, 171, 0);
+    frame.present();
+    run(ex, frame);
+    ex.wait_idle();
+    CHECK(ex.stats().dispatches == before.dispatches + 3);
+    CHECK(ex.stats().device_errors == before.device_errors);
+    gpu::CommandEncoder done;
+    done.destroy_resource(177);
+    done.destroy_resource(178);
+    run(ex, done);
+}
+
+// Bind groups survive a copy that ended the pass: out[i] += 1 runs before and after the copy with the group bound
+// once, so the buffer reads back +2 per element (real values; a missing binding would error or leave +1).
+const char* kComputeInc = R"(
+@group(0) @binding(0) var<storage, read_write> out: array<u32>;
+@compute @workgroup_size(4) fn cs_main(@builtin(local_invocation_index) i: u32) { out[i] = out[i] + 1u; }
+)";
+
+void test_bindings_survive_copy(NativeExecutor& ex) {
+    const ExecutorStats before = ex.stats();
+    gpu::CommandEncoder setup;
+    setup.create_buffer(190, GpuBufferUsage::Storage | GpuBufferUsage::CopySrc | GpuBufferUsage::CopyDst, 16);
+    const uint32_t init[4] = {10, 20, 30, 40};
+    setup.write_buffer(190, 0, init, 16);
+    setup.create_buffer(191, GpuBufferUsage::Indirect | GpuBufferUsage::CopyDst, 12);
+    const uint32_t args[3] = {1, 1, 1};
+    setup.write_buffer(191, 0, args, 12);
+    setup.create_shader_module(192, GpuShaderStage::Compute, kComputeInc);
+    create_layouts(setup, 193, 194, {layout_entry(0, GpuShaderStageBits::Compute, GpuBindingLayoutType::Buffer, 1)});
+    GpuCreateComputePipeline2Payload cp;
+    std::memset(&cp, 0, sizeof cp);
+    cp.id = 195;
+    cp.cs_module_id = 192;
+    cp.pipeline_layout_id = 194;
+    emit(setup, GpuOpcode::CreateComputePipeline2, bytes_of(cp));
+    create_bind_group(setup, 196, 193, {bg_entry(0, GpuBindResourceType::Buffer, 190)});
+    emit(setup, GpuOpcode::CreateTexture2,
+         bytes_of(texture2(197, 4, 4, GpuTextureUsage::TextureBinding | GpuTextureUsage::CopyDst | GpuTextureUsage::CopySrc, 22)));
+    emit(setup, GpuOpcode::CreateTexture2,
+         bytes_of(texture2(198, 4, 4, GpuTextureUsage::TextureBinding | GpuTextureUsage::CopyDst, 22)));
+    run(ex, setup);
+    auto copy = [] {
+        GpuCopyTexturePayload c;
+        std::memset(&c, 0, sizeof c);
+        c.dst_id = 198;
+        c.src_id = 197;
+        c.width = 2;
+        c.height = 2;
+        c.depth_or_layers = 1;
+        return c;
+    };
+    gpu::CommandEncoder frame;
+    frame.begin_frame();
+    frame.set_compute_pipeline(195);
+    set_bind_group2(frame, 0, 196);
+    frame.dispatch_compute(1, 1, 1);
+    emit(frame, kGpuOpcodeCopyTexture, bytes_of(copy()));
+    frame.dispatch_compute(1, 1, 1);
+    emit(frame, kGpuOpcodeCopyTexture, bytes_of(copy()));
+    frame.indirect(GpuOpcode::DispatchIndirect, 191, 0);
+    frame.present();
+    run(ex, frame);
+    ex.wait_idle();
+    std::vector<uint8_t> out;
+    std::string err;
+    CHECK(ex.read_buffer(190, 0, 16, &out, &err));
+    const uint32_t want[4] = {13, 23, 33, 43};
+    CHECK(out.size() == 16 && std::memcmp(out.data(), want, 16) == 0);
+    CHECK(ex.stats().dispatches == before.dispatches + 3);
+    CHECK(ex.stats().device_errors == before.device_errors);
+    gpu::CommandEncoder done;
+    done.destroy_resource(197);
+    done.destroy_resource(198);
+    run(ex, done);
+}
+
+// A draw after a copy inside the render pass: the pipeline and bind group were set once before the copy.
+void test_render_bindings_survive_copy(NativeExecutor& ex) {
+    const ExecutorStats before = ex.stats();
+    gpu::CommandEncoder setup;
+    emit(setup, GpuOpcode::CreateTexture2,
+         bytes_of(texture2(200, 2, 2, GpuTextureUsage::TextureBinding | GpuTextureUsage::CopyDst | GpuTextureUsage::CopySrc, 22)));
+    emit(setup, GpuOpcode::CreateTexture2,
+         bytes_of(texture2(201, 2, 2, GpuTextureUsage::TextureBinding | GpuTextureUsage::CopyDst, 22)));
+    std::vector<uint8_t> texels(256 + 8, 0);
+    for (int y = 0; y < 2; ++y)
+        for (int x = 0; x < 2; ++x) {
+            texels[y * 256 + x * 4 + 0] = 255;
+            texels[y * 256 + x * 4 + 1] = 128;
+            texels[y * 256 + x * 4 + 3] = 255;
+        }
+    GpuWriteTexturePayload wt;
+    std::memset(&wt, 0, sizeof wt);
+    wt.texture_id = 200;
+    wt.width = 2;
+    wt.height = 2;
+    wt.depth_or_layers = 1;
+    wt.bytes_per_row = 256;
+    wt.rows_per_image = 2;
+    wt.data_len = static_cast<uint32_t>(texels.size());
+    std::vector<uint8_t> wtv = bytes_of(wt);
+    wtv.insert(wtv.end(), texels.begin(), texels.end());
+    emit(setup, GpuOpcode::WriteTexture, wtv);
+    GpuCreateSampler2Payload sp;
+    std::memset(&sp, 0, sizeof sp);
+    sp.id = 202;
+    sp.max_anisotropy = 1;
+    sp.lod_max_clamp = 32.0f;
+    emit(setup, GpuOpcode::CreateSampler2, bytes_of(sp));
+    setup.create_shader_module(203, GpuShaderStage::Vertex, kTexturedTriangle);
+    setup.create_shader_module(204, GpuShaderStage::Fragment, kTexturedTriangle);
+    create_layouts(setup, 205, 206,
+                   {layout_entry(0, GpuShaderStageBits::Fragment, GpuBindingLayoutType::Texture, 0, 2),
+                    layout_entry(1, GpuShaderStageBits::Fragment, GpuBindingLayoutType::Sampler, 0)});
+    emit(setup, GpuOpcode::CreateRenderPipeline2, bytes_of(pipeline_to_bgra(207, 203, 204, 206)));
+    create_bind_group(setup, 208, 205, {bg_entry(0, GpuBindResourceType::TextureView, 200), bg_entry(1, GpuBindResourceType::Sampler, 202)});
+    run(ex, setup);
+
+    GpuCopyTexturePayload c;
+    std::memset(&c, 0, sizeof c);
+    c.dst_id = 201;
+    c.src_id = 200;
+    c.width = 2;
+    c.height = 2;
+    c.depth_or_layers = 1;
+    gpu::CommandEncoder frame;
+    frame.begin_frame();
+    auto pass = swapchain_pass(GpuLoadOp::Clear, 0, 0, 0, 1);
+    frame.emit_packet(GpuOpcode::BeginRenderPass, &pass, sizeof pass);
+    frame.set_pipeline(207);
+    set_bind_group2(frame, 0, 208);
+    emit(frame, kGpuOpcodeCopyTexture, bytes_of(c));
+    frame.draw(3);
+    emit(frame, kGpuOpcodeCopyTexture, bytes_of(c));
+    frame.draw(3);
+    frame.emit_packet(GpuOpcode::EndRenderPass, nullptr, 0);
+    frame.present();
+    run(ex, frame);
+    ex.wait_idle();
+    ex.poll();
+    CHECK(ex.stats().device_errors == before.device_errors);
+    CHECK(ex.stats().draws == before.draws + 2);
+    CHECK(ex.stats().draws_skipped == before.draws_skipped);
+    CHECK(frame_is(ex, {0, 128, 255, 255}));
+    gpu::CommandEncoder done;
+    done.destroy_resource(200);
+    done.destroy_resource(201);
+    run(ex, done);
+}
+
+// Two writable storage bindings in two groups: bound to the same buffer they alias, which WebGPU rejects
+// when the command buffer is finished.
+const char* kComputeAlias = R"(
+@group(0) @binding(0) var<storage, read_write> a: array<u32>;
+@group(1) @binding(0) var<storage, read_write> b: array<u32>;
+@compute @workgroup_size(4) fn cs_main(@builtin(local_invocation_index) i: u32) { a[i] = i; b[i] = i + 9u; }
+)";
+
+// split_passes: a compute pass that fails validation (writable storage aliasing) loses only itself; the
+// render pass and the compute pass after it in the same frame still run and the frame is presented.
+// Without it (the default) the frame is one command buffer.
+void split_passes_frame(NativeExecutor& ex, bool split) {
+    const ExecutorStats before = ex.stats();
+    gpu::CommandEncoder setup;
+    setup.create_buffer(3000, GpuBufferUsage::Storage | GpuBufferUsage::CopySrc, 16);
+    setup.create_buffer(3001, GpuBufferUsage::Storage | GpuBufferUsage::CopySrc, 16);
+    setup.create_shader_module(3002, GpuShaderStage::Compute, kComputeAlias);
+    create_layouts(setup, 3003, 3012, {layout_entry(0, GpuShaderStageBits::Compute, GpuBindingLayoutType::Buffer, 1)});
+    std::vector<uint8_t> pl;
+    append(pl, GpuCreatePipelineLayoutPayload{3004, 2, 0, 0, 0});
+    append(pl, uint32_t{3003});
+    append(pl, uint32_t{3003});
+    emit(setup, GpuOpcode::CreatePipelineLayout, pl);
+    GpuCreateComputePipeline2Payload cp;
+    std::memset(&cp, 0, sizeof cp);
+    cp.id = 3005;
+    cp.cs_module_id = 3002;
+    cp.pipeline_layout_id = 3004;
+    emit(setup, GpuOpcode::CreateComputePipeline2, bytes_of(cp));
+    create_bind_group(setup, 3006, 3003, {bg_entry(0, GpuBindResourceType::Buffer, 3000)});
+    create_bind_group(setup, 3013, 3003, {bg_entry(0, GpuBindResourceType::Buffer, 3000)});
+    setup.create_shader_module(3007, GpuShaderStage::Compute, kCompute);
+    create_layouts(setup, 3008, 3009, {layout_entry(0, GpuShaderStageBits::Compute, GpuBindingLayoutType::Buffer, 1)});
+    cp.id = 3010;
+    cp.cs_module_id = 3007;
+    cp.pipeline_layout_id = 3009;
+    emit(setup, GpuOpcode::CreateComputePipeline2, bytes_of(cp));
+    create_bind_group(setup, 3011, 3008, {bg_entry(0, GpuBindResourceType::Buffer, 3001)});
+    run(ex, setup);
+    ex.wait_idle();
+    ex.poll();
+    const uint64_t setup_errors = ex.stats().device_errors;
+    CHECK(setup_errors == before.device_errors);
+
+    gpu::CommandEncoder frame;
+    frame.begin_frame();
+    frame.set_compute_pipeline(3005);  // group 1 never bound: the pass is invalid
+    set_bind_group2(frame, 0, 3006);
+    frame.dispatch_compute(1);
+    auto green = swapchain_pass(GpuLoadOp::Clear, 0.0f, 1.0f, 0.0f, 1.0f);
+    frame.emit_packet(GpuOpcode::BeginRenderPass, &green, sizeof green);
+    frame.emit_packet(GpuOpcode::EndRenderPass, nullptr, 0);
+    frame.set_compute_pipeline(3010);  // a valid pass after it
+    set_bind_group2(frame, 0, 3011);
+    frame.dispatch_compute(1);
+    frame.present();
+    run(ex, frame);
+    ex.wait_idle();
+    ex.poll();
+    if (!split) {
+        CHECK(ex.stats().command_buffers == before.command_buffers + 1);  // the whole frame in one buffer
+        return;
+    }
+    std::vector<uint8_t> out;
+    std::string err;
+    CHECK(ex.read_buffer(3000, 0, 16, &out, &err));  // the invalid pass was rejected (its writes never land) ...
+    CHECK(out == std::vector<uint8_t>(16, 0));
+    CHECK(frame_is(ex, {0, 255, 0, 255}));             // ... and the rest of the frame was not
+    CHECK(ex.read_buffer(3001, 0, 16, &out, &err));
+    const uint32_t want[4] = {1, 3, 5, 7};
+    CHECK(out.size() == 16 && std::memcmp(out.data(), want, 16) == 0);
+    CHECK(ex.stats().command_buffers >= before.command_buffers + 3);
+}
+
+// split_passes is opt-in (ExecutorOptions::split_passes): split, the passes a bad pass used to take down
+// with it run, and in the in-world scene some of them stall the GPU long enough to stop the live executor.
+void test_split_passes(NativeExecutor& shared) {
+    CHECK(!ExecutorOptions{}.split_passes);
+    split_passes_frame(shared, false);
+    ExecutorOptions opts;
+    opts.width = kW;
+    opts.height = kH;
+    opts.split_passes = true;
+    NativeExecutor::CreateStatus status;
+    std::string error;
+    auto ex = NativeExecutor::create(opts, &status, &error);
+    if (!ex) {
+        std::fprintf(stderr, "FAIL: split-passes NativeExecutor::create: %s\n", error.c_str());
+        ++g_failures;
+        return;
+    }
+    split_passes_frame(*ex, true);
+}
+
+// ---- usage scopes (usage_scope_model.h) ----
+
+void test_usage_scopes(NativeExecutor& ex, bool snapshots);
+
+// Usage-scope snapshots are opt-in (ExecutorOptions::usage_snapshots, --usage-snapshots).
+void test_usage_snapshots(NativeExecutor& shared) {
+    CHECK(!ExecutorOptions{}.usage_snapshots);
+    test_usage_scopes(shared, false);
+    ExecutorOptions opts;
+    opts.width = kW;
+    opts.height = kH;
+    opts.usage_snapshots = true;
+    NativeExecutor::CreateStatus status;
+    std::string error;
+    auto ex = NativeExecutor::create(opts, &status, &error);
+    if (!ex) {
+        std::fprintf(stderr, "FAIL: usage-snapshots NativeExecutor::create: %s\n", error.c_str());
+        ++g_failures;
+        return;
+    }
+    test_usage_scopes(*ex, true);
+}
+
+const char* kUniformAndStorage = R"(
+@group(0) @binding(0) var<uniform> u: vec4<u32>;
+@group(0) @binding(1) var<storage, read_write> o: array<u32>;
+@compute @workgroup_size(4) fn cs_main(@builtin(local_invocation_index) i: u32) { o[i] = u[i] + 1u; }
+)";
+const char* kFragWrite = R"(
+@group(0) @binding(0) var<storage, read_write> o: array<u32>;
+@vertex fn vs_main(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {
+  var p = array<vec2f, 3>(vec2f(-1.0, -1.0), vec2f(3.0, -1.0), vec2f(-1.0, 3.0));
+  return vec4f(p[i], 0.0, 1.0);
+}
+@fragment fn fs_main() -> @location(0) vec4f { o[0] = 7u; return vec4f(1.0, 0.0, 0.0, 1.0); }
+)";
+const char* kFragReadUniform = R"(
+@group(0) @binding(0) var<uniform> u: vec4<u32>;
+@vertex fn vs_main(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {
+  var p = array<vec2f, 3>(vec2f(-1.0, -1.0), vec2f(3.0, -1.0), vec2f(-1.0, 3.0));
+  return vec4f(p[i], 0.0, 1.0);
+}
+@fragment fn fs_main() -> @location(0) vec4f {
+  if (u.x == 7u) { return vec4f(0.0, 1.0, 0.0, 1.0); }
+  return vec4f(0.0, 0.0, 1.0, 1.0);
+}
+)";
+const char* kMipCopy = R"(
+@group(0) @binding(0) var src: texture_2d<f32>;
+@group(0) @binding(1) var dst: texture_storage_2d<rgba8unorm, write>;
+@compute @workgroup_size(1) fn cs_main() { textureStore(dst, vec2i(0, 0), textureLoad(src, vec2i(0, 0), 0)); }
+)";
+
+// One buffer bound as a uniform and as read-write storage (disjoint ranges) in one dispatch: the uniform is
+// bound from a snapshot. Two draws of one render pass, the first writing a buffer as storage, the second
+// reading it as a uniform: the pass splits there and the read sees the write. A texture sampled (all mips)
+// while one of its mips is a storage target: the sampled view comes from a snapshot. No device errors.
+// `snapshots` = ExecutorOptions::usage_snapshots of `ex`; off (the default), no snapshot is taken (the
+// in-world scene's ~950 GB of snapshot copies came with a GPU hang), the render pass split stays.
+void test_usage_scopes(NativeExecutor& ex, bool snapshots) {
+    const ExecutorStats before = ex.stats();
+    const uint32_t ubo_storage = GpuBufferUsage::Uniform | GpuBufferUsage::Storage | GpuBufferUsage::CopyDst | GpuBufferUsage::CopySrc;
+    gpu::CommandEncoder setup;
+    // compute: uniform [0, 16) and storage [256, 272) of buffer 3100
+    setup.create_buffer(3100, ubo_storage, 512);
+    const uint32_t init[4] = {10, 20, 30, 40};
+    setup.write_buffer(3100, 0, init, 16);
+    setup.create_shader_module(3101, GpuShaderStage::Compute, kUniformAndStorage);
+    create_layouts(setup, 3102, 3103,
+                   {layout_entry(0, GpuShaderStageBits::Compute, GpuBindingLayoutType::Buffer, 0),
+                    layout_entry(1, GpuShaderStageBits::Compute, GpuBindingLayoutType::Buffer, 1)});
+    GpuCreateComputePipeline2Payload cp;
+    std::memset(&cp, 0, sizeof cp);
+    cp.id = 3104;
+    cp.cs_module_id = 3101;
+    cp.pipeline_layout_id = 3103;
+    emit(setup, GpuOpcode::CreateComputePipeline2, bytes_of(cp));
+    auto ub = bg_entry(0, GpuBindResourceType::Buffer, 3100);
+    ub.size = 16;
+    auto sb = bg_entry(1, GpuBindResourceType::Buffer, 3100);
+    sb.offset = 256;
+    sb.size = 16;
+    create_bind_group(setup, 3105, 3102, {ub, sb});
+    // both bindings null: a uniform dummy and a read-write storage dummy, which must not be one buffer
+    create_bind_group(setup, 3106, 3102,
+                      {bg_entry(0, GpuBindResourceType::Buffer, 0), bg_entry(1, GpuBindResourceType::Buffer, 0)});
+    // render: draw 1 writes buffer 3110 [0, 16) as storage, draw 2 reads it as a uniform
+    setup.create_buffer(3110, ubo_storage, 256);
+    setup.create_shader_module(3111, GpuShaderStage::Vertex, kFragWrite);
+    setup.create_shader_module(3112, GpuShaderStage::Fragment, kFragWrite);
+    setup.create_shader_module(3113, GpuShaderStage::Vertex, kFragReadUniform);
+    setup.create_shader_module(3114, GpuShaderStage::Fragment, kFragReadUniform);
+    create_layouts(setup, 3115, 3116, {layout_entry(0, GpuShaderStageBits::Fragment, GpuBindingLayoutType::Buffer, 1)});
+    create_layouts(setup, 3117, 3118, {layout_entry(0, GpuShaderStageBits::Fragment, GpuBindingLayoutType::Buffer, 0)});
+    emit(setup, GpuOpcode::CreateRenderPipeline2, bytes_of(pipeline_to_bgra(3119, 3111, 3112, 3116)));
+    emit(setup, GpuOpcode::CreateRenderPipeline2, bytes_of(pipeline_to_bgra(3120, 3113, 3114, 3118)));
+    auto wb = bg_entry(0, GpuBindResourceType::Buffer, 3110);
+    wb.size = 16;
+    create_bind_group(setup, 3121, 3115, {wb});
+    create_bind_group(setup, 3122, 3117, {wb});
+    // texture: 4x4 rgba8unorm with 2 mips; mip 0 uploaded, mip 1 written from it
+    auto tex = texture2(3130, 4, 4,
+                        GpuTextureUsage::TextureBinding | GpuTextureUsage::StorageBinding | GpuTextureUsage::CopyDst |
+                            GpuTextureUsage::CopySrc,
+                        22);
+    tex.mip_levels = 2;
+    emit(setup, GpuOpcode::CreateTexture2, bytes_of(tex));
+    std::vector<uint8_t> texels(256 * 3 + 16, 0);
+    for (int y = 0; y < 4; ++y)
+        for (int x = 0; x < 4; ++x) {
+            uint8_t* t = &texels[size_t(y) * 256 + size_t(x) * 4];
+            t[0] = 200;
+            t[1] = 100;
+            t[2] = 50;
+            t[3] = 255;
+        }
+    GpuWriteTexturePayload wt;
+    std::memset(&wt, 0, sizeof wt);
+    wt.texture_id = 3130;
+    wt.width = 4;
+    wt.height = 4;
+    wt.depth_or_layers = 1;
+    wt.bytes_per_row = 256;
+    wt.rows_per_image = 4;
+    wt.data_len = static_cast<uint32_t>(texels.size());
+    std::vector<uint8_t> wtv = bytes_of(wt);
+    wtv.insert(wtv.end(), texels.begin(), texels.end());
+    emit(setup, GpuOpcode::WriteTexture, wtv);
+    setup.create_shader_module(3131, GpuShaderStage::Compute, kMipCopy);
+    GpuBindGroupLayoutEntry st = layout_entry(1, GpuShaderStageBits::Compute, GpuBindingLayoutType::StorageTexture,
+                                              static_cast<uint8_t>(GpuStorageTextureAccess::WriteOnly), 2);
+    st.storage_format = 22;
+    create_layouts(setup, 3132, 3133, {layout_entry(0, GpuShaderStageBits::Compute, GpuBindingLayoutType::Texture, 0, 2), st});
+    cp.id = 3134;
+    cp.cs_module_id = 3131;
+    cp.pipeline_layout_id = 3133;
+    emit(setup, GpuOpcode::CreateComputePipeline2, bytes_of(cp));
+    auto sv = bg_entry(0, GpuBindResourceType::TextureView, 3130);
+    sv.view.dimension = 2;
+    auto wv = bg_entry(1, GpuBindResourceType::TextureView, 3130);
+    wv.view.dimension = 2;
+    wv.view.base_mip_level = 1;
+    wv.view.mip_level_count = 1;
+    create_bind_group(setup, 3135, 3132, {sv, wv});
+    run(ex, setup);
+    ex.wait_idle();
+    ex.poll();
+    CHECK(ex.stats().device_errors == before.device_errors);
+
+    gpu::CommandEncoder frame;
+    frame.begin_frame();
+    frame.set_compute_pipeline(3104);
+    set_bind_group2(frame, 0, 3105);
+    frame.dispatch_compute(1);
+    set_bind_group2(frame, 0, 3106);
+    frame.dispatch_compute(1);
+    frame.set_compute_pipeline(3134);
+    set_bind_group2(frame, 0, 3135);
+    frame.dispatch_compute(1);
+    auto pass = swapchain_pass(GpuLoadOp::Clear, 0, 0, 0, 1);
+    frame.emit_packet(GpuOpcode::BeginRenderPass, &pass, sizeof pass);
+    frame.set_pipeline(3119);
+    set_bind_group2(frame, 0, 3121);
+    frame.draw(3);
+    frame.set_pipeline(3120);
+    set_bind_group2(frame, 0, 3122);
+    frame.draw(3);
+    frame.emit_packet(GpuOpcode::EndRenderPass, nullptr, 0);
+    frame.present();
+    run(ex, frame);
+    ex.wait_idle();
+    ex.poll();
+    const ExecutorStats& after = ex.stats();
+    CHECK(after.device_errors == before.device_errors);
+    CHECK(after.usage_buffer_snapshots == before.usage_buffer_snapshots + 1);
+    CHECK(after.usage_scope_splits == before.usage_scope_splits + 1);
+    CHECK(after.usage_snapshot_skipped == before.usage_snapshot_skipped);
+    CHECK(after.dispatches_skipped == before.dispatches_skipped);
+    CHECK(after.draws_skipped == before.draws_skipped);
+    if (!snapshots) {
+        // off: the 16-byte uniform range is a small snapshot (under usage_snapshot_cap); the sampled texture is
+        // left to the aliasing pass, which binds a twin of it
+        CHECK(after.usage_small_snapshots == before.usage_small_snapshots + 1);
+        CHECK(after.usage_texture_snapshots == before.usage_texture_snapshots);
+        CHECK(after.usage_snapshot_splits == before.usage_snapshot_splits + 1);
+        CHECK(after.usage_snapshots_off == before.usage_snapshots_off + 1);
+        CHECK(after.storage_tex_alias_copies == before.storage_tex_alias_copies + 1);
+    } else {
+        CHECK(after.usage_texture_snapshots == before.usage_texture_snapshots + 1);
+        CHECK(after.usage_snapshot_splits == before.usage_snapshot_splits + 2);
+    }
+    std::vector<uint8_t> out;
+    std::string err;
+    CHECK(ex.read_buffer(3100, 256, 16, &out, &err));
+    const uint32_t want[4] = {11, 21, 31, 41};
+    CHECK(out.size() == 16 && std::memcmp(out.data(), want, 16) == 0);
+    std::vector<uint8_t> px;
+    uint32_t w = 0, h = 0;
+    CHECK(ex.read_texture(3130, 1, &px, &w, &h, &err) && w == 2 && h == 2);
+    CHECK(px.size() == 16 && px[0] == 200 && px[1] == 100 && px[2] == 50 && px[3] == 255);
+    CHECK(frame_is(ex, {0, 255, 0, 255}));  // the second draw read the first one's write
+}
+
+const char* kFragReadWriteBig = R"(
+@group(0) @binding(0) var<storage, read> big: array<u32>;
+@group(0) @binding(1) var<storage, read_write> o: array<u32>;
+@vertex fn vs_main(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {
+  var p = array<vec2f, 3>(vec2f(-1.0, -1.0), vec2f(3.0, -1.0), vec2f(-1.0, 3.0));
+  return vec4f(p[i], 0.0, 1.0);
+}
+@fragment fn fs_main() -> @location(0) vec4f { o[0] = big[1u]; return vec4f(1.0, 0.0, 0.0, 1.0); }
+)";
+const char* kTwoTexWriters = R"(
+@group(0) @binding(0) var a: texture_storage_2d<rgba8unorm, write>;
+@group(0) @binding(1) var b: texture_storage_2d<rgba8unorm, write>;
+@compute @workgroup_size(1) fn cs_main() {
+  textureStore(a, vec2i(0, 0), vec4f(1.0, 0.0, 0.0, 1.0));
+  textureStore(b, vec2i(1, 0), vec4f(0.0, 1.0, 0.0, 1.0));
+}
+)";
+
+// Conflicts nothing cheap can fix are skipped instead of recorded (Dawn would reject the whole command buffer
+// and the frame would be lost): a render draw reading 5 MiB of a buffer as read-only storage while writing
+// another range of it (a snapshot over usage_snapshot_cap), and a dispatch writing one texture mip through two
+// storage bindings (writable storage texture aliasing). The other draws / dispatches of the frame run, and
+// no device error is raised.
+void test_usage_scope_skips(NativeExecutor& ex) {
+    const ExecutorStats before = ex.stats();
+    const uint64_t big = 5ull << 20;
+    gpu::CommandEncoder setup;
+    setup.create_buffer(3200, GpuBufferUsage::Storage | GpuBufferUsage::CopyDst | GpuBufferUsage::CopySrc, big + 256);
+    setup.create_shader_module(3201, GpuShaderStage::Vertex, kFragReadWriteBig);
+    setup.create_shader_module(3202, GpuShaderStage::Fragment, kFragReadWriteBig);
+    create_layouts(setup, 3203, 3204,
+                   {layout_entry(0, GpuShaderStageBits::Fragment, GpuBindingLayoutType::Buffer, 2),
+                    layout_entry(1, GpuShaderStageBits::Fragment, GpuBindingLayoutType::Buffer, 1)});
+    emit(setup, GpuOpcode::CreateRenderPipeline2, bytes_of(pipeline_to_bgra(3205, 3201, 3202, 3204)));
+    auto rb = bg_entry(0, GpuBindResourceType::Buffer, 3200);
+    rb.size = big;
+    auto wb = bg_entry(1, GpuBindResourceType::Buffer, 3200);
+    wb.offset = big;
+    wb.size = 16;
+    create_bind_group(setup, 3206, 3203, {rb, wb});
+    // the green draw: a uniform holding 7 (kFragReadUniform)
+    setup.create_buffer(3210, GpuBufferUsage::Uniform | GpuBufferUsage::CopyDst, 16);
+    const uint32_t seven[4] = {7, 0, 0, 0};
+    setup.write_buffer(3210, 0, seven, 16);
+    setup.create_shader_module(3211, GpuShaderStage::Vertex, kFragReadUniform);
+    setup.create_shader_module(3212, GpuShaderStage::Fragment, kFragReadUniform);
+    create_layouts(setup, 3213, 3214, {layout_entry(0, GpuShaderStageBits::Fragment, GpuBindingLayoutType::Buffer, 0)});
+    emit(setup, GpuOpcode::CreateRenderPipeline2, bytes_of(pipeline_to_bgra(3215, 3211, 3212, 3214)));
+    auto ub = bg_entry(0, GpuBindResourceType::Buffer, 3210);
+    ub.size = 16;
+    create_bind_group(setup, 3216, 3213, {ub});
+    // compute: two write-only views of mip 0 of one texture, then a plain dispatch writing a buffer
+    emit(setup, GpuOpcode::CreateTexture2,
+         bytes_of(texture2(3220, 4, 4, GpuTextureUsage::StorageBinding | GpuTextureUsage::CopySrc, 22)));
+    setup.create_shader_module(3221, GpuShaderStage::Compute, kTwoTexWriters);
+    GpuBindGroupLayoutEntry sa = layout_entry(0, GpuShaderStageBits::Compute, GpuBindingLayoutType::StorageTexture,
+                                              static_cast<uint8_t>(GpuStorageTextureAccess::WriteOnly), 2);
+    sa.storage_format = 22;
+    GpuBindGroupLayoutEntry sb = sa;
+    sb.binding = 1;
+    create_layouts(setup, 3222, 3223, {sa, sb});
+    GpuCreateComputePipeline2Payload cp;
+    std::memset(&cp, 0, sizeof cp);
+    cp.id = 3224;
+    cp.cs_module_id = 3221;
+    cp.pipeline_layout_id = 3223;
+    emit(setup, GpuOpcode::CreateComputePipeline2, bytes_of(cp));
+    auto ta = bg_entry(0, GpuBindResourceType::TextureView, 3220);
+    ta.view.dimension = 2;
+    ta.view.mip_level_count = 1;
+    auto tb = ta;
+    tb.binding = 1;
+    create_bind_group(setup, 3225, 3222, {ta, tb});
+    setup.create_buffer(3230, GpuBufferUsage::Storage | GpuBufferUsage::CopySrc, 16);
+    setup.create_shader_module(3231, GpuShaderStage::Compute, kCompute);
+    create_layouts(setup, 3232, 3233, {layout_entry(0, GpuShaderStageBits::Compute, GpuBindingLayoutType::Buffer, 1)});
+    cp.id = 3234;
+    cp.cs_module_id = 3231;
+    cp.pipeline_layout_id = 3233;
+    emit(setup, GpuOpcode::CreateComputePipeline2, bytes_of(cp));
+    create_bind_group(setup, 3235, 3232, {bg_entry(0, GpuBindResourceType::Buffer, 3230)});
+    run(ex, setup);
+    ex.wait_idle();
+    ex.poll();
+    const ExecutorStats mid = ex.stats();
+    CHECK(mid.device_errors == before.device_errors);
+
+    gpu::CommandEncoder frame;
+    frame.begin_frame();
+    frame.set_compute_pipeline(3224);
+    set_bind_group2(frame, 0, 3225);
+    frame.dispatch_compute(1);  // skipped: writable storage texture aliasing
+    frame.set_compute_pipeline(3234);
+    set_bind_group2(frame, 0, 3235);
+    frame.dispatch_compute(1);
+    auto pass = swapchain_pass(GpuLoadOp::Clear, 0, 0, 0, 1);
+    frame.emit_packet(GpuOpcode::BeginRenderPass, &pass, sizeof pass);
+    frame.set_pipeline(3215);
+    set_bind_group2(frame, 0, 3216);
+    frame.draw(3);  // green
+    frame.set_pipeline(3205);
+    set_bind_group2(frame, 0, 3206);
+    frame.draw(3);  // skipped: a 5 MiB read-only range of the buffer it writes (no snapshot over the cap)
+    frame.emit_packet(GpuOpcode::EndRenderPass, nullptr, 0);
+    frame.present();
+    run(ex, frame);
+    ex.wait_idle();
+    ex.poll();
+    const ExecutorStats& after = ex.stats();
+    CHECK(after.device_errors == mid.device_errors);  // the command buffer is valid
+    CHECK(after.skip_usage_alias_texture == mid.skip_usage_alias_texture + 1);
+    CHECK(after.skip_usage_rw_buffer == mid.skip_usage_rw_buffer + 1);
+    CHECK(after.usage_snapshot_over_cap == mid.usage_snapshot_over_cap + 1);
+    CHECK(after.dispatches == mid.dispatches + 1);
+    CHECK(after.dispatches_skipped == mid.dispatches_skipped + 1);
+    CHECK(after.draws == mid.draws + 1);
+    CHECK(after.draws_skipped == mid.draws_skipped + 1);
+    CHECK(frame_is(ex, {0, 255, 0, 255}));  // the other draw rendered
+    std::vector<uint8_t> out;
+    std::string err;
+    CHECK(ex.read_buffer(3230, 0, 16, &out, &err));
+    const uint32_t want[4] = {1, 3, 5, 7};
+    CHECK(out.size() == 16 && std::memcmp(out.data(), want, 16) == 0);  // the other dispatch ran
+    CHECK(ex.stats_json().find("\"skip_usage_rw_buffer\": ") != std::string::npos);
 }
 
 // An explicit layout that does not fit the WGSL (binding 0 in the layout, binding 3 in the shader) gets
@@ -475,6 +1176,310 @@ void test_auto_layout_remap(NativeExecutor& ex) {
     CHECK(s.device_errors == before.device_errors);
 }
 
+// An indirect dispatch takes the same pre-dispatch steps as a direct one. The group 0 remap runs for it (binding 0
+// of the title's layout serves binding 3 of the shader, at the dynamic offset), and it is dropped, not run on the
+// previous pipeline, when the pipeline the title bound is not usable (here: an unknown pipeline ID).
+void test_indirect_dispatch_remaps_and_skips_invalid_pipeline(NativeExecutor& ex) {
+    const ExecutorStats before = ex.stats();
+    gpu::CommandEncoder setup;
+    setup.create_buffer(41000, GpuBufferUsage::Storage | GpuBufferUsage::CopySrc, 512);
+    setup.create_buffer(41001, GpuBufferUsage::Indirect | GpuBufferUsage::CopyDst, 12);
+    const uint32_t args[3] = {1, 1, 1};
+    setup.write_buffer(41001, 0, args, 12);
+    setup.create_shader_module(41002, GpuShaderStage::Compute, kComputeBinding3);
+    GpuBindGroupLayoutEntry le = layout_entry(0, GpuShaderStageBits::Compute, GpuBindingLayoutType::Buffer, 1);
+    le.flags = 1;  // hasDynamicOffset
+    create_layouts(setup, 41003, 41004, {le});
+    GpuCreateComputePipeline2Payload cp;
+    std::memset(&cp, 0, sizeof cp);
+    cp.id = 41005;
+    cp.cs_module_id = 41002;
+    cp.pipeline_layout_id = 41004;
+    emit(setup, GpuOpcode::CreateComputePipeline2, bytes_of(cp));
+    GpuBindGroupEntry2 be = bg_entry(0, GpuBindResourceType::Buffer, 41000);
+    be.size = 16;
+    create_bind_group(setup, 41006, 41003, {be});
+    run(ex, setup);
+
+    // Group 0 comes before the pipeline, so the remap is deferred to the dispatch (remap_before_dispatch).
+    gpu::CommandEncoder frame;
+    frame.begin_frame();
+    std::vector<uint8_t> sb;
+    append(sb, GpuSetBindGroup2Payload{0, 41006, 1, 0});
+    append(sb, uint32_t{256});
+    emit(frame, GpuOpcode::SetBindGroup2, sb);
+    frame.set_compute_pipeline(41005);
+    frame.indirect(GpuOpcode::DispatchIndirect, 41001, 0);
+    frame.present();
+    run(ex, frame);
+    ex.wait_idle();
+    std::vector<uint8_t> out;
+    std::string err;
+    CHECK(ex.read_buffer(41000, 256, 16, &out, &err));
+    const uint32_t want[4] = {2, 5, 8, 11};
+    CHECK(out.size() == 16 && std::memcmp(out.data(), want, 16) == 0);
+    const ExecutorStats mid = ex.stats();
+    CHECK(mid.auto_layout_remap_pipelines == before.auto_layout_remap_pipelines + 1);
+    CHECK(mid.remapped_bind_groups == before.remapped_bind_groups + 1);
+    CHECK(mid.remap_dynamic_offsets == before.remap_dynamic_offsets + 1);
+    CHECK(mid.dispatches == before.dispatches + 1);
+    CHECK(mid.device_errors == before.device_errors);
+
+    // The title now binds a pipeline that does not exist: the indirect dispatch is skipped and counted, not run on
+    // the earlier pipeline (still the one Dawn has set in the pass).
+    gpu::CommandEncoder skip;
+    skip.begin_frame();
+    skip.set_compute_pipeline(41005);
+    emit(skip, GpuOpcode::SetBindGroup2, sb);
+    skip.dispatch_compute(1, 1, 1);
+    skip.set_compute_pipeline(41999);
+    skip.indirect(GpuOpcode::DispatchIndirect, 41001, 0);
+    skip.present();
+    run(ex, skip);
+    ex.wait_idle();
+    const ExecutorStats after = ex.stats();
+    CHECK(after.dispatches == mid.dispatches + 1);
+    CHECK(after.dispatches_skipped == mid.dispatches_skipped + 1);
+    CHECK(after.device_errors == mid.device_errors);
+}
+
+// A compute WGSL that binds @group(3) (as the pack's mesh-to-compute translations do) under a title
+// layout with group 0 only: the layout is fitted (group 3 from the WGSL), the pipeline compiles, a
+// pass that does not bind group 3 gets a dummy there, and one that binds its own group 3 keeps it.
+const char* kComputeGroup3 = R"(
+@group(0) @binding(0) var<storage, read_write> out: array<u32>;
+@group(3) @binding(0) var<storage, read_write> ms_out: array<u32>;
+@compute @workgroup_size(4) fn cs_main(@builtin(local_invocation_index) i: u32) {
+    out[i] = i * 5u + 1u;
+    ms_out[i] = i + 100u;
+}
+)";
+
+void test_layout_fit_missing_group(NativeExecutor& ex, bool packed = false) {
+    const ExecutorStats before = ex.stats();
+    gpu::CommandEncoder setup;
+    setup.create_buffer(130, GpuBufferUsage::Storage | GpuBufferUsage::CopySrc, 16);
+    setup.create_buffer(131, GpuBufferUsage::Storage | GpuBufferUsage::CopySrc, 16);
+    setup.create_shader_module(132, GpuShaderStage::Compute,
+                               packed ? "0x00b16b00b5c0ffea" : kComputeGroup3);
+    create_layouts(setup, 133, 134, {layout_entry(0, GpuShaderStageBits::Compute, GpuBindingLayoutType::Buffer, 1)});
+    GpuCreateComputePipeline2Payload cp;
+    std::memset(&cp, 0, sizeof cp);
+    cp.id = 135;
+    cp.cs_module_id = 132;
+    cp.pipeline_layout_id = 134;
+    emit(setup, GpuOpcode::CreateComputePipeline2, bytes_of(cp));
+    create_bind_group(setup, 136, 133, {bg_entry(0, GpuBindResourceType::Buffer, 130)});
+    // The stream's own group 3 (the state bridge's mesh output group: one storage buffer, compute).
+    std::vector<uint8_t> bgl3;
+    append(bgl3, GpuCreateBindGroupLayoutPayload{137, 1, 0, 0, 0});
+    append(bgl3, layout_entry(0, GpuShaderStageBits::Compute, GpuBindingLayoutType::Buffer, 1));
+    emit(setup, GpuOpcode::CreateBindGroupLayout, bgl3);
+    create_bind_group(setup, 138, 137, {bg_entry(0, GpuBindResourceType::Buffer, 131)});
+    run(ex, setup);
+
+    gpu::CommandEncoder frame;
+    frame.begin_frame();
+    frame.set_compute_pipeline(135);
+    set_bind_group2(frame, 0, 136);
+    frame.dispatch_compute(1, 1, 1);  // no group 3 bound: the fitted dummy
+    frame.present();
+    run(ex, frame);
+    ex.wait_idle();
+    std::vector<uint8_t> out;
+    std::string err;
+    CHECK(ex.read_buffer(130, 0, 16, &out, &err));
+    const uint32_t want[4] = {1, 6, 11, 16};
+    CHECK(out.size() == 16 && std::memcmp(out.data(), want, 16) == 0);
+    ExecutorStats s = ex.stats();
+    CHECK(s.layout_fit_pipelines == before.layout_fit_pipelines + 1);
+    CHECK(s.layout_fit_wgsl_groups == before.layout_fit_wgsl_groups + 1);
+    CHECK(s.layout_fit_dummy_binds == before.layout_fit_dummy_binds + 3);  // padding groups 1, 2 and group 3
+    CHECK(s.async_pipeline_failures == before.async_pipeline_failures);
+    CHECK(s.dispatches == before.dispatches + 1);
+    CHECK(s.device_errors == before.device_errors);
+
+    gpu::CommandEncoder frame2;
+    frame2.begin_frame();
+    frame2.set_compute_pipeline(135);
+    set_bind_group2(frame2, 0, 136);
+    set_bind_group2(frame2, 3, 138);
+    frame2.dispatch_compute(1, 1, 1);
+    frame2.present();
+    run(ex, frame2);
+    ex.wait_idle();
+    CHECK(ex.read_buffer(131, 0, 16, &out, &err));
+    const uint32_t want3[4] = {100, 101, 102, 103};
+    CHECK(out.size() == 16 && std::memcmp(out.data(), want3, 16) == 0);
+    s = ex.stats();
+    CHECK(s.layout_fit_dummy_binds == before.layout_fit_dummy_binds + 5);  // only the padding: the stream's group 3 stays
+    CHECK(s.device_errors == before.device_errors);
+}
+
+// A title layout over the device's per-stage uniform-buffer limit (a root signature visible to every
+// stage) is invalid as a whole; the WGSL references two of its bindings. Fitted: group 0 keeps the
+// title's entries for those two, the remap binds them by binding number, and the dispatch runs.
+void test_layout_fit_over_limits(NativeExecutor& ex) {
+    const uint32_t n = ex.stats().limit_uniform_buffers_per_stage + 1;
+    CHECK(n > 1);
+    if (n <= 1 || n > 64) return;
+    const ExecutorStats before = ex.stats();
+    gpu::CommandEncoder setup;
+    setup.create_buffer(140, GpuBufferUsage::Uniform | GpuBufferUsage::CopyDst, 256);
+    setup.create_buffer(141, GpuBufferUsage::Uniform | GpuBufferUsage::CopyDst, 256);
+    setup.create_buffer(142, GpuBufferUsage::Storage | GpuBufferUsage::CopySrc, 16);
+    setup.create_buffer(148, GpuBufferUsage::Storage | GpuBufferUsage::CopyDst, 16);  // zeros
+    const uint32_t seven[4] = {7, 0, 0, 0};
+    const uint32_t nine[4] = {9, 0, 0, 0};
+    setup.write_buffer(140, 0, nine, 16);
+    setup.write_buffer(141, 0, seven, 16);
+    // Binding n+1: a read-only WGSL buffer (`var<storage>`) under the title's read-only entry.
+    const std::string wgsl = "@group(0) @binding(2) var<uniform> u: vec4<u32>;\n@group(0) @binding(" + std::to_string(n) +
+                             ") var<storage, read_write> out: array<u32>;\n@group(0) @binding(" + std::to_string(n + 1) +
+                             ") var<storage> ro: array<u32>;\n"
+                             "@compute @workgroup_size(4) fn cs_main(@builtin(local_invocation_index) i: u32) { out[i] = u.x + i + ro[0]; }\n";
+    setup.create_shader_module(143, GpuShaderStage::Compute, wgsl.c_str());
+    std::vector<GpuBindGroupLayoutEntry> les;
+    std::vector<GpuBindGroupEntry2> bes;
+    for (uint32_t b = 0; b < n; ++b) {
+        les.push_back(layout_entry(b, GpuShaderStageBits::Compute, GpuBindingLayoutType::Buffer, 0));
+        bes.push_back(bg_entry(b, GpuBindResourceType::Buffer, b == 2 ? 141 : 140));
+    }
+    les.push_back(layout_entry(n, GpuShaderStageBits::Compute, GpuBindingLayoutType::Buffer, 1));
+    bes.push_back(bg_entry(n, GpuBindResourceType::Buffer, 142));
+    les.push_back(layout_entry(n + 1, GpuShaderStageBits::Compute, GpuBindingLayoutType::Buffer, 2));
+    bes.push_back(bg_entry(n + 1, GpuBindResourceType::Buffer, 148));
+    create_layouts(setup, 144, 145, les);
+    GpuCreateComputePipeline2Payload cp;
+    std::memset(&cp, 0, sizeof cp);
+    cp.id = 146;
+    cp.cs_module_id = 143;
+    cp.pipeline_layout_id = 145;
+    emit(setup, GpuOpcode::CreateComputePipeline2, bytes_of(cp));
+    create_bind_group(setup, 147, 144, bes);
+    run(ex, setup);
+
+    gpu::CommandEncoder frame;
+    frame.begin_frame();
+    frame.set_compute_pipeline(146);
+    set_bind_group2(frame, 0, 147);
+    frame.dispatch_compute(1, 1, 1);
+    frame.present();
+    run(ex, frame);
+    ex.wait_idle();
+    std::vector<uint8_t> out;
+    std::string err;
+    CHECK(ex.read_buffer(142, 0, 16, &out, &err));
+    const uint32_t want[4] = {7, 8, 9, 10};  // binding 2's buffer, not the first uniform of the group
+    CHECK(out.size() == 16 && std::memcmp(out.data(), want, 16) == 0);
+    const ExecutorStats& s = ex.stats();
+    CHECK(s.layout_fit_pipelines == before.layout_fit_pipelines + 1);
+    CHECK(s.layout_fit_over_limits == before.layout_fit_over_limits + 1);
+    CHECK(s.async_pipeline_failures == before.async_pipeline_failures);
+    CHECK(s.dispatches == before.dispatches + 1);
+}
+
+// A title layout whose group 1 (another root parameter's table, unused by the WGSL) is over the
+// uniform-buffer limit on its own: its bind groups are never bound, the fitted layout pads group 1
+// and binds the padding over whatever the pass bound there, and the next pipeline gets the pass's own
+// group 1 back.
+const char* kComputeG0Only = R"(
+@group(0) @binding(0) var<storage, read_write> out: array<u32>;
+@compute @workgroup_size(4) fn cs_main(@builtin(local_invocation_index) i: u32) { out[i] = i + 40u; }
+)";
+const char* kComputeG1 = R"(
+@group(0) @binding(0) var<storage, read_write> a: array<u32>;
+@group(1) @binding(0) var<storage, read_write> b: array<u32>;
+@compute @workgroup_size(4) fn cs_main(@builtin(local_invocation_index) i: u32) { a[i] = 1u; b[i] = i + 60u; }
+)";
+
+void test_layout_fit_unused_group_over_limits(NativeExecutor& ex) {
+    const uint32_t n = ex.stats().limit_uniform_buffers_per_stage + 1;
+    if (n <= 1 || n > 64) return;
+    const ExecutorStats before = ex.stats();
+    gpu::CommandEncoder setup;
+    setup.create_buffer(150, GpuBufferUsage::Storage | GpuBufferUsage::CopySrc, 16);
+    setup.create_buffer(151, GpuBufferUsage::Uniform, 256);
+    setup.create_buffer(152, GpuBufferUsage::Storage | GpuBufferUsage::CopySrc, 16);
+    setup.create_buffer(153, GpuBufferUsage::Storage | GpuBufferUsage::CopySrc, 16);
+    setup.create_shader_module(154, GpuShaderStage::Compute, kComputeG0Only);
+    setup.create_shader_module(155, GpuShaderStage::Compute, kComputeG1);
+    auto bgl = [&](uint32_t id, const std::vector<GpuBindGroupLayoutEntry>& es) {
+        std::vector<uint8_t> v;
+        append(v, GpuCreateBindGroupLayoutPayload{id, static_cast<uint32_t>(es.size()), 0, 0, 0});
+        for (const auto& e : es) append(v, e);
+        emit(setup, GpuOpcode::CreateBindGroupLayout, v);
+    };
+    auto pl = [&](uint32_t id, std::vector<uint32_t> groups) {
+        std::vector<uint8_t> v;
+        append(v, GpuCreatePipelineLayoutPayload{id, static_cast<uint32_t>(groups.size()), 0, 0, 0});
+        for (uint32_t g : groups) append(v, g);
+        emit(setup, GpuOpcode::CreatePipelineLayout, v);
+    };
+    const auto storage0 = layout_entry(0, GpuShaderStageBits::Compute, GpuBindingLayoutType::Buffer, 1);
+    bgl(156, {storage0});
+    std::vector<GpuBindGroupLayoutEntry> uniforms;
+    std::vector<GpuBindGroupEntry2> ub;
+    for (uint32_t b = 0; b < n; ++b) {
+        uniforms.push_back(layout_entry(b, GpuShaderStageBits::Compute, GpuBindingLayoutType::Buffer, 0));
+        ub.push_back(bg_entry(b, GpuBindResourceType::Buffer, 151));
+    }
+    bgl(157, uniforms);  // over the limit on its own
+    bgl(158, {storage0});
+    pl(159, {156, 157});  // A: group 1 over the limit, unused by the WGSL
+    pl(160, {156, 158});  // B: a valid group 1 the WGSL writes
+    GpuCreateComputePipeline2Payload cp;
+    std::memset(&cp, 0, sizeof cp);
+    cp.id = 161;
+    cp.cs_module_id = 154;
+    cp.pipeline_layout_id = 159;
+    emit(setup, GpuOpcode::CreateComputePipeline2, bytes_of(cp));
+    cp.id = 162;
+    cp.cs_module_id = 155;
+    cp.pipeline_layout_id = 160;
+    emit(setup, GpuOpcode::CreateComputePipeline2, bytes_of(cp));
+    create_bind_group(setup, 163, 156, {bg_entry(0, GpuBindResourceType::Buffer, 150)});
+    create_bind_group(setup, 164, 157, ub);
+    create_bind_group(setup, 165, 158, {bg_entry(0, GpuBindResourceType::Buffer, 153)});
+    create_bind_group(setup, 166, 156, {bg_entry(0, GpuBindResourceType::Buffer, 152)});
+    run(ex, setup);
+    const uint64_t setup_errors = ex.stats().device_errors;  // the over-limit layout itself
+    // ... and nothing else: the pipeline layout over it is never created (no cascade error).
+    CHECK(setup_errors == before.device_errors + 1);
+    CHECK(ex.stats().invalid_pipeline_layouts == before.invalid_pipeline_layouts + 1);
+
+    gpu::CommandEncoder frame;
+    frame.begin_frame();
+    frame.set_compute_pipeline(161);
+    set_bind_group2(frame, 0, 163);
+    set_bind_group2(frame, 1, 164);  // the over-limit group: not bound
+    frame.dispatch_compute(1, 1, 1);
+    set_bind_group2(frame, 1, 165);  // the pass's own group 1; A pads over it
+    frame.dispatch_compute(1, 1, 1);
+    frame.set_compute_pipeline(162);
+    set_bind_group2(frame, 0, 166);
+    frame.dispatch_compute(1, 1, 1);  // group 1 restored
+    frame.present();
+    run(ex, frame);
+    ex.wait_idle();
+    std::vector<uint8_t> out;
+    std::string err;
+    CHECK(ex.read_buffer(150, 0, 16, &out, &err));
+    const uint32_t want_a[4] = {40, 41, 42, 43};
+    CHECK(out.size() == 16 && std::memcmp(out.data(), want_a, 16) == 0);
+    CHECK(ex.read_buffer(153, 0, 16, &out, &err));
+    const uint32_t want_b[4] = {60, 61, 62, 63};
+    CHECK(out.size() == 16 && std::memcmp(out.data(), want_b, 16) == 0);
+    const ExecutorStats& s = ex.stats();
+    CHECK(s.over_limit_bind_group_layouts == before.over_limit_bind_group_layouts + 1);
+    CHECK(s.over_limit_binds_skipped == before.over_limit_binds_skipped + 1);
+    CHECK(s.layout_fit_unused_groups == before.layout_fit_unused_groups + 1);
+    CHECK(s.layout_fit_restores == before.layout_fit_restores + 1);
+    CHECK(s.async_pipeline_failures == before.async_pipeline_failures);
+    CHECK(s.dispatches == before.dispatches + 3);
+    CHECK(s.device_errors == setup_errors);  // nothing in the frame
+}
+
 const char* kPackPath = "test_native_executor.wgsl.pack";
 
 void test_pack_and_formats(NativeExecutor& ex) {
@@ -505,6 +1510,22 @@ void test_pack_and_formats(NativeExecutor& ex) {
     run(ex, enc);
     CHECK(ex.stats().shader_pack_hits == before.shader_pack_hits + 1);
     CHECK(ex.stats().shader_pack_misses == before.shader_pack_misses + 1);
+
+    // The pack shader is materialized once (timed) and its WGSL scanned once, however many
+    // pipelines use it (a compute WGSL can be 16 MB).
+    gpu::CommandEncoder pipes;
+    for (uint32_t id : {82u, 83u, 84u}) {
+        GpuCreateComputePipeline2Payload cp;
+        std::memset(&cp, 0, sizeof cp);
+        cp.id = id;
+        cp.cs_module_id = 80;
+        emit(pipes, GpuOpcode::CreateComputePipeline2, bytes_of(cp));
+    }
+    run(ex, pipes);
+    CHECK(ex.stats().shader_materialized == before.shader_materialized + 1);
+    CHECK(ex.stats().shader_scans == before.shader_scans + 2);  // the entry point and the binding access, once each
+    CHECK(ex.stats().slow_packets == before.slow_packets);
+    CHECK(ex.stats_json().find("\"shader_materialize_max_hash\": \"0x") != std::string::npos);
 
     // A BC7 texture takes a 4x4 block upload (16 bytes) without a device error.
     ex.wait_idle();
@@ -663,6 +1684,245 @@ void test_clear_texture(NativeExecutor& ex) {
     CHECK(ex.stats().device_errors == before.device_errors);
     gpu::CommandEncoder done;
     done.destroy_resource(120);
+    run(ex, done);
+}
+
+// CopyTexture (opcode 62): a plain copyTextureToTexture between textures that are neither render
+// targets nor storage; the source was created without CopySrc (the executor adds it). A bad copy is a
+// packet error, not a device error.
+void test_copy_texture(NativeExecutor& ex) {
+    std::vector<uint8_t> mem(8192, 0xEE);
+    GuestMemory gm;
+    gm.base = mem.data();
+    gm.size = mem.size();
+    std::memset(mem.data(), 0, 16);
+    ex.attach_guest_memory(gm);
+    const ExecutorStats before = ex.stats();
+
+    auto write = [](gpu::CommandEncoder& enc, uint32_t id, uint32_t w, uint32_t h, uint8_t value) {
+        GpuWriteTexturePayload wt;
+        std::memset(&wt, 0, sizeof wt);
+        wt.texture_id = id;
+        wt.width = w;
+        wt.height = h;
+        wt.depth_or_layers = 1;
+        wt.bytes_per_row = 256;
+        wt.rows_per_image = h;
+        wt.data_len = 256 * h;
+        std::vector<uint8_t> v = bytes_of(wt);
+        v.insert(v.end(), size_t{256} * h, value);
+        emit(enc, GpuOpcode::WriteTexture, v);
+    };
+    auto copy = [](uint32_t dst, uint32_t src, uint32_t dx, uint32_t dy, uint32_t sx, uint32_t sy, uint32_t w,
+                   uint32_t h) {
+        GpuCopyTexturePayload c;
+        std::memset(&c, 0, sizeof c);
+        c.dst_id = dst;
+        c.src_id = src;
+        c.dst_x = dx;
+        c.dst_y = dy;
+        c.src_x = sx;
+        c.src_y = sy;
+        c.width = w;
+        c.height = h;
+        c.depth_or_layers = 1;
+        return c;
+    };
+
+    gpu::CommandEncoder enc;
+    emit(enc, GpuOpcode::CreateTexture2,
+         bytes_of(texture2(130, 4, 4, GpuTextureUsage::TextureBinding | GpuTextureUsage::CopyDst, 22)));
+    emit(enc, GpuOpcode::CreateTexture2,
+         bytes_of(texture2(131, 4, 4,
+                           GpuTextureUsage::TextureBinding | GpuTextureUsage::CopyDst | GpuTextureUsage::CopySrc, 22)));
+    write(enc, 130, 4, 4, 0x55);
+    write(enc, 131, 4, 4, 0x11);
+    emit(enc, kGpuOpcodeCopyTexture, bytes_of(copy(131, 130, 2, 0, 1, 1, 2, 2)));
+    GpuReadbackTexturePayload rt;
+    std::memset(&rt, 0, sizeof rt);
+    rt.seq = 1;
+    rt.texture_id = 131;
+    rt.width = 4;
+    rt.height = 4;
+    rt.depth_or_layers = 1;
+    rt.bytes_per_row = 16;
+    rt.rows_per_image = 4;
+    rt.dst_addr = 1024;
+    rt.done_addr = 0;
+    rt.dst_size = 64;
+    emit(enc, GpuOpcode::ReadbackTexture, bytes_of(rt));
+    CHECK(run(ex, enc) == 0);
+    ex.wait_idle();
+    ex.poll();
+    bool ok = u32_at(mem, 0) == 1;
+    for (uint32_t y = 0; y < 4; ++y) {
+        for (uint32_t x = 0; x < 4; ++x) {
+            const bool copied = x >= 2 && y < 2;
+            ok &= mem[1024 + (y * 4 + x) * 4] == (copied ? 0x55 : 0x11);
+        }
+    }
+    CHECK(ok);
+    CHECK(ex.stats().texture_copies == before.texture_copies + 1);
+    CHECK(ex.stats().device_errors == before.device_errors);
+
+    // Out of range, an unknown texture and mismatched formats are rejected without a device error.
+    gpu::CommandEncoder bad;
+    emit(bad, GpuOpcode::CreateTexture2,
+         bytes_of(texture2(132, 4, 4, GpuTextureUsage::TextureBinding | GpuTextureUsage::CopyDst, 1)));
+    emit(bad, kGpuOpcodeCopyTexture, bytes_of(copy(131, 130, 3, 3, 0, 0, 2, 2)));
+    emit(bad, kGpuOpcodeCopyTexture, bytes_of(copy(131, 9999, 0, 0, 0, 0, 1, 1)));
+    emit(bad, kGpuOpcodeCopyTexture, bytes_of(copy(131, 132, 0, 0, 0, 0, 1, 1)));
+    CHECK(run(ex, bad) == 0);
+    ex.wait_idle();
+    ex.poll();
+    CHECK(ex.stats().texture_copies == before.texture_copies + 1);
+    CHECK(ex.stats().device_errors == before.device_errors);
+
+    // The source is released right after the copy is recorded (DestroyResource runs at packet time,
+    // before the copy is encoded): the copy still runs, from the texture as it was at packet time.
+    const uint64_t packet_errors_before = ex.stats().packet_errors;
+    gpu::CommandEncoder released;
+    emit(released, GpuOpcode::CreateTexture2,
+         bytes_of(texture2(133, 4, 4, GpuTextureUsage::TextureBinding | GpuTextureUsage::CopyDst, 22)));
+    write(released, 133, 4, 4, 0x77);
+    emit(released, kGpuOpcodeCopyTexture, bytes_of(copy(131, 133, 0, 0, 0, 0, 4, 4)));
+    released.destroy_resource(133);
+    rt.seq = 2;
+    emit(released, GpuOpcode::ReadbackTexture, bytes_of(rt));
+    CHECK(run(ex, released) == 0);
+    ex.wait_idle();
+    ex.poll();
+    CHECK(u32_at(mem, 0) == 2);
+    CHECK(mem[1024] == 0x77 && mem[1024 + 63] == 0x77);
+    CHECK(ex.stats().texture_copies == before.texture_copies + 2);
+    // (The rejected copies above are encoded with this batch: only "unknown texture" must not show up.)
+    CHECK(ex.stats().packet_errors == packet_errors_before + 2);
+    CHECK(ex.stats().last_packet_error.find("unknown") == std::string::npos);
+    CHECK(ex.stats().device_errors == before.device_errors);
+
+    gpu::CommandEncoder done;
+    done.destroy_resource(130);
+    done.destroy_resource(131);
+    done.destroy_resource(132);
+    run(ex, done);
+}
+
+// Guest query heaps (opcodes 61 / 60 / 59): occlusion queries count the samples of the draws between
+// their begin and end across render passes, a binary one resolves to 1, one without draws to 0;
+// timestamps are written outside and inside a pass; resolves land in a buffer in the D3D12 layout.
+// Uses the full-screen pipeline 50 / bind group 60 of test_textured_draw.
+void test_queries(NativeExecutor& ex) {
+    std::vector<uint8_t> mem(4096, 0xEE);
+    GuestMemory gm;
+    gm.base = mem.data();
+    gm.size = mem.size();
+    std::memset(mem.data(), 0, 16);
+    ex.attach_guest_memory(gm);
+    const ExecutorStats before = ex.stats();
+    auto query = [](gpu::CommandEncoder& enc, uint32_t set, uint32_t index, uint32_t op, uint32_t type) {
+        emit(enc, kGpuOpcodeQuery, bytes_of(GpuQueryPayload{set, index, op, type}));
+    };
+    auto resolve = [](gpu::CommandEncoder& enc, uint32_t set, uint32_t type, uint32_t first, uint32_t count,
+                      uint64_t offset) {
+        emit(enc, kGpuOpcodeResolveQuery, bytes_of(GpuResolveQueryPayload{set, type, first, count, 910, 0, offset}));
+    };
+    auto draw = [](gpu::CommandEncoder& enc) {
+        enc.set_pipeline(50);
+        set_bind_group2(enc, 0, 60);
+        enc.draw(3);
+    };
+    gpu::CommandEncoder setup;
+    emit(setup, kGpuOpcodeCreateQuerySet, bytes_of(GpuCreateQuerySetPayload{900, GpuQuerySetKind::Occlusion, 8, 0}));
+    emit(setup, kGpuOpcodeCreateQuerySet, bytes_of(GpuCreateQuerySetPayload{901, GpuQuerySetKind::Timestamp, 4, 0}));
+    setup.create_buffer(910, GpuBufferUsage::Storage | GpuBufferUsage::CopySrc | GpuBufferUsage::CopyDst, 64);
+    run(ex, setup);
+    const bool stamps = ex.stats().query_sets_created == before.query_sets_created + 2;
+
+    gpu::CommandEncoder frame;
+    frame.begin_frame();
+    const auto clear = swapchain_pass(GpuLoadOp::Clear, 0, 0, 0, 1);
+    const auto load = swapchain_pass(GpuLoadOp::Load, 0, 0, 0, 1);
+    query(frame, 900, 0, 0, 0);  // begun before the pass its draws fall in (as the producer records it)
+    frame.emit_packet(GpuOpcode::BeginRenderPass, &clear, sizeof clear);
+    draw(frame);
+    frame.emit_packet(GpuOpcode::EndRenderPass, nullptr, 0);
+    frame.emit_packet(GpuOpcode::BeginRenderPass, &load, sizeof load);
+    draw(frame);  // a second pass: the query spans both
+    query(frame, 900, 0, 1, 0);
+    query(frame, 900, 1, 0, 1);  // binary
+    draw(frame);
+    query(frame, 900, 1, 1, 1);
+    query(frame, 900, 2, 0, 0);  // no draw: 0
+    query(frame, 900, 2, 1, 0);
+    query(frame, 900, 3, 0, 0);  // two active at once: a draw counts for both
+    draw(frame);
+    query(frame, 900, 4, 0, 0);
+    draw(frame);
+    query(frame, 900, 3, 1, 0);
+    draw(frame);
+    query(frame, 900, 4, 1, 0);
+    frame.emit_packet(GpuOpcode::EndRenderPass, nullptr, 0);
+    query(frame, 901, 0, 1, 2);  // a timestamp between passes
+    frame.emit_packet(GpuOpcode::BeginRenderPass, &load, sizeof load);
+    draw(frame);
+    query(frame, 901, 1, 1, 2);  // ... and one inside a pass
+    draw(frame);
+    frame.emit_packet(GpuOpcode::EndRenderPass, nullptr, 0);
+    resolve(frame, 900, 0, 0, 5, 0);
+    resolve(frame, 901, 2, 0, 2, 40);
+    emit(frame, GpuOpcode::ReadbackBuffer, bytes_of(rb_buffer(910, 0, 56, 256, 0)));
+    frame.present();
+    CHECK(run(ex, frame) == 1);
+    ex.wait_idle();
+    ex.poll();
+    auto u64_at = [&](size_t off) {
+        uint64_t v = 0;
+        std::memcpy(&v, mem.data() + off, 8);
+        return v;
+    };
+    const ExecutorStats& a = ex.stats();
+    CHECK(u32_at(mem, 0) == 1);
+    // Dawn's D3D12 backend counts an occlusion query as 0 / 1 per pass segment, others count samples.
+    const uint64_t samples = u64_at(256);
+    std::printf("queries: occlusion %llu, timestamps %llu %llu\n", static_cast<unsigned long long>(samples),
+                static_cast<unsigned long long>(u64_at(256 + 40)), static_cast<unsigned long long>(u64_at(256 + 48)));
+    CHECK(samples == 2 || samples == 2ull * kW * kH);
+    CHECK(u64_at(256 + 8) == 1);
+    CHECK(u64_at(256 + 16) == 0);
+    CHECK(u64_at(256 + 24) == samples && u64_at(256 + 32) == samples);
+    CHECK(a.query_begins == before.query_begins + 5 && a.query_ends == before.query_ends + 5);
+    CHECK(a.query_occlusion_segments == before.query_occlusion_segments + 6);
+    if (stamps) {
+        CHECK(u64_at(256 + 40) != 0 && u64_at(256 + 48) >= u64_at(256 + 40));
+        CHECK(a.query_timestamps == before.query_timestamps + 2);
+        CHECK(a.query_resolves == before.query_resolves + 2);
+        CHECK(a.query_results_written == before.query_results_written + 7);
+    } else {
+        std::printf("queries: no timestamp-query on this adapter\n");
+    }
+    CHECK(a.device_errors == before.device_errors);
+    CHECK(a.packet_errors == before.packet_errors);
+
+    // A query begun again starts over; a mismatched end and an out-of-range resolve are rejected.
+    gpu::CommandEncoder again;
+    again.begin_frame();
+    query(again, 900, 0, 0, 0);
+    query(again, 900, 0, 1, 0);
+    query(again, 900, 5, 1, 0);       // never begun
+    resolve(again, 900, 0, 6, 4, 0);  // past the heap
+    resolve(again, 900, 0, 0, 1, 0);
+    emit(again, GpuOpcode::ReadbackBuffer, bytes_of(rb_buffer(910, 0, 8, 512, 4)));
+    again.present();
+    CHECK(run(ex, again) == 1);
+    ex.wait_idle();
+    ex.poll();
+    CHECK(u32_at(mem, 4) == 1 && u64_at(512) == 0);
+    CHECK(ex.stats().query_unsupported == before.query_unsupported + (stamps ? 2 : 6));
+    CHECK(ex.stats().device_errors == before.device_errors);
+    gpu::CommandEncoder done;
+    done.destroy_resource(900);
+    done.destroy_resource(901);
+    done.destroy_resource(910);
     run(ex, done);
 }
 
@@ -1308,6 +2568,88 @@ void test_timers() {
     const std::string json = table.json();
     CHECK(json.find("\"frames_measured\": 3") != std::string::npos);
     std::printf("timer: %llu ns of compute over 3 passes\n", static_cast<unsigned long long>(compute_ns));
+
+    // A device loss with a timed frame's map still in flight: the recovery releases the ring and the slots
+    // before the old device delivers that map (a 435 s boot's host access violation at 0x8 in
+    // GpuTimeRing::abandon). The stale callback is dropped and the new device times frames again.
+    auto timed_frame = [&] {
+        gpu::CommandEncoder frame;
+        frame.begin_frame();
+        frame.set_compute_pipeline(204);
+        set_bind_group2(frame, 0, 205);
+        for (int d = 0; d < 8; ++d) frame.dispatch_compute(64);
+        frame.present();
+        run(*ex, frame);
+    };
+    timed_frame();  // no wait_idle: its timer map is pending
+    const uint64_t frames_before = ex->stats().timer_frames;
+    ex->debug_force_device_lost("simulated hang with a timer map in flight");
+    timed_frame();  // recovers first
+    ex->wait_idle();
+    CHECK(ex->stats().recoveries == 1 && !ex->faulted());
+    timed_frame();
+    ex->wait_idle();
+    CHECK(ex->stats().timer_frames > frames_before);
+
+    // submit_budget_ns (250 ms by default): passes whose timing key averages 400 ms each end the submit at
+    // the pass boundary after them, so one frame goes to the GPU in several submits (no ~3 s submit: a TDR).
+    for (int i = 0; i < 1000; ++i) table.record(kHash, gpu::d3d12_guest::GpuPassKind::Compute, 400000000ull);
+    {
+        gpu::CommandEncoder tex;
+        emit(tex, GpuOpcode::CreateTexture2,
+             bytes_of(texture2(206, 4, 4, GpuTextureUsage::TextureBinding | GpuTextureUsage::CopyDst | GpuTextureUsage::CopySrc, 22)));
+        emit(tex, GpuOpcode::CreateTexture2, bytes_of(texture2(207, 4, 4, GpuTextureUsage::TextureBinding | GpuTextureUsage::CopyDst, 22)));
+        run(*ex, tex);
+        GpuCopyTexturePayload c;
+        std::memset(&c, 0, sizeof c);
+        c.dst_id = 207;
+        c.src_id = 206;
+        c.width = 2;
+        c.height = 2;
+        c.depth_or_layers = 1;
+        const ExecutorStats b4 = ex->stats();
+        gpu::CommandEncoder frame;
+        frame.begin_frame();
+        frame.set_compute_pipeline(204);
+        set_bind_group2(frame, 0, 205);
+        frame.dispatch_compute(64);
+        emit(frame, kGpuOpcodeCopyTexture, bytes_of(c));  // ends the first compute pass
+        frame.dispatch_compute(64);
+        frame.present();
+        CHECK(run(*ex, frame) == 1);
+        ex->wait_idle();
+        CHECK(ex->stats().dispatches == b4.dispatches + 2);
+        CHECK(ex->stats().device_errors == b4.device_errors);
+        CHECK(ex->stats().submit_budget_splits >= b4.submit_budget_splits + 1);
+        CHECK(ex->stats().submits_tracked >= b4.submits_tracked + 2);
+        CHECK(ex->stats().submit_est_max_ns >= 390000000ull);
+        CHECK(ex->stats_json().find("\"submit_budget_splits\": ") != std::string::npos);
+        CHECK(ex->stats_json().find("\"submit_budget_ms\": 250") != std::string::npos);
+
+        // A loss with that frame in flight: the record names its passes, estimated time and heaviest pass
+        // (a lost device's work-done callbacks no longer empty it).
+        gpu::CommandEncoder again;
+        again.begin_frame();
+        again.set_compute_pipeline(204);
+        set_bind_group2(again, 0, 205);
+        again.dispatch_compute(64);
+        again.present();
+        run(*ex, again);
+        ex->debug_force_device_lost("simulated hang: Device removed reason: DXGI_ERROR_DEVICE_HUNG (0x887A0006)");
+        timed_frame();
+        ex->wait_idle();
+        CHECK(!ex->faulted());
+        CHECK(ex->stats().device_removed_reason == "DXGI_ERROR_DEVICE_HUNG");
+        const std::string& inflight = ex->stats().device_lost_inflight;
+        if (!inflight.empty() && inflight != "[]") {
+            CHECK(inflight.find("\"est_gpu_ms\": ") != std::string::npos);
+            CHECK(inflight.find("\"top_pass\": {\"hash\": \"0x00c0ffee0badf00d\"") != std::string::npos);
+            // Every compute shader of the submit, with its dispatch counts (the timing key is only the first).
+            CHECK(inflight.find("\"compute_shaders\": [{\"cs\": \"0x00c0ffee0badf00d\", \"dispatches\": 1, \"indirect\": 0, "
+                                "\"direct_groups\": 64, \"max_groups\": 64}]") != std::string::npos);
+        }
+        CHECK(ex->stats_json().find("\"recovery_timeline\": {\"prepare_ms\": ") != std::string::npos);
+    }
     ex.reset();  // closes the pack
     std::remove(path.c_str());
 }
@@ -1679,11 +3021,446 @@ void test_async_pipelines_and_blob_cache() {
     fs::remove_all(root, ec);
 }
 
+// Live mode with a WGSL pack: the pack shader's module is compiled on a shader worker, not on the
+// executor (queue) thread. The pipeline packet returns at once; the pipeline is created once the
+// shader is ready. A dispatch that needs it earlier waits within the frame's pipeline budget; past the
+// budget it is dropped and counted (pipeline_pending), never run with a stand-in.
+std::string big_compute_wgsl(int pad_functions) {
+    std::string s = "@group(0) @binding(0) var<storage, read_write> out: array<u32>;\n";
+    for (int i = 0; i < pad_functions; ++i) {
+        const std::string n = std::to_string(i);
+        s += "fn pad" + n + "(x: u32) -> u32 { var a = x * " + n + "u; a = a ^ (a >> 3u); if (a > " + n +
+             "u) { a = a - 1u; } return a + " + n + "u; }\n";
+    }
+    s += "@compute @workgroup_size(4) fn cs_main(@builtin(local_invocation_index) i: u32) { out[i] = i * 3u + 2u; }\n";
+    return s;
+}
+
+bool write_one_shader_pack(const std::string& path, uint64_t hash, uint8_t wgpk_stage, const std::string& wgsl) {
+    std::vector<uint8_t> pack = {'W', 'G', 'P', 'K', 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0};
+    append(pack, hash);
+    pack.push_back(wgpk_stage);
+    pack.insert(pack.end(), 3, 0);
+    append(pack, static_cast<uint32_t>(16 + 20));
+    append(pack, static_cast<uint32_t>(wgsl.size()));
+    pack.insert(pack.end(), wgsl.begin(), wgsl.end());
+    FILE* f = std::fopen(path.c_str(), "wb");
+    if (!f) return false;
+    const bool ok = std::fwrite(pack.data(), 1, pack.size(), f) == pack.size();
+    std::fclose(f);
+    return ok;
+}
+
+void set_env(const char* k, const char* v) {
+#ifdef _WIN32
+    _putenv_s(k, v);
+#else
+    if (*v) setenv(k, v, 1);
+    else unsetenv(k);
+#endif
+}
+
+void test_shader_workers(const char* wait_ms) {
+    ExecutorOptions opts;
+    opts.width = kW;
+    opts.height = kH;
+    opts.async_pipelines = true;
+    set_env("PG6_PIPELINE_WAIT_MS", wait_ms);
+    NativeExecutor::CreateStatus status;
+    std::string error;
+    auto exu = NativeExecutor::create(opts, &status, &error);
+    set_env("PG6_PIPELINE_WAIT_MS", "");
+    if (!exu) {
+        CHECK(status == NativeExecutor::CreateStatus::NoAdapter);
+        return;
+    }
+    NativeExecutor& ex = *exu;
+    if (ex.stats().shader_workers == 0) {
+        std::printf("shader workers: skipped (no implicit device synchronization)\n");
+        return;
+    }
+    const std::string path = "test_native_executor_workers.wgsl.pack";
+    const std::string wgsl = big_compute_wgsl(1500);  // ~180 KB: a module compile that takes a while
+    CHECK(write_one_shader_pack(path, 0x00b16b00b5c0ffeeull, 3, wgsl));
+    std::string err;
+    CHECK(ex.load_wgsl_pack(path, &err));
+    const ExecutorStats before = ex.stats();
+
+    gpu::CommandEncoder setup;
+    setup.create_buffer(110, GpuBufferUsage::Storage | GpuBufferUsage::CopySrc, 16);
+    setup.create_shader_module(111, GpuShaderStage::Compute, "0x00b16b00b5c0ffee");
+    create_layouts(setup, 112, 113, {layout_entry(0, GpuShaderStageBits::Compute, GpuBindingLayoutType::Buffer, 1)});
+    GpuCreateComputePipeline2Payload cp;
+    std::memset(&cp, 0, sizeof cp);
+    cp.id = 114;
+    cp.cs_module_id = 111;
+    cp.pipeline_layout_id = 113;
+    emit(setup, GpuOpcode::CreateComputePipeline2, bytes_of(cp));
+    create_bind_group(setup, 115, 112, {bg_entry(0, GpuBindResourceType::Buffer, 110)});
+    // The deferred pipeline keeps the layout and shader alive after their IDs are destroyed.
+    emit(setup, GpuOpcode::DestroyResource, bytes_of(uint32_t{113}));
+    emit(setup, GpuOpcode::DestroyResource, bytes_of(uint32_t{111}));
+    const auto t0 = std::chrono::steady_clock::now();
+    run(ex, setup);
+    const uint64_t setup_ns = static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
+    {
+        const ExecutorStats& s = ex.stats();
+        CHECK(s.shader_async_queued == before.shader_async_queued + 1);
+        CHECK(s.pipelines_deferred == before.pipelines_deferred + 1);
+        CHECK(s.shader_materialize_ns == before.shader_materialize_ns);  // nothing compiled on this thread
+    }
+
+    const uint32_t want[4] = {2, 5, 8, 11};
+    bool ok = false, first_ok = false;
+    int frames = 0;
+    const auto tf = std::chrono::steady_clock::now();
+    for (int frame = 0; frame < 2000 && !ok; ++frame, ++frames) {
+        gpu::CommandEncoder f;
+        f.begin_frame();
+        f.set_compute_pipeline(114);
+        set_bind_group2(f, 0, 115);
+        f.dispatch_compute(1, 1, 1);
+        f.present();
+        run(ex, f);
+        ex.wait_idle();
+        std::vector<uint8_t> out;
+        ok = ex.read_buffer(110, 0, 16, &out, &err) && out.size() == 16 && std::memcmp(out.data(), want, 16) == 0;
+        if (frame == 0) first_ok = ok;
+        if (!ok) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    CHECK(ok);
+    const ExecutorStats& s = ex.stats();
+    CHECK(s.shader_async == before.shader_async + 1);
+    CHECK(s.pipelines_deferred_built == before.pipelines_deferred_built + 1);
+    CHECK(s.shader_materialize_ns == before.shader_materialize_ns);
+    CHECK(s.async_pipeline_failures == before.async_pipeline_failures);
+    CHECK(s.device_errors == before.device_errors);
+    // The executor thread never compiled: the setup batch returned before the worker finished.
+    CHECK(setup_ns < s.shader_async_ns - before.shader_async_ns);
+    if (std::string(wait_ms) == "0") {
+        // Never waits: every dispatch before the pipeline existed was dropped and counted.
+        if (!first_ok) CHECK(s.pipeline_pending_skips > before.pipeline_pending_skips);
+        CHECK(s.shader_async_wait_ns == before.shader_async_wait_ns);
+    } else {
+        // A long budget: the first dispatch waited for the worker and ran.
+        CHECK(first_ok);
+        CHECK(s.pipeline_pending_skips == before.pipeline_pending_skips);
+    }
+    std::printf("shader workers (wait %s ms): %llu workers, setup %llu us, worker compile %llu ms, waited %llu ms, first frame %s, frames %d, %lld ms\n",
+                wait_ms, static_cast<unsigned long long>(s.shader_workers), static_cast<unsigned long long>(setup_ns / 1000),
+                static_cast<unsigned long long>((s.shader_async_ns - before.shader_async_ns) / 1000000),
+                static_cast<unsigned long long>((s.shader_async_wait_ns - before.shader_async_wait_ns) / 1000000),
+                first_ok ? "ran" : "dropped", frames,
+                static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - tf).count()));
+    std::error_code ec;
+    std::filesystem::remove(path, ec);
+}
+
+// A rgba16unorm texture (unfilterable-float to Dawn) read through a float layout entry with a linear
+// sampler: the executor binds its float twin, so the bilinear blend of the real texels is what shows.
+void test_norm16_filtered_read(NativeExecutor& ex) {
+    const ExecutorStats before = ex.stats();
+    gpu::CommandEncoder setup;
+    emit(setup, GpuOpcode::CreateTexture2,
+         bytes_of(texture2(9700, 2, 2, GpuTextureUsage::TextureBinding | GpuTextureUsage::CopyDst, 36)));  // rgba16unorm
+    // x=0: (0, 0.2, 1, 1)  x=1: (0.5, 0.8, 0.5, 1): the blend at the center is (0.25, 0.5, 0.75, 1)
+    const uint16_t t0[4] = {0, 13107, 65535, 65535}, t1[4] = {32768, 52428, 32768, 65535};
+    std::vector<uint8_t> texels(256 + 16, 0);
+    for (int y = 0; y < 2; ++y) {
+        std::memcpy(&texels[y * 256], t0, 8);
+        std::memcpy(&texels[y * 256 + 8], t1, 8);
+    }
+    GpuWriteTexturePayload wt;
+    std::memset(&wt, 0, sizeof wt);
+    wt.texture_id = 9700;
+    wt.width = 2;
+    wt.height = 2;
+    wt.depth_or_layers = 1;
+    wt.bytes_per_row = 256;
+    wt.rows_per_image = 2;
+    wt.data_len = static_cast<uint32_t>(texels.size());
+    std::vector<uint8_t> wtv = bytes_of(wt);
+    wtv.insert(wtv.end(), texels.begin(), texels.end());
+    emit(setup, GpuOpcode::WriteTexture, wtv);
+    GpuCreateSampler2Payload sp;
+    std::memset(&sp, 0, sizeof sp);
+    sp.id = 9701;
+    sp.mag_filter = static_cast<uint8_t>(GpuFilterMode::Linear);
+    sp.min_filter = static_cast<uint8_t>(GpuFilterMode::Linear);
+    sp.max_anisotropy = 1;
+    sp.lod_max_clamp = 32.0f;
+    emit(setup, GpuOpcode::CreateSampler2, bytes_of(sp));
+    setup.create_shader_module(9702, GpuShaderStage::Vertex, kTexturedTriangle);
+    setup.create_shader_module(9703, GpuShaderStage::Fragment, kTexturedTriangle);
+    create_layouts(setup, 9704, 9705,
+                   {layout_entry(0, GpuShaderStageBits::Fragment, GpuBindingLayoutType::Texture, 0, 2),
+                    layout_entry(1, GpuShaderStageBits::Fragment, GpuBindingLayoutType::Sampler, 0)});
+    emit(setup, GpuOpcode::CreateRenderPipeline2, bytes_of(pipeline_to_bgra(9706, 9702, 9703, 9705)));
+    create_bind_group(setup, 9707, 9704,
+                      {bg_entry(0, GpuBindResourceType::TextureView, 9700), bg_entry(1, GpuBindResourceType::Sampler, 9701)});
+    run(ex, setup);
+
+    gpu::CommandEncoder frame;
+    frame.begin_frame();
+    auto pass = swapchain_pass(GpuLoadOp::Clear, 0, 0, 0, 1);
+    frame.emit_packet(GpuOpcode::BeginRenderPass, &pass, sizeof pass);
+    frame.set_pipeline(9706);
+    set_bind_group2(frame, 0, 9707);
+    frame.draw(3);
+    frame.emit_packet(GpuOpcode::EndRenderPass, nullptr, 0);
+    frame.present();
+    run(ex, frame);
+    ex.wait_idle();
+    ex.poll();
+    const ExecutorStats& after = ex.stats();
+    std::printf("norm16 filtered read: twins=%llu copies=%llu binds=%llu dummies=%llu\n",
+                (unsigned long long)(after.norm16_twins_created - before.norm16_twins_created),
+                (unsigned long long)(after.norm16_twin_copies - before.norm16_twin_copies),
+                (unsigned long long)(after.norm16_twin_binds - before.norm16_twin_binds),
+                (unsigned long long)(after.bind_group_unfilterable_dummies - before.bind_group_unfilterable_dummies));
+    CHECK(after.device_errors == before.device_errors);
+    CHECK(after.bind_group_unfilterable_dummies == before.bind_group_unfilterable_dummies);
+    CHECK(after.norm16_twin_binds == before.norm16_twin_binds + 1);
+    FrameImage img;
+    std::string err;
+    CHECK(ex.read_last_frame(&img, &err) && px_near(img, 1, 1, 191, 128, 64, 255, 2));
+}
+
+// The same for a volume: a 2x2x2 rgba16unorm 3D texture read by texture_3d + linear sampler goes through a
+// 3D float twin (one copy pass per depth slice).
+void test_norm16_volume_filtered_read(NativeExecutor& ex) {
+    const ExecutorStats before = ex.stats();
+    gpu::CommandEncoder setup;
+    GpuCreateTexture2Payload ct = texture2(9710, 2, 2, GpuTextureUsage::TextureBinding | GpuTextureUsage::CopyDst, 36);
+    ct.dimension = 2;
+    ct.depth_or_layers = 2;
+    emit(setup, GpuOpcode::CreateTexture2, bytes_of(ct));
+    // slice 0: (0, 0.2, 1, 1)  slice 1: (1, 0.8, 0, 1): the blend at the center is (0.5, 0.5, 0.5, 1)
+    const uint16_t t0[4] = {0, 13107, 65535, 65535}, t1[4] = {65535, 52428, 0, 65535};
+    std::vector<uint8_t> texels(256 * 4, 0);
+    for (int z = 0; z < 2; ++z)
+        for (int y = 0; y < 2; ++y)
+            for (int x = 0; x < 2; ++x) std::memcpy(&texels[(z * 2 + y) * 256 + x * 8], z ? t1 : t0, 8);
+    GpuWriteTexturePayload wt;
+    std::memset(&wt, 0, sizeof wt);
+    wt.texture_id = 9710;
+    wt.width = 2;
+    wt.height = 2;
+    wt.depth_or_layers = 2;
+    wt.bytes_per_row = 256;
+    wt.rows_per_image = 2;
+    wt.data_len = static_cast<uint32_t>(texels.size());
+    std::vector<uint8_t> wtv = bytes_of(wt);
+    wtv.insert(wtv.end(), texels.begin(), texels.end());
+    emit(setup, GpuOpcode::WriteTexture, wtv);
+    GpuCreateSampler2Payload sp;
+    std::memset(&sp, 0, sizeof sp);
+    sp.id = 9711;
+    sp.mag_filter = static_cast<uint8_t>(GpuFilterMode::Linear);
+    sp.min_filter = static_cast<uint8_t>(GpuFilterMode::Linear);
+    sp.max_anisotropy = 1;
+    sp.lod_max_clamp = 32.0f;
+    emit(setup, GpuOpcode::CreateSampler2, bytes_of(sp));
+    static const char* kVolumeTriangle = R"(
+@group(0) @binding(0) var tex: texture_3d<f32>;
+@group(0) @binding(1) var smp: sampler;
+@vertex fn vs_main(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {
+  var p = array<vec2f, 3>(vec2f(-1.0, -1.0), vec2f(3.0, -1.0), vec2f(-1.0, 3.0));
+  return vec4f(p[i], 0.0, 1.0);
+}
+@fragment fn fs_main() -> @location(0) vec4f { return textureSample(tex, smp, vec3f(0.5, 0.5, 0.5)); }
+)";
+    setup.create_shader_module(9712, GpuShaderStage::Vertex, kVolumeTriangle);
+    setup.create_shader_module(9713, GpuShaderStage::Fragment, kVolumeTriangle);
+    create_layouts(setup, 9714, 9715,
+                   {layout_entry(0, GpuShaderStageBits::Fragment, GpuBindingLayoutType::Texture, 0, 6),
+                    layout_entry(1, GpuShaderStageBits::Fragment, GpuBindingLayoutType::Sampler, 0)});
+    emit(setup, GpuOpcode::CreateRenderPipeline2, bytes_of(pipeline_to_bgra(9716, 9712, 9713, 9715)));
+    GpuBindGroupEntry2 te = bg_entry(0, GpuBindResourceType::TextureView, 9710);
+    te.view.dimension = 6;
+    create_bind_group(setup, 9717, 9714, {te, bg_entry(1, GpuBindResourceType::Sampler, 9711)});
+    run(ex, setup);
+
+    gpu::CommandEncoder frame;
+    frame.begin_frame();
+    auto pass = swapchain_pass(GpuLoadOp::Clear, 0, 0, 0, 1);
+    frame.emit_packet(GpuOpcode::BeginRenderPass, &pass, sizeof pass);
+    frame.set_pipeline(9716);
+    set_bind_group2(frame, 0, 9717);
+    frame.draw(3);
+    frame.emit_packet(GpuOpcode::EndRenderPass, nullptr, 0);
+    frame.present();
+    run(ex, frame);
+    ex.wait_idle();
+    ex.poll();
+    const ExecutorStats& after = ex.stats();
+    CHECK(after.device_errors == before.device_errors);
+    CHECK(after.bind_group_unfilterable_dummies == before.bind_group_unfilterable_dummies);
+    CHECK(after.norm16_twin_binds == before.norm16_twin_binds + 1);
+    FrameImage img;
+    std::string err;
+    CHECK(ex.read_last_frame(&img, &err) && px_near(img, 1, 1, 128, 128, 128, 255, 2));
+}
+
+// #2086's all-group cache must remain available after a worker drops the pack text.
+void test_worker_group_metadata() {
+    ExecutorOptions opts;
+    opts.width = kW; opts.height = kH; opts.async_pipelines = true;
+    set_env("PG6_PIPELINE_WAIT_MS", "10000");
+    NativeExecutor::CreateStatus status;
+    std::string error;
+    auto ex = NativeExecutor::create(opts, &status, &error);
+    set_env("PG6_PIPELINE_WAIT_MS", "");
+    if (!ex) { CHECK(status == NativeExecutor::CreateStatus::NoAdapter); return; }
+    if (ex->stats().shader_workers == 0) return;
+    const std::string path = "test_worker_group_metadata.wgsl.pack";
+    CHECK(write_one_shader_pack(path, 0x00b16b00b5c0ffeaull, 3, kComputeGroup3));
+    CHECK(ex->load_wgsl_pack(path, &error));
+    test_layout_fit_missing_group(*ex, true);
+    CHECK(ex->stats().shader_async == 1);
+    CHECK(ex->stats().shader_code_rereads == 0);
+    if (!std::getenv("PG6_KEEP_WGSL")) CHECK(ex->stats().shader_scans == 8);
+    if (!std::getenv("PG6_NO_BINDING_ACCESS")) CHECK(ex->stats().shader_access_scans == 1);
+    std::error_code ec; std::filesystem::remove(path, ec);
+}
+
+// A pack module containing both stages is created as vertex, then reused as fragment by v2.
+// The v1 pipeline is built after the worker has finished, so its group-zero check must use cached
+// metadata as well. Rendering and the missing-group skip exercise the decisions after release.
+void test_shader_pack_identity(const char* raw_case) {
+    ExecutorOptions opts;
+    opts.width = kW;
+    opts.height = kH;
+    opts.async_pipelines = true;
+    set_env("PG6_PIPELINE_WAIT_MS", "10000");
+    NativeExecutor::CreateStatus status;
+    std::string error;
+    auto exu = NativeExecutor::create(opts, &status, &error);
+    set_env("PG6_PIPELINE_WAIT_MS", "");
+    if (!exu) { CHECK(status == NativeExecutor::CreateStatus::NoAdapter); return; }
+    NativeExecutor& ex = *exu;
+    if (ex.stats().shader_workers == 0) return;
+    const std::string path = "test_released_shader_source.wgsl.pack";
+    const uint64_t hash = 0x00b16b00b5c0fff0ull;
+    const std::string scenario = raw_case;
+    // This comment makes the conservative fragment-output scanner return nullopt while the actual
+    // WGSL still has a valid fragment entry point. Its cached unknown result must not cause rereads.
+    const std::string prefix = scenario == "unknown-mask" ? "// @fragment fn fs_main() -> MysteryReturn\n" : "";
+    // Padding forces a later seek out of stdio's old buffer for in-place overwrite tests.
+    const std::string original = prefix + "@group(0) @binding(2) var<storage, read_write> spare: array<u32>;\n" +
+                                 std::string(kTexturedTriangle) + "\n// " + std::string(16384, 'x') + "\n";
+    if (scenario == "unknown-mask") CHECK(!wgsl_fragment_output_mask(original, "fs_main").has_value());
+    std::string changed = original;
+    const size_t fragment_pos = changed.find("fs_main");
+    CHECK(fragment_pos != std::string::npos);
+    changed.replace(fragment_pos, 7, "fs_fake");
+    changed.insert(changed.find("@vertex"), "fn future_write() { spare[0] = 1u; }\n");
+    CHECK(scan_binding_access(original).of(0, 2) == BindingAccess::Unreferenced);
+    CHECK(scan_binding_access(changed).of(0, 2) == BindingAccess::Written);
+    CHECK(write_one_shader_pack(path, hash, 1, original));
+    CHECK(ex.load_wgsl_pack(path, &error));
+    const ExecutorStats before = ex.stats();
+    gpu::CommandEncoder setup;
+    emit(setup, GpuOpcode::CreateTexture2,
+         bytes_of(texture2(400, 1, 1, GpuTextureUsage::TextureBinding | GpuTextureUsage::CopyDst, 22)));
+    GpuWriteTexturePayload wt{};
+    wt.texture_id = 400; wt.width = 1; wt.height = 1; wt.depth_or_layers = 1;
+    wt.bytes_per_row = 256; wt.rows_per_image = 1; wt.data_len = 4;
+    auto payload = bytes_of(wt);
+    payload.insert(payload.end(), {255, 128, 0, 255});
+    emit(setup, GpuOpcode::WriteTexture, payload);
+    setup.create_sampler(401);
+    setup.create_shader_module(402, GpuShaderStage::Vertex, "0x00b16b00b5c0fff0");
+    setup.create_shader_module(410, GpuShaderStage::Vertex, "0x00b16b00b5c0fff0");
+    create_layouts(setup, 403, 404,
+                   {layout_entry(0, GpuShaderStageBits::Fragment, GpuBindingLayoutType::Texture, 0, 2),
+                    layout_entry(1, GpuShaderStageBits::Fragment, GpuBindingLayoutType::Sampler, 0)});
+    emit(setup, GpuOpcode::CreateRenderPipeline2, bytes_of(pipeline_to_bgra(409, 402, 0, 404)));
+    setup.create_render_pipeline(406, 402, 402, 0);
+    emit(setup, GpuOpcode::CreateRenderPipeline2, bytes_of(pipeline_to_bgra(413, 410, 0, 404)));
+    setup.create_render_pipeline(411, 410, 410, 0);
+    create_bind_group(setup, 407, 403, {bg_entry(0, GpuBindResourceType::TextureView, 400),
+                                        bg_entry(1, GpuBindResourceType::Sampler, 401)});
+    const GpuBindGroupEntry entries[2] = {
+        {0, static_cast<uint32_t>(GpuBindResourceType::TextureView), 400, 0, 0, 0},
+        {1, static_cast<uint32_t>(GpuBindResourceType::Sampler), 401, 0, 0, 0},
+    };
+    setup.create_bind_group(408, 406, 0, entries, 2);
+    run(ex, setup);
+    // The v1 packet waits for worker materialization. Replacing the pack must not change the
+    // source metadata of an existing module that was already compiled from the first pack.
+    const std::string other = "test_released_shader_replacement.wgsl.pack";
+    if (scenario == "missing") {
+        CHECK(write_one_shader_pack(other, hash + 1, 3, "@compute @workgroup_size(1) fn cs_main() {}"));
+        CHECK(ex.load_wgsl_pack(other, &error));
+    } else if (scenario == "same-hash") {
+        CHECK(write_one_shader_pack(other, hash, 1, changed));
+        CHECK(ex.load_wgsl_pack(other, &error));
+    } else if (scenario == "in-place") {
+        if (!write_one_shader_pack(path, hash, 1, changed)) {
+            std::printf("shader pack identity: in-place overwrite unsupported\n");
+            return;
+        }
+    } else if (scenario == "truncated") {
+        std::error_code resize_error;
+        std::filesystem::resize_file(path, 36, resize_error);
+        if (resize_error) {
+            std::printf("shader pack identity: in-place truncate unsupported\n");
+            return;
+        }
+    } else if (scenario == "failed-open") {
+        std::error_code ec;
+        std::filesystem::remove(other, ec);
+        CHECK(!ex.load_wgsl_pack(other, &error));
+    } else {
+        CHECK(scenario == "unchanged" || scenario == "unknown-mask");
+    }
+    gpu::CommandEncoder later;
+    emit(later, GpuOpcode::CreateRenderPipeline2, bytes_of(pipeline_to_bgra(405, 402, 402, 404)));
+    emit(later, GpuOpcode::CreateRenderPipeline2, bytes_of(pipeline_to_bgra(412, 410, 410, 404)));
+    emit(later, GpuOpcode::CreateRenderPipeline2, bytes_of(pipeline_to_bgra(414, 402, 402, 404)));
+    run(ex, later);
+    for (uint32_t pipe : {405u, 412u, 414u, 406u}) {
+        gpu::CommandEncoder frame;
+        frame.begin_frame();
+        if (pipe != 406u) {
+            const auto pass = swapchain_pass(GpuLoadOp::Clear, 0, 0, 0, 1);
+            frame.emit_packet(GpuOpcode::BeginRenderPass, &pass, sizeof pass);
+        }
+        frame.set_pipeline(pipe);
+        if (pipe != 406u) set_bind_group2(frame, 0, 407);
+        else frame.set_bind_group(0, 408);
+        frame.draw(3);
+        if (pipe != 406u) frame.emit_packet(GpuOpcode::EndRenderPass, nullptr, 0);
+        frame.present();
+        run(ex, frame);
+        ex.wait_idle(); ex.poll();
+        CHECK(frame_is(ex, {0, 128, 255, 255}));
+    }
+    gpu::CommandEncoder skip;
+    skip.begin_frame(); skip.set_pipeline(406); skip.draw(3); skip.present();
+    run(ex, skip);
+    CHECK(ex.stats().shader_async == before.shader_async + 2);
+    CHECK(ex.stats().shader_async_max_bytes == original.size());
+    if (!std::getenv("PG6_KEEP_WGSL")) CHECK(ex.stats().shader_scans == before.shader_scans + 16);
+    if (!std::getenv("PG6_NO_BINDING_ACCESS")) {
+        CHECK(ex.stats().shader_access_scans == before.shader_access_scans + 2);
+        CHECK(ex.stats().shader_rw_never_written == before.shader_rw_never_written + 2);
+    }
+    CHECK(ex.stats().draws == before.draws + 4);
+    CHECK(ex.stats().draws_skipped == before.draws_skipped + 1);
+    CHECK(ex.stats().device_errors == before.device_errors);
+    CHECK(ex.stats().shader_code_rereads == before.shader_code_rereads);
+    std::error_code ec; std::filesystem::remove(path, ec); std::filesystem::remove(other, ec);
+}
+
 void test_depth_texture_float_layout(NativeExecutor& ex) {
     // A float layout entry with a depth texture bound: the executor binds the entry's dummy instead
     // of letting Dawn reject the bind group; the 'depth' layout entry takes the real view.
     const uint64_t before = ex.stats().bind_group_depth_layout_dummies;
     const uint64_t twins_before = ex.stats().depth_twins_created, copies_before = ex.stats().depth_float_copies;
+    const uint64_t deferred_before = ex.stats().depth_twin_refreshes_deferred;
     const uint64_t errors_before = ex.stats().device_errors;
     gpu::CommandEncoder e;
     e.begin_frame();
@@ -1693,7 +3470,7 @@ void test_depth_texture_float_layout(NativeExecutor& ex) {
     create_bind_group(e, 903, 901, {bg_entry(0, GpuBindResourceType::TextureView, 900)});
     create_layouts(e, 904, 905, {layout_entry(0, 2, GpuBindingLayoutType::Texture, 2, 2)});
     create_bind_group(e, 906, 904, {bg_entry(0, GpuBindResourceType::TextureView, 900)});
-    // A pass begins: a stale depth twin is re-copied into the encoder before it.
+    // A pass begins that binds neither group: the stale twin is not copied for it.
     GpuBeginRenderPassPayload bp = swapchain_pass(GpuLoadOp::Clear, 0.0f, 0.0f, 0.0f, 1.0f);
     e.emit_packet(GpuOpcode::BeginRenderPass, &bp, sizeof bp);
     e.emit_packet(GpuOpcode::EndRenderPass, nullptr, 0);
@@ -1708,7 +3485,8 @@ void test_depth_texture_float_layout(NativeExecutor& ex) {
     // The float entry always reads a real twin: r32float, or r16float without float32-filterable.
     CHECK(st.depth_twins_created == twins_before + 1);
     CHECK(st.bind_group_depth_layout_dummies == before);
-    CHECK(st.depth_float_copies > copies_before);
+    CHECK(st.depth_float_copies == copies_before);
+    CHECK(st.depth_twin_refreshes_deferred > deferred_before);
 }
 
 // ---- depth read variants ----
@@ -1787,6 +3565,72 @@ bool depth_read_case(NativeExecutor& ex, const char* name, uint32_t base, uint8_
     ok = ok && after.device_errors == before.device_errors && after.packet_errors == before.packet_errors;
     CHECK(ok);
     return ok;
+}
+
+// A depth texture written by three depth-only passes, then read through a float entry (its twin) by one
+// pass: the twin is copied once, for the reading pass, and holds the last write. A frame that only writes
+// the depth copies nothing.
+void test_depth_twin_refresh_on_read(NativeExecutor& ex) {
+    const uint32_t base = 1100;
+    gpu::CommandEncoder setup;
+    emit(setup, GpuOpcode::CreateTexture2,
+         bytes_of(texture2(base, 4, 4, GpuTextureUsage::TextureBinding | GpuTextureUsage::RenderAttachment, 48)));
+    create_layouts(setup, base + 1, base + 2,
+                   {layout_entry(0, GpuShaderStageBits::Fragment, GpuBindingLayoutType::Texture, 0, 2)});
+    create_bind_group(setup, base + 3, base + 1, {bg_entry(0, GpuBindResourceType::TextureView, base)});
+    const std::string src = std::string(kDepthVs) +
+                            "@group(0) @binding(0) var t: texture_2d<f32>;\n@fragment fn fs_main() -> @location(0) vec4f {\n"
+                            "  return vec4f(textureLoad(t, vec2i(1, 1), 0).x, 0.0, 0.0, 1.0);\n}\n";
+    setup.create_shader_module(base + 4, GpuShaderStage::Vertex, src.c_str());
+    setup.create_shader_module(base + 5, GpuShaderStage::Fragment, src.c_str());
+    emit(setup, GpuOpcode::CreateRenderPipeline2, bytes_of(pipeline_to_bgra(base + 6, base + 4, base + 5, base + 2)));
+    run(ex, setup);
+    auto depth_pass = [&](gpu::CommandEncoder& f, float depth) {
+        GpuBeginRenderPassPayload dp;
+        std::memset(&dp, 0, sizeof dp);
+        dp.depth_stencil.texture_id = base;
+        dp.depth_stencil.depth_load_op = static_cast<uint8_t>(GpuLoadOp::Clear);
+        dp.depth_stencil.depth_store_op = static_cast<uint8_t>(GpuStoreOp::Store);
+        dp.depth_stencil.depth_clear_value = depth;
+        f.emit_packet(GpuOpcode::BeginRenderPass, &dp, sizeof dp);
+        f.emit_packet(GpuOpcode::EndRenderPass, nullptr, 0);
+    };
+    const ExecutorStats s0 = ex.stats();
+    gpu::CommandEncoder writes_only;
+    writes_only.begin_frame();
+    depth_pass(writes_only, 0.25f);
+    depth_pass(writes_only, 0.75f);
+    writes_only.present();
+    run(ex, writes_only);
+    ex.wait_idle();
+    CHECK(ex.stats().depth_float_copies == s0.depth_float_copies);
+
+    gpu::CommandEncoder frame;
+    frame.begin_frame();
+    depth_pass(frame, 0.25f);
+    depth_pass(frame, 0.75f);
+    depth_pass(frame, 0.5f);
+    GpuBeginRenderPassPayload pass = swapchain_pass(GpuLoadOp::Clear, 0, 0, 0, 1);
+    frame.emit_packet(GpuOpcode::BeginRenderPass, &pass, sizeof pass);
+    frame.set_pipeline(base + 6);
+    set_bind_group2(frame, 0, base + 3);
+    frame.draw(3);
+    frame.emit_packet(GpuOpcode::EndRenderPass, nullptr, 0);
+    frame.present();
+    run(ex, frame);
+    ex.wait_idle();
+    ex.poll();
+    FrameImage img;
+    std::string err;
+    CHECK(ex.read_last_frame(&img, &err));
+    CHECK(px_near(img, 1, 1, 0, 0, 128, 255, 2));
+    const ExecutorStats& s1 = ex.stats();
+    std::printf("depth twin on read: copies=%llu deferred=%llu\n",
+                (unsigned long long)(s1.depth_float_copies - s0.depth_float_copies),
+                (unsigned long long)(s1.depth_twin_refreshes_deferred - s0.depth_twin_refreshes_deferred));
+    CHECK(s1.depth_float_copies == s0.depth_float_copies + 1);
+    CHECK(s1.depth_twin_refreshes_deferred >= s0.depth_twin_refreshes_deferred + 4);
+    CHECK(s1.device_errors == s0.device_errors);
 }
 
 void test_depth_read_variants(NativeExecutor& ex) {
@@ -2229,6 +4073,26 @@ void test_show_target_bad_option() {
 // Device loss (simulated with Device::ForceLoss): the executor rebuilds adapter / device and the journaled
 // resources (buffer + texture contents come back byte for byte), drops only the frame under construction,
 // keeps presenting, and counts it; where it cannot rebuild it ends the run with a fault record.
+// The direct-dispatch cut (kMaxDispatchGroups workgroups in all) and the removed reason out of Dawn's message.
+void test_dispatch_clamp_and_removed_reason() {
+    using gpu::native_exec::clamp_dispatch_groups;
+    using gpu::native_exec::kMaxDispatchGroups;
+    uint32_t x = 64, y = 64, z = 64;
+    CHECK(!clamp_dispatch_groups(&x, &y, &z) && x == 64 && y == 64 && z == 64);
+    x = 1024, y = 1024, z = 1024;
+    CHECK(clamp_dispatch_groups(&x, &y, &z) && x == 1024 && y == 1024 && z == 4);
+    x = 65535, y = 65535, z = 65535;
+    CHECK(clamp_dispatch_groups(&x, &y, &z) && z == 1 && uint64_t{x} * y * z <= kMaxDispatchGroups && y >= 1);
+    x = 0xffffffffu, y = 1, z = 1;
+    CHECK(clamp_dispatch_groups(&x, &y, &z) && uint64_t{x} * y * z == kMaxDispatchGroups);
+    CHECK(gpu::native_exec::device_removed_reason_of(
+              "unknown: ID3D12Device::GetDeviceRemovedReason failed with DXGI_ERROR_DEVICE_HUNG (0x887A0006)\n"
+              " * Device removed reason: DXGI_ERROR_DEVICE_HUNG (0x887A0006)") == "DXGI_ERROR_DEVICE_HUNG");
+    CHECK(gpu::native_exec::device_removed_reason_of("create command queue failed with DXGI_ERROR_DEVICE_REMOVED (0x887A0005)") ==
+          "DXGI_ERROR_DEVICE_REMOVED");
+    CHECK(gpu::native_exec::device_removed_reason_of("simulated driver reset").empty());
+}
+
 void test_device_loss() {
     ExecutorOptions opts;
     opts.width = kW;
@@ -2306,6 +4170,22 @@ void test_device_loss() {
     CHECK(ex->read_buffer(21, 0, 8, &got, &err) && got == std::vector<uint8_t>(bdata, bdata + 8));
     CHECK(ex->stats_json().find("\"recoveries\": 2") != std::string::npos);
     CHECK(ex->stats_json().find("fault_record") == std::string::npos);
+    // Each loss leaves memory samples: at the loss, after the old device's objects were released (none of
+    // the executor's tables or caches holds anything then), and after the rebuild.
+    {
+        const std::string mj = ex->stats_json();
+        CHECK(mj.find("\"memory_timeline\": {") != std::string::npos);
+        CHECK(mj.find("{\"tag\": \"device_lost\"") != std::string::npos);
+        CHECK(mj.find("{\"tag\": \"recovered\"") != std::string::npos);
+        const size_t r = mj.find("{\"tag\": \"released\"");
+        CHECK(r != std::string::npos);
+        if (r != std::string::npos) {
+            const std::string rel = mj.substr(r, mj.find('}', r) - r);
+            for (const char* k : {"\"buffers\": 0,", "\"textures\": 0,", "\"bind_groups\": 0,", "\"view_meta\": 0,",
+                                  "\"bg_infos\": 0,", "\"alias_textures\": 0,", "\"snap_buffers\": 0,", "\"dummy_objects\": 0,"})
+                CHECK(rel.find(k) != std::string::npos);
+        }
+    }
 
     // Without a journal nothing can be rebuilt: a clean end with a fault record, no crash.
     ExecutorOptions nj = opts;
@@ -2324,20 +4204,594 @@ void test_device_loss() {
     CHECK(js.find("simulated gpu removal") != std::string::npos);
     CHECK(ex2->stats().dropped_while_lost >= 1);
 
-    // A journal over its budget cannot rebuild either.
+    // A recovery whose new device cannot be created (the driver's E_OUTOFMEMORY) ends without a device:
+    // the fault record, and wait_idle() (the live pump's last call) must not touch the null queue.
+    auto ex5 = NativeExecutor::create(opts, &status, &error);
+    CHECK(ex5 != nullptr);
+    if (!ex5) return;
+    CHECK(run(*ex5, red) == 1);
+    ex5->debug_fail_device_creations(6);  // every attempt of the recovery
+    ex5->debug_force_device_lost("simulated out of memory");
+    CHECK(run(*ex5, red) == 0);
+    CHECK(ex5->faulted() && !ex5->poll());
+    CHECK(ex5->stats_json().find("could not create a new device: simulated device creation failure") != std::string::npos);
+    ex5->wait_idle();
+
+    // Content over the budget is dropped, not fatal: the buffer comes back without it (counted).
     ExecutorOptions small = opts;
     small.recovery_journal_bytes = 64;
     auto ex3 = NativeExecutor::create(small, &status, &error);
     CHECK(ex3 != nullptr);
     if (!ex3) return;
+    CHECK(ex3->stats().journal_budget == 64);
     gpu::CommandEncoder big;
-    big.create_buffer(1, GpuBufferUsage::CopyDst, 256);
+    big.create_buffer(1, GpuBufferUsage::CopyDst | GpuBufferUsage::CopySrc, 256);
     std::vector<uint8_t> blob(200, 9);
     big.write_buffer(1, 0, blob.data(), 200);
     run(*ex3, big);
     CHECK(ex3->stats().journal_overflows >= 1);
+    CHECK(ex3->stats().journal_evicted_resources == 1);
     ex3->debug_force_device_lost("reset");
-    CHECK(run(*ex3, red) == 0 && ex3->faulted());
+    CHECK(run(*ex3, red) == 1 && !ex3->faulted());
+    CHECK(ex3->stats().recoveries == 1 && ex3->stats().recovery_contents_lost == 1);
+    CHECK(ex3->read_buffer(1, 0, 8, &got, &err) && got == std::vector<uint8_t>(8, 0));
+
+    // Creations that alone outgrow the budget cannot rebuild: the clean end with a fault record.
+    auto ex4 = NativeExecutor::create(small, &status, &error);
+    CHECK(ex4 != nullptr);
+    if (!ex4) return;
+    gpu::CommandEncoder shader;
+    shader.create_shader_module(5, GpuShaderStage::Compute, kCompute);
+    run(*ex4, shader);
+    CHECK(ex4->stats().journal_overflows >= 1);
+    ex4->debug_force_device_lost("reset");
+    CHECK(run(*ex4, red) == 0 && ex4->faulted());
+    CHECK(ex4->stats_json().find("creations outgrew") != std::string::npos);
+}
+
+// A destroyed texture leaves the handle-keyed caches at the next frame (view_meta held every texture with a
+// view until 8192 views had been made, so destroyed textures stayed alive in Dawn), and the memory timeline
+// reports the live objects per kind.
+void test_destroyed_texture_leaves_caches() {
+    ExecutorOptions opts;
+    opts.width = kW;
+    opts.height = kH;
+    NativeExecutor::CreateStatus status;
+    std::string error;
+    auto ex = NativeExecutor::create(opts, &status, &error);
+    CHECK(ex != nullptr);
+    if (!ex) return;
+    gpu::CommandEncoder setup;
+    for (uint32_t id = 40; id < 44; ++id)
+        setup.create_texture(id, 64, 64, 1, 1, GpuTextureFormat::Rgba8Unorm,
+                             GpuTextureUsage::CopyDst | GpuTextureUsage::TextureBinding);
+    run(*ex, setup);
+    const std::string before = ex->stats_json();
+    CHECK(before.find("\"now\": {\"tag\": \"now\"") != std::string::npos);
+    CHECK(before.find("\"textures\": 4,") != std::string::npos);
+    CHECK(before.find("\"dead_textures_pinned\": 0,") != std::string::npos);
+    gpu::CommandEncoder frame;
+    frame.destroy_resource(40);
+    frame.destroy_resource(41);
+    frame.begin_frame();
+    frame.clear_color(0.f, 0.f, 1.f, 1.f);
+    frame.present();
+    CHECK(run(*ex, frame) == 1);
+    CHECK(ex->stats().textures_destroyed == 2);
+    CHECK(ex->stats().cache_purges >= 1);
+    CHECK(ex->stats().cache_views_purged >= 2);  // the default views of 40 and 41
+    const std::string after = ex->stats_json();
+    CHECK(after.find("\"textures\": 2,") != std::string::npos);
+    CHECK(after.find("\"dead_textures_pinned\": 0,") != std::string::npos);
+    CHECK(after.find("\"retired_pending\": 0,") != std::string::npos);
+    CHECK(after.find("\"textures_destroyed\": 2") != std::string::npos);
+}
+
+// Over the bind group budget (PG6_BIND_GROUP_BUDGET), groups not bound for a few frames lose their Dawn object
+// and are rebuilt from the journal when the stream binds them again: the dispatches still see their buffers.
+// What CreateBindGroup2 resolves (Dawn entries, the aliasing registry, usage records, the remap descriptor),
+// pinned for representative groups: real and dummy buffers (dynamic, storage, past the end, under minBindingSize),
+// explicit / default / storage / sample-type-mismatched / depth views, plain and comparison samplers, entries out
+// of binding order, a binding above 255 and a duplicate binding. PG6_PRINT_BG_DIGESTS=1 prints the digests.
+void test_bind_group_resolution_unchanged(NativeExecutor& ex) {
+    using T = GpuBindingLayoutType;
+    gpu::CommandEncoder setup;
+    setup.create_buffer(9201, GpuBufferUsage::Uniform | GpuBufferUsage::Storage | GpuBufferUsage::CopySrc, 4096);
+    setup.create_buffer(9202, GpuBufferUsage::Uniform | GpuBufferUsage::CopyDst, 1024);
+    setup.create_buffer(9203, GpuBufferUsage::Storage | GpuBufferUsage::CopySrc, 512);
+    auto tex = [&](uint32_t id, uint32_t usage, uint8_t format, uint32_t mips) {
+        GpuCreateTexture2Payload ct = texture2(id, 64, 64, usage, format);
+        ct.mip_levels = mips;
+        emit(setup, GpuOpcode::CreateTexture2, bytes_of(ct));
+    };
+    tex(9301, GpuTextureUsage::TextureBinding | GpuTextureUsage::CopyDst, 22, 4);
+    tex(9302, GpuTextureUsage::TextureBinding | GpuTextureUsage::StorageBinding, 16, 1);
+    tex(9303, GpuTextureUsage::TextureBinding | GpuTextureUsage::RenderAttachment, 48, 1);
+    tex(9304, GpuTextureUsage::TextureBinding | GpuTextureUsage::StorageBinding, 22, 2);
+    for (uint32_t i = 0; i < 2; ++i) {
+        GpuCreateSampler2Payload sp;
+        std::memset(&sp, 0, sizeof sp);
+        sp.id = 9401 + i;
+        sp.max_anisotropy = 1;
+        sp.lod_max_clamp = 32.0f;
+        sp.compare = static_cast<uint8_t>(i);  // 9402: a comparison sampler
+        emit(setup, GpuOpcode::CreateSampler2, bytes_of(sp));
+    }
+    const uint32_t fs = GpuShaderStageBits::Fragment, cs = GpuShaderStageBits::Compute;
+    std::vector<GpuBindGroupLayoutEntry> le = {
+        layout_entry(0, fs, T::Buffer, 0),       layout_entry(1, fs, T::Buffer, 0),
+        layout_entry(2, cs, T::Buffer, 1),       layout_entry(3, cs, T::Buffer, 2),
+        layout_entry(4, fs, T::Texture, 0, 2),   layout_entry(5, fs, T::Texture, 3, 2),
+        layout_entry(6, fs, T::Sampler, 0),      layout_entry(7, fs, T::Sampler, 2),
+        layout_entry(8, cs, T::StorageTexture, 0, 2), layout_entry(9, fs, T::Texture, 0, 2),
+        layout_entry(10, fs, T::Buffer, 0),      layout_entry(11, fs, T::Texture, 0, 2),
+        layout_entry(12, fs, T::Texture, 0, 2),  layout_entry(300, fs, T::Buffer, 0)};
+    le[0].min_binding_size = 64;
+    le[1].flags = GpuBindGroupLayoutEntryFlags::HasDynamicOffset;
+    le[8].storage_format = 16;
+    std::vector<uint8_t> bgl;
+    append(bgl, GpuCreateBindGroupLayoutPayload{9501, static_cast<uint32_t>(le.size()), 0, 0, 0});
+    for (const auto& e : le) append(bgl, e);
+    emit(setup, GpuOpcode::CreateBindGroupLayout, bgl);
+    run(ex, setup);
+
+    using R = GpuBindResourceType;
+    auto buf = [](uint32_t binding, uint32_t id, uint64_t offset, uint64_t size) {
+        GpuBindGroupEntry2 e = bg_entry(binding, R::Buffer, id);
+        e.offset = offset;
+        e.size = size;
+        return e;
+    };
+    auto view = [](uint32_t binding, uint32_t id, uint8_t format, uint16_t base_mip, uint16_t mips) {
+        GpuBindGroupEntry2 e = bg_entry(binding, R::TextureView, id);
+        e.view.format = format;
+        e.view.dimension = format ? 2 : 0;
+        e.view.base_mip_level = base_mip;
+        e.view.mip_level_count = mips;
+        e.view.array_layer_count = format ? 1 : 0;
+        return e;
+    };
+    std::vector<GpuBindGroupEntry2> all = {
+        buf(0, 9202, 256, 128),          buf(1, 9201, 512, 256),       buf(2, 9201, 1024, 1024),
+        buf(3, 9203, 0, 0),              view(4, 9301, 22, 1, 2),      view(5, 9301, 22, 0, 1),
+        bg_entry(6, R::Sampler, 9401),   bg_entry(7, R::Sampler, 9402), view(8, 9302, 16, 0, 1),
+        view(9, 9301, 0, 0, 0),          bg_entry(10, R::Buffer, 0),   view(11, 9303, 0, 0, 0),
+        view(12, 9304, 22, 1, 1),        buf(300, 9202, 0, 0)};
+    gpu::CommandEncoder groups;
+    create_bind_group(groups, 9601, 9501, all);
+    std::vector<GpuBindGroupEntry2> rev(all.rbegin(), all.rend());
+    rev.back() = buf(0, 9202, 4096, 64);  // past the end: a dummy
+    rev[rev.size() - 2] = buf(1, 9202, 992, 0);
+    create_bind_group(groups, 9602, 9501, rev);
+    std::vector<GpuBindGroupEntry2> small = all;
+    small[0] = buf(0, 9202, 1000, 0);  // 24 bytes left under minBindingSize 64: a dummy
+    small[2] = buf(2, 9203, 256, 0);
+    create_bind_group(groups, 9603, 9501, small);
+    std::vector<GpuBindGroupEntry2> dup = all;
+    dup[1].binding = 0;  // duplicate binding: rejected
+    create_bind_group(groups, 9604, 9501, dup);
+    run(ex, groups);
+    ex.wait_idle();
+    const bool print = std::getenv("PG6_PRINT_BG_DIGESTS") != nullptr;
+    const char* const want[4] = {
+        "group\n"
+        "info: [0:b9202@256+128,-,-] [1:b9201@512+256,-,-] [2:b9201@1024+1024,-,-] [3:b9203@0+512,-,-] [4:-@0"
+        "+whole,t9301/mip1+2/layer0+1/dim2/fmt22/asp0,-] [5:-@0+whole,other,-] [6:-@0+whole,-,s9401] [7:-@0+w"
+        "hole,-,s9402] [8:-@0+whole,t9302/default,-] [9:-@0+whole,t9301/default,-] [10:other@0+whole,-,-] [11"
+        ":-@0+whole,other,-] [12:-@0+whole,t9304/mip1+1/layer0+1/dim2/fmt22/asp0,-] [300:b9202@0+1024,-,-] bu"
+        "f(0 b9202 256+128 w0 d-1 e0) buf(1 b9201 512+256 w0 d0 e1) buf(2 b9201 1024+1024 w1 d-1 e2) buf(3 b9"
+        "203 0+512 w0 d-1 e3) buf(300 b9202 0+1024 w0 d-1 e13) tex(e4 w0 t9301/mip1+2/layer0+1/dim2/fmt22/asp"
+        "0) tex(e8 w1 t9302/default) tex(e9 w0 t9301/default) tex(e12 w0 t9304/mip1+1/layer0+1/dim2/fmt22/asp"
+        "0)\n"
+        "usage: any_writable 1 [0:b9202@256+128,-,-] [1:b9201@512+256,-,-] [2:b9201@1024+1024,-,-] [3:b9203@0"
+        "+512,-,-] [4:-@0+whole,t9301/mip1+2/layer0+1/dim2/fmt22/asp0,-] [5:-@0+whole,other,-] [6:-@0+whole,-"
+        ",s9401] [7:-@0+whole,-,s9402] [8:-@0+whole,t9302/default,-] [9:-@0+whole,t9301/default,-] [10:other@"
+        "0+whole,-,-] [11:-@0+whole,other,-] [12:-@0+whole,t9304/mip1+1/layer0+1/dim2/fmt22/asp0,-] [300:b920"
+        "2@0+1024,-,-] use(e1 k0 tex0 512+256 d0 mip0+1 layer0+1 a1 min0)src(b9201 0/0 1x1x1 vd2 c1 t0) use(e"
+        "2 k2 tex0 1024+1024 d-1 mip0+1 layer0+1 a1 min0)src(b9201 0/0 1x1x1 vd2 c1 t0) use(e3 k1 tex0 0+512 "
+        "d-1 mip0+1 layer0+1 a1 min0)src(b9203 0/0 1x1x1 vd2 c1 t0) use(e8 k5 tex1 0+0 d-1 mip0+1 layer0+1 a3"
+        " min0)src(- 14/14 64x64x1 vd2 c1 t1) use(e12 k3 tex1 0+0 d-1 mip1+1 layer0+1 a3 min0)src(- 22/22 64x"
+        "64x1 vd2 c1 t1)\n"
+        "desc: res(0 k0 bu72 tu- f- vd- ms- cmp- 256+128/1024 dyn0:0)h(b9202,-,-) res(1 k0 bu196 tu- f- vd- m"
+        "s- cmp- 512+256/4096 dyn1:0)h(b9201,-,-) res(2 k2 bu196 tu- f- vd- ms- cmp- 1024+1024/4096 dyn0:0)h("
+        "b9201,-,-) res(3 k1 bu132 tu- f- vd- ms- cmp- 0+0/512 dyn0:0)h(b9203,-,-) res(4 k3 bu- tu6 f22 vd2 m"
+        "s0 cmp- 0+0/0 dyn0:0)h(-,t9301/mip1+2/layer0+1/dim2/fmt22/asp0,-) res(6 k5 bu- tu- f- vd- ms- cmp0 0"
+        "+0/0 dyn0:0)h(-,-,s9401) res(7 k5 bu- tu- f- vd- ms- cmp1 0+0/0 dyn0:0)h(-,-,s9402) res(8 k4 bu- tu1"
+        "2 f16 vd2 ms0 cmp- 0+0/0 dyn0:0)h(-,t9302/default,- tex_use) res(9 k3 bu- tu6 f22 vd2 ms0 cmp- 0+0/0"
+        " dyn0:0)h(-,t9301/default,-) res(12 k3 bu- tu12 f22 vd2 ms0 cmp- 0+0/0 dyn0:0)h(-,t9304/mip1+1/layer"
+        "0+1/dim2/fmt22/asp0,- tex_use) res(300 k0 bu72 tu- f- vd- ms- cmp- 0+0/1024 dyn0:0)h(b9202,-,-) twin"
+        "(t9303)",
+        "group invalid\n"
+        "info: [300:b9202@0+1024,-,-] [12:-@0+whole,t9304/mip1+1/layer0+1/dim2/fmt22/asp0,-] [11:-@0+whole,ot"
+        "her,-] [10:other@0+whole,-,-] [9:-@0+whole,t9301/default,-] [8:-@0+whole,t9302/default,-] [7:-@0+who"
+        "le,-,s9402] [6:-@0+whole,-,s9401] [5:-@0+whole,other,-] [4:-@0+whole,t9301/mip1+2/layer0+1/dim2/fmt2"
+        "2/asp0,-] [3:b9203@0+512,-,-] [2:b9201@1024+1024,-,-] [1:b9202@992+32,-,-] [0:other@0+whole,-,-] buf"
+        "(300 b9202 0+1024 w0 d-1 e0) buf(3 b9203 0+512 w0 d-1 e10) buf(2 b9201 1024+1024 w1 d-1 e11) buf(1 b"
+        "9202 992+32 w0 d0 e12) tex(e1 w0 t9304/mip1+1/layer0+1/dim2/fmt22/asp0) tex(e4 w0 t9301/default) tex"
+        "(e5 w1 t9302/default) tex(e9 w0 t9301/mip1+2/layer0+1/dim2/fmt22/asp0)\n"
+        "usage: any_writable 1 [300:b9202@0+1024,-,-] [12:-@0+whole,t9304/mip1+1/layer0+1/dim2/fmt22/asp0,-] "
+        "[11:-@0+whole,other,-] [10:other@0+whole,-,-] [9:-@0+whole,t9301/default,-] [8:-@0+whole,t9302/defau"
+        "lt,-] [7:-@0+whole,-,s9402] [6:-@0+whole,-,s9401] [5:-@0+whole,other,-] [4:-@0+whole,t9301/mip1+2/la"
+        "yer0+1/dim2/fmt22/asp0,-] [3:b9203@0+512,-,-] [2:b9201@1024+1024,-,-] [1:b9202@992+32,-,-] [0:other@"
+        "0+whole,-,-] use(e1 k3 tex1 0+0 d-1 mip1+1 layer0+1 a3 min0)src(- 22/22 64x64x1 vd2 c1 t1) use(e5 k5"
+        " tex1 0+0 d-1 mip0+1 layer0+1 a3 min0)src(- 14/14 64x64x1 vd2 c1 t1) use(e10 k1 tex0 0+512 d-1 mip0+"
+        "1 layer0+1 a1 min0)src(b9203 0/0 1x1x1 vd2 c1 t0) use(e11 k2 tex0 1024+1024 d-1 mip0+1 layer0+1 a1 m"
+        "in0)src(b9201 0/0 1x1x1 vd2 c1 t0)\n"
+        "desc: res(300 k0 bu72 tu- f- vd- ms- cmp- 0+0/1024 dyn0:0)h(b9202,-,-) res(12 k3 bu- tu12 f22 vd2 ms"
+        "0 cmp- 0+0/0 dyn0:0)h(-,t9304/mip1+1/layer0+1/dim2/fmt22/asp0,- tex_use) res(9 k3 bu- tu6 f22 vd2 ms"
+        "0 cmp- 0+0/0 dyn0:0)h(-,t9301/default,-) res(8 k4 bu- tu12 f16 vd2 ms0 cmp- 0+0/0 dyn0:0)h(-,t9302/d"
+        "efault,- tex_use) res(7 k5 bu- tu- f- vd- ms- cmp1 0+0/0 dyn0:0)h(-,-,s9402) res(6 k5 bu- tu- f- vd-"
+        " ms- cmp0 0+0/0 dyn0:0)h(-,-,s9401) res(4 k3 bu- tu6 f22 vd2 ms0 cmp- 0+0/0 dyn0:0)h(-,t9301/mip1+2/"
+        "layer0+1/dim2/fmt22/asp0,-) res(3 k1 bu132 tu- f- vd- ms- cmp- 0+0/512 dyn0:0)h(b9203,-,-) res(2 k2 "
+        "bu196 tu- f- vd- ms- cmp- 1024+1024/4096 dyn0:0)h(b9201,-,-) res(1 k0 bu72 tu- f- vd- ms- cmp- 992+0"
+        "/1024 dyn1:0)h(b9202,-,-) twin(t9303)",
+        "group\n"
+        "info: [0:other@0+whole,-,-] [1:b9201@512+256,-,-] [2:b9203@256+256,-,-] [3:b9203@0+512,-,-] [4:-@0+w"
+        "hole,t9301/mip1+2/layer0+1/dim2/fmt22/asp0,-] [5:-@0+whole,other,-] [6:-@0+whole,-,s9401] [7:-@0+who"
+        "le,-,s9402] [8:-@0+whole,t9302/default,-] [9:-@0+whole,t9301/default,-] [10:other@0+whole,-,-] [11:-"
+        "@0+whole,other,-] [12:-@0+whole,t9304/mip1+1/layer0+1/dim2/fmt22/asp0,-] [300:b9202@0+1024,-,-] buf("
+        "1 b9201 512+256 w0 d0 e1) buf(2 b9203 256+256 w1 d-1 e2) buf(3 b9203 0+512 w0 d-1 e3) buf(300 b9202 "
+        "0+1024 w0 d-1 e13) tex(e4 w0 t9301/mip1+2/layer0+1/dim2/fmt22/asp0) tex(e8 w1 t9302/default) tex(e9 "
+        "w0 t9301/default) tex(e12 w0 t9304/mip1+1/layer0+1/dim2/fmt22/asp0)\n"
+        "usage: any_writable 1 [0:other@0+whole,-,-] [1:b9201@512+256,-,-] [2:b9203@256+256,-,-] [3:b9203@0+5"
+        "12,-,-] [4:-@0+whole,t9301/mip1+2/layer0+1/dim2/fmt22/asp0,-] [5:-@0+whole,other,-] [6:-@0+whole,-,s"
+        "9401] [7:-@0+whole,-,s9402] [8:-@0+whole,t9302/default,-] [9:-@0+whole,t9301/default,-] [10:other@0+"
+        "whole,-,-] [11:-@0+whole,other,-] [12:-@0+whole,t9304/mip1+1/layer0+1/dim2/fmt22/asp0,-] [300:b9202@"
+        "0+1024,-,-] use(e1 k0 tex0 512+256 d0 mip0+1 layer0+1 a1 min0)src(b9201 0/0 1x1x1 vd2 c1 t0) use(e2 "
+        "k2 tex0 256+256 d-1 mip0+1 layer0+1 a1 min0)src(b9203 0/0 1x1x1 vd2 c1 t0) use(e3 k1 tex0 0+512 d-1 "
+        "mip0+1 layer0+1 a1 min0)src(b9203 0/0 1x1x1 vd2 c1 t0) use(e8 k5 tex1 0+0 d-1 mip0+1 layer0+1 a3 min"
+        "0)src(- 14/14 64x64x1 vd2 c1 t1) use(e12 k3 tex1 0+0 d-1 mip1+1 layer0+1 a3 min0)src(- 22/22 64x64x1"
+        " vd2 c1 t1)\n"
+        "desc: res(1 k0 bu196 tu- f- vd- ms- cmp- 512+256/4096 dyn1:0)h(b9201,-,-) res(2 k2 bu132 tu- f- vd- "
+        "ms- cmp- 256+0/512 dyn0:0)h(b9203,-,-) res(3 k1 bu132 tu- f- vd- ms- cmp- 0+0/512 dyn0:0)h(b9203,-,-"
+        ") res(4 k3 bu- tu6 f22 vd2 ms0 cmp- 0+0/0 dyn0:0)h(-,t9301/mip1+2/layer0+1/dim2/fmt22/asp0,-) res(6 "
+        "k5 bu- tu- f- vd- ms- cmp0 0+0/0 dyn0:0)h(-,-,s9401) res(7 k5 bu- tu- f- vd- ms- cmp1 0+0/0 dyn0:0)h"
+        "(-,-,s9402) res(8 k4 bu- tu12 f16 vd2 ms0 cmp- 0+0/0 dyn0:0)h(-,t9302/default,- tex_use) res(9 k3 bu"
+        "- tu6 f22 vd2 ms0 cmp- 0+0/0 dyn0:0)h(-,t9301/default,-) res(12 k3 bu- tu12 f22 vd2 ms0 cmp- 0+0/0 d"
+        "yn0:0)h(-,t9304/mip1+1/layer0+1/dim2/fmt22/asp0,- tex_use) res(300 k0 bu72 tu- f- vd- ms- cmp- 0+0/1"
+        "024 dyn0:0)h(b9202,-,-) twin(t9303)",
+        "none",
+    };
+    for (uint32_t i = 0; i < 4; ++i) {
+        const std::string got = ex.debug_describe_bind_group(9601 + i);
+        if (print) std::printf("digest %u:\n%s\n", 9601 + i, got.c_str());
+        if (got != want[i]) std::fprintf(stderr, "bind group %u resolved to:\n%s\n", 9601 + i, got.c_str());
+        CHECK(got == want[i]);
+    }
+}
+
+void test_bind_group_budget() {
+#ifdef _WIN32
+    _putenv_s("PG6_BIND_GROUP_BUDGET", "4");
+#else
+    setenv("PG6_BIND_GROUP_BUDGET", "4", 1);
+#endif
+    ExecutorOptions opts;
+    opts.width = kW;
+    opts.height = kH;
+    NativeExecutor::CreateStatus status;
+    std::string error;
+    auto ex = NativeExecutor::create(opts, &status, &error);
+#ifdef _WIN32
+    _putenv_s("PG6_BIND_GROUP_BUDGET", "");
+#else
+    unsetenv("PG6_BIND_GROUP_BUDGET");
+#endif
+    CHECK(ex != nullptr);
+    if (!ex) return;
+    gpu::CommandEncoder setup;
+    setup.create_shader_module(72, GpuShaderStage::Compute, kCompute);
+    create_layouts(setup, 73, 74, {layout_entry(0, GpuShaderStageBits::Compute, GpuBindingLayoutType::Buffer, 1)});
+    GpuCreateComputePipeline2Payload cp;
+    std::memset(&cp, 0, sizeof cp);
+    cp.id = 75;
+    cp.cs_module_id = 72;
+    cp.pipeline_layout_id = 74;
+    emit(setup, GpuOpcode::CreateComputePipeline2, bytes_of(cp));
+    for (uint32_t i = 0; i < 10; ++i) {
+        setup.create_buffer(100 + i, GpuBufferUsage::Storage | GpuBufferUsage::CopySrc, 16);
+        create_bind_group(setup, 200 + i, 73, {bg_entry(0, GpuBindResourceType::Buffer, 100 + i)});
+    }
+    run(*ex, setup);
+    for (int f = 0; f < 4; ++f) {
+        gpu::CommandEncoder empty;
+        empty.begin_frame();
+        empty.present();
+        run(*ex, empty);
+    }
+    const ExecutorStats mid = ex->stats();
+    CHECK(mid.bind_groups_evicted == 7);  // down to 3/4 of the budget
+    CHECK(ex->stats_json().find("\"bind_groups_evicted\": 7,") != std::string::npos);
+    gpu::CommandEncoder frame;
+    frame.begin_frame();
+    frame.set_compute_pipeline(75);
+    for (uint32_t i = 0; i < 10; ++i) {
+        set_bind_group2(frame, 0, 200 + i);
+        frame.dispatch_compute(1, 1, 1);
+    }
+    frame.present();
+    run(*ex, frame);
+    ex->wait_idle();
+    const ExecutorStats after = ex->stats();
+    CHECK(after.bind_groups_recreated == 7);
+    CHECK(after.bind_groups_recreate_failed == 0);
+    CHECK(after.packet_errors == mid.packet_errors);
+    CHECK(after.device_errors == mid.device_errors);
+    const uint32_t want[4] = {1, 3, 5, 7};
+    for (uint32_t i = 0; i < 10; ++i) {
+        std::vector<uint8_t> out;
+        std::string err;
+        CHECK(ex->read_buffer(100 + i, 0, 16, &out, &err) && out.size() == 16 && std::memcmp(out.data(), want, 16) == 0);
+    }
+    // A destroyed evicted group is gone for good; a recovery does not bring the evicted ones back as Dawn objects.
+    gpu::CommandEncoder later;
+    for (int f = 0; f < 4; ++f) {
+        later.begin_frame();
+        later.present();
+    }
+    run(*ex, later);
+    CHECK(ex->stats().bind_groups_evicted > after.bind_groups_evicted);
+    ex->debug_force_device_lost("reset");
+    gpu::CommandEncoder again;
+    again.begin_frame();
+    again.set_compute_pipeline(75);
+    set_bind_group2(again, 0, 203);
+    again.dispatch_compute(1, 1, 1);
+    again.present();
+    run(*ex, again);
+    CHECK(ex->stats().recoveries == 1 && !ex->faulted());
+    CHECK(ex->stats().packet_errors == after.packet_errors);
+}
+
+// The journal folds buffer writes into one image per buffer and drops texture writes a later write covers;
+// over the budget the content of resources rewritten in many frames goes first.
+// A recovery leaves the bind groups to their next bind (no ~35k creations while the title's watchdog runs):
+// the compute dispatch after the loss rebuilds its group from the journal and writes the same output.
+void test_device_loss_lazy_bind_groups() {
+    ExecutorOptions opts;
+    opts.width = kW;
+    opts.height = kH;
+    NativeExecutor::CreateStatus status;
+    std::string error;
+    auto ex = NativeExecutor::create(opts, &status, &error);
+    CHECK(ex != nullptr);
+    if (!ex) return;
+    gpu::CommandEncoder setup;
+    setup.create_buffer(70, GpuBufferUsage::Storage | GpuBufferUsage::CopySrc, 16);
+    setup.create_shader_module(72, GpuShaderStage::Compute, kCompute);
+    create_layouts(setup, 73, 74, {layout_entry(0, GpuShaderStageBits::Compute, GpuBindingLayoutType::Buffer, 1)});
+    GpuCreateComputePipeline2Payload cp;
+    std::memset(&cp, 0, sizeof cp);
+    cp.id = 75;
+    cp.cs_module_id = 72;
+    cp.pipeline_layout_id = 74;
+    emit(setup, GpuOpcode::CreateComputePipeline2, bytes_of(cp));
+    create_bind_group(setup, 76, 73, {bg_entry(0, GpuBindResourceType::Buffer, 70)});
+    create_bind_group(setup, 77, 73, {bg_entry(0, GpuBindResourceType::Buffer, 70)});  // never bound again
+    run(*ex, setup);
+    ex->debug_force_device_lost("simulated hang: Device removed reason: DXGI_ERROR_DEVICE_HUNG (0x887A0006)");
+    gpu::CommandEncoder frame;
+    frame.begin_frame();
+    frame.set_compute_pipeline(75);
+    set_bind_group2(frame, 0, 76);
+    frame.dispatch_compute(1, 1, 1);
+    frame.present();
+    run(*ex, frame);
+    ex->wait_idle();
+    CHECK(ex->stats().recoveries == 1 && !ex->faulted());
+    CHECK(ex->stats().recovery_bind_groups_deferred == 2);
+    CHECK(ex->stats().bind_groups_recreated == 1);
+    CHECK(ex->stats().bind_groups_recreate_failed == 0);
+    CHECK(ex->stats().recovery_instance_resets >= 1);
+    std::vector<uint8_t> out;
+    std::string err;
+    CHECK(ex->read_buffer(70, 0, 16, &out, &err));
+    const uint32_t want[4] = {1, 3, 5, 7};
+    CHECK(out.size() == 16 && std::memcmp(out.data(), want, 16) == 0);
+    const std::string& tl = ex->stats().recovery_timeline;
+    CHECK(tl.find("\"attempts\": [{\"release_ms\": ") != std::string::npos);
+    CHECK(tl.find("\"ok\": true") != std::string::npos);
+    CHECK(tl.find("\"bind_groups_deferred\": 2") != std::string::npos);
+}
+
+// PG6_TEST_REAL_TDR=1 only (it resets the GPU for every process on the machine): a dispatch that never ends,
+// the driver's TDR (DXGI_ERROR_DEVICE_HUNG) and the recovery, timed; it has to finish well within the
+// title's ~30 s watchdog. Prints the recovery timeline.
+int test_real_tdr() {
+    ExecutorOptions opts;
+    opts.width = kW;
+    opts.height = kH;
+    NativeExecutor::CreateStatus status;
+    std::string error;
+    auto ex = NativeExecutor::create(opts, &status, &error);
+    CHECK(ex != nullptr);
+    if (!ex) return 1;
+    gpu::CommandEncoder red;
+    red.begin_frame();
+    red.clear_color(1.f, 0.f, 0.f, 1.f);
+    red.present();
+    CHECK(run(*ex, red) == 1);
+    const auto t0 = std::chrono::steady_clock::now();
+    ex->debug_hang_gpu();
+    // Frames until the loss is noticed and recovered (the hang itself lasts the driver's ~2 s TDR delay).
+    for (int i = 0; i < 600 && ex->stats().recoveries == 0 && !ex->faulted(); ++i) {
+        run(*ex, red);
+        ex->poll();
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+    const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    std::printf("real TDR: %.1f s from the hang to recovered=%d faulted=%d; removed reason %s; timeline %s\n", secs,
+                static_cast<int>(ex->stats().recoveries), ex->faulted() ? 1 : 0, ex->stats().device_removed_reason.c_str(),
+                ex->stats().recovery_timeline.c_str());
+    CHECK(ex->stats().debug_gpu_hangs == 1);
+    CHECK(ex->stats().recoveries == 1 && !ex->faulted());
+    CHECK(secs < 20.0);
+    gpu::CommandEncoder green;
+    green.begin_frame();
+    green.clear_color(0.f, 1.f, 0.f, 1.f);
+    green.present();
+    CHECK(run(*ex, green) == 1);
+    CHECK(frame_is(*ex, {0, 255, 0, 255}));
+    std::printf("test_real_tdr: %s\n", g_failures ? "FAILED" : "ok");
+    return g_failures ? 1 : 0;
+}
+
+void test_device_loss_journal() {
+    ExecutorOptions opts;
+    opts.width = kW;
+    opts.height = kH;
+    opts.recovery_journal_bytes = 4096;
+    NativeExecutor::CreateStatus status;
+    std::string error;
+    auto ex = NativeExecutor::create(opts, &status, &error);
+    CHECK(ex != nullptr);
+    if (!ex) return;
+    const auto present = [&] {
+        gpu::CommandEncoder f;
+        f.begin_frame();
+        f.clear_color(0.f, 0.f, 1.f, 1.f);
+        f.present();
+        return run(*ex, f);
+    };
+    gpu::CommandEncoder setup;
+    setup.create_buffer(31, GpuBufferUsage::CopyDst | GpuBufferUsage::CopySrc, 64);
+    setup.create_buffer(32, GpuBufferUsage::CopyDst | GpuBufferUsage::CopySrc, 2048);
+    setup.create_buffer(33, GpuBufferUsage::CopyDst | GpuBufferUsage::CopySrc, 3072);
+    setup.create_texture(34, 4, 4, 1, 1, GpuTextureFormat::Rgba8Unorm,
+                         GpuTextureUsage::CopySrc | GpuTextureUsage::CopyDst | GpuTextureUsage::TextureBinding);
+    run(*ex, setup);
+    const uint64_t creations = ex->stats().journal_bytes;
+    CHECK(creations == ex->stats().journal_create_bytes);
+    // Overlapping rewrites of buffer 31: the journal holds its 48 written bytes once.
+    std::vector<uint8_t> want(64, 0);
+    gpu::CommandEncoder w;
+    for (int round = 0; round < 50; ++round) {
+        std::vector<uint8_t> d(32);
+        for (size_t i = 0; i < d.size(); ++i) d[i] = static_cast<uint8_t>(round * 3 + i);
+        const uint32_t off = (round % 2) ? 16u : 0u;
+        w.write_buffer(31, off, d.data(), 32);
+        std::memcpy(want.data() + off, d.data(), 32);
+    }
+    // Texture 34: a full write, a sub-box, a full write again (the first two are dropped), then a sub-box.
+    std::vector<uint8_t> tex(64);
+    for (int pass = 0; pass < 2; ++pass) {
+        for (size_t i = 0; i < tex.size(); ++i) tex[i] = static_cast<uint8_t>(i + pass * 100);
+        w.write_texture(34, 0, 0, 0, 0, 4, 4, 1, 16, 4, tex.data(), 64);
+        const uint8_t sub[16] = {7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7};
+        w.write_texture(34, 0, 1, 1, 0, 2, 2, 1, 8, 2, sub, 16);
+    }
+    run(*ex, w);
+    CHECK(ex->stats().journal_bytes - creations == 48 + (48 + 64) + (48 + 16));
+    for (uint32_t y = 1; y < 3; ++y)
+        for (uint32_t x = 1; x < 3; ++x)
+            for (uint32_t c = 0; c < 4; ++c) tex[(y * 4 + x) * 4 + c] = 7;
+    // Buffer 32 is rewritten in 5 frames (volatile); buffer 33's one write needs room: 32 goes.
+    std::vector<uint8_t> vol(2048, 5);
+    for (int f = 0; f < 5; ++f) {
+        gpu::CommandEncoder vw;
+        vw.write_buffer(32, 0, vol.data(), 2048);
+        run(*ex, vw);
+        present();
+    }
+    std::vector<uint8_t> stat(3072);
+    for (size_t i = 0; i < stat.size(); ++i) stat[i] = static_cast<uint8_t>(i * 13);
+    gpu::CommandEncoder sw;
+    sw.write_buffer(33, 0, stat.data(), 3072);
+    run(*ex, sw);
+    CHECK(ex->stats().journal_evicted_resources == 1);
+    CHECK(ex->stats().journal_bytes <= 4096);
+
+    ex->debug_force_device_lost("simulated TDR");
+    CHECK(ex->stats().device_lost_reason == "unknown");
+    CHECK(ex->stats().device_lost_message.find("simulated TDR") != std::string::npos);
+    CHECK(present() == 1);
+    CHECK(ex->stats().recoveries == 1 && !ex->faulted());
+    CHECK(ex->stats().recovery_contents_lost == 1);
+    std::vector<uint8_t> got;
+    std::string err;
+    CHECK(ex->read_buffer(31, 0, 64, &got, &err) && got == want);
+    CHECK(ex->read_buffer(33, 0, 3072, &got, &err) && got == stat);
+    CHECK(ex->read_buffer(32, 0, 16, &got, &err) && got == std::vector<uint8_t>(16, 0));
+    uint32_t tw = 0, th = 0;
+    CHECK(ex->read_texture(34, 0, &got, &tw, &th, &err) && got == tex);
+    const std::string js = ex->stats_json();
+    CHECK(js.find("\"device_lost_reason\": \"unknown\"") != std::string::npos);
+    CHECK(js.find("\"recovery_contents_lost\": 1") != std::string::npos);
+    CHECK(ex->stats().submits_tracked > 0);
+}
+
+// The ExecuteIndirect clamp pass (bridge::indirect_clamp_wgsl) on the GPU: garbage draw / dispatch records
+// are cut to the work limits (a TDR guard), sane ones pass unchanged.
+void test_indirect_clamp_work(NativeExecutor& ex) {
+    const ExecutorStats before = ex.stats();
+    constexpr uint32_t kParams = 420, kSrc = 421, kCnt = 422, kDst = 423, kModule = 424, kBgl = 425, kPl = 426,
+                       kPipe = 427, kGroup = 428;
+    gpu::CommandEncoder setup;
+    setup.create_buffer(kParams, GpuBufferUsage::Uniform | GpuBufferUsage::CopyDst, 32);
+    setup.create_buffer(kSrc, GpuBufferUsage::Storage | GpuBufferUsage::CopyDst, 64);
+    setup.create_buffer(kCnt, GpuBufferUsage::Storage | GpuBufferUsage::CopyDst, 16);
+    setup.create_buffer(kDst, GpuBufferUsage::Storage | GpuBufferUsage::CopySrc, 64);
+    setup.create_shader_module(kModule, GpuShaderStage::Compute, bridge::indirect_clamp_wgsl());
+    create_layouts(setup, kBgl, kPl,
+                   {layout_entry(0, GpuShaderStageBits::Compute, GpuBindingLayoutType::Buffer,
+                                 static_cast<uint8_t>(GpuBufferBindingType::Uniform)),
+                    layout_entry(1, GpuShaderStageBits::Compute, GpuBindingLayoutType::Buffer,
+                                 static_cast<uint8_t>(GpuBufferBindingType::ReadOnlyStorage)),
+                    layout_entry(2, GpuShaderStageBits::Compute, GpuBindingLayoutType::Buffer,
+                                 static_cast<uint8_t>(GpuBufferBindingType::ReadOnlyStorage)),
+                    layout_entry(3, GpuShaderStageBits::Compute, GpuBindingLayoutType::Buffer,
+                                 static_cast<uint8_t>(GpuBufferBindingType::Storage))});
+    GpuCreateComputePipeline2Payload cp;
+    std::memset(&cp, 0, sizeof cp);
+    cp.id = kPipe;
+    cp.cs_module_id = kModule;
+    cp.pipeline_layout_id = kPl;
+    emit(setup, GpuOpcode::CreateComputePipeline2, bytes_of(cp));
+    create_bind_group(setup, kGroup, kBgl,
+                      {bg_entry(0, GpuBindResourceType::Buffer, kParams), bg_entry(1, GpuBindResourceType::Buffer, kSrc),
+                       bg_entry(2, GpuBindResourceType::Buffer, kCnt), bg_entry(3, GpuBindResourceType::Buffer, kDst)});
+    run(ex, setup);
+    const auto clamp = [&](uint32_t kind, uint32_t stride, uint32_t count, uint32_t index_limit,
+                           const std::vector<uint32_t>& records) {
+        const uint32_t params[8] = {0, stride, count, 0, 0, kind, index_limit, 65535};
+        std::vector<uint32_t> src(16, 0);
+        std::copy(records.begin(), records.end(), src.begin());
+        gpu::CommandEncoder frame;
+        frame.begin_frame();
+        frame.write_buffer(kParams, 0, params, sizeof params);
+        frame.write_buffer(kSrc, 0, src.data(), 64);
+        frame.set_compute_pipeline(kPipe);
+        set_bind_group2(frame, 0, kGroup);
+        frame.dispatch_compute(1, 1, 1);
+        frame.present();
+        run(ex, frame);
+        ex.wait_idle();
+        std::vector<uint8_t> out;
+        std::string err;
+        CHECK(ex.read_buffer(kDst, 0, 64, &out, &err) && out.size() == 64);
+        std::vector<uint32_t> words(16, 0);
+        if (out.size() == 64) std::memcpy(words.data(), out.data(), 64);
+        return words;
+    };
+    constexpr uint32_t kWork = 1u << 26;
+    {  // Draws: an all-ones record, a huge instance count, a sane record.
+        const auto w = clamp(0, 4, 3, 0, {0xFFFFFFFFu, 0xFFFFFFFFu, 0, 0, 3, 0x40000000u, 0, 0, 100, 50, 7, 9});
+        CHECK(w[0] == kWork && w[1] == 1);
+        CHECK(w[4] == 3 && w[5] == kWork / 3);
+        CHECK(w[8] == 100 && w[9] == 50 && w[10] == 7 && w[11] == 9);
+    }
+    {  // Indexed draws (1000 indices): instances cut against the clamped index count.
+        const auto w = clamp(1, 5, 2, 1000, {600, 0xFFFFFFFFu, 0, 0, 0, 10, 20, 995, 1, 2});
+        CHECK(w[0] == 600 && w[1] == kWork / 600);
+        CHECK(w[5] == 5 && w[6] == 20 && w[7] == 995 && w[8] == 1 && w[9] == 2);
+    }
+    {  // Dispatches: at most 2^18 workgroups in all.
+        const auto w = clamp(2, 3, 3, 0, {65535, 65535, 65535, 0xFFFFFFFFu, 2, 3, 8, 8, 8});
+        CHECK(w[0] == 65535 && w[1] == (1u << 18) / 65535 && w[2] == 1);
+        CHECK(w[3] == 65535 && w[4] == 2 && w[5] == 2);  // 65535 x 2 x 3 > 2^18: z cut to 2
+        CHECK(w[6] == 8 && w[7] == 8 && w[8] == 8);
+    }
+    CHECK(ex.stats().device_errors == before.device_errors);
 }
 
 // ExecuteIndirect root-constant pass (gpu/state_bridge.h indirect_constants_wgsl) on the GPU: per
@@ -2458,6 +4912,120 @@ void test_indirect_constants_pass(NativeExecutor& ex) {
         }
     }
     CHECK(ex.stats().device_errors == before.device_errors);
+}
+
+// ---- mesh pipelines (G66): a synthetic mesh-stage compute shader writes the runtime's output records,
+// the runtime vertex shader pulls them into a draw (the contract of docs/gpu_commands.md "Mesh pipelines") ----
+
+const char* kMeshStageCs = R"(
+@group(3) @binding(0) var<storage, read_write> ms_out: array<u32>;
+fn put4(w: u32, v: vec4<f32>) {
+  ms_out[w] = bitcast<u32>(v.x); ms_out[w + 1u] = bitcast<u32>(v.y);
+  ms_out[w + 2u] = bitcast<u32>(v.z); ms_out[w + 3u] = bitcast<u32>(v.w);
+}
+@compute @workgroup_size(1) fn cs_main(@builtin(workgroup_id) wg: vec3<u32>) {
+  let rec = wg.x * 31u;  // 4 + 3 vertices * 8 words + 1 primitive * 3 indices
+  if (wg.x != 0u) { ms_out[rec] = 0u; ms_out[rec + 1u] = 0u; return; }  // later groups emit nothing
+  ms_out[rec] = 3u; ms_out[rec + 1u] = 1u; ms_out[rec + 2u] = 0u; ms_out[rec + 3u] = 0u;
+  let green = vec4<f32>(0.0, 1.0, 0.0, 1.0);
+  put4(rec + 4u, vec4<f32>(-1.0, -1.0, 0.5, 1.0)); put4(rec + 8u, green);
+  put4(rec + 12u, vec4<f32>(1.0, -1.0, 0.5, 1.0)); put4(rec + 16u, green);
+  put4(rec + 20u, vec4<f32>(-1.0, 1.0, 0.5, 1.0)); put4(rec + 24u, green);
+  ms_out[rec + 28u] = 0u; ms_out[rec + 29u] = 1u; ms_out[rec + 30u] = 2u;
+}
+)";
+
+const char* kMeshPs = R"(
+@fragment fn fs_main(@location(0) c: vec4<f32>) -> @location(0) vec4<f32> { return c; }
+)";
+
+void test_mesh_pipeline(NativeExecutor& ex) {
+    const ExecutorStats before = ex.stats();
+    const bridge::MeshOutputLayout layout{3, 1, 8};  // 3 vertices, 1 triangle, SV_Position + 1 attribute
+    CHECK(bridge::valid_mesh_output_layout(layout));
+    CHECK(bridge::mesh_group_record_words(layout) == 31);
+    constexpr uint32_t kOut = 900, kCsMod = 901, kVsMod = 902, kFsMod = 903, kPadBgl = 910, kBglC = 911, kBglV = 912,
+                       kPlC = 913, kPlV = 914, kCsPipe = 915, kRenderPipe = 916, kGroupC = 917, kGroupV = 918, kPadGroup = 919;
+    gpu::CommandEncoder setup;
+    setup.create_buffer(kOut, GpuBufferUsage::Storage | GpuBufferUsage::CopySrc, 256);
+    setup.create_shader_module(kCsMod, GpuShaderStage::Compute, kMeshStageCs);
+    setup.create_shader_module(kVsMod, GpuShaderStage::Vertex, bridge::mesh_draw_vertex_wgsl(layout));
+    setup.create_shader_module(kFsMod, GpuShaderStage::Fragment, kMeshPs);
+    emit(setup, GpuOpcode::CreateBindGroupLayout, bytes_of(GpuCreateBindGroupLayoutPayload{kPadBgl, 0, 0, 0, 0}));
+    const auto stage_entry = [&](uint32_t visibility, GpuBufferBindingType type) {
+        return layout_entry(0, visibility, GpuBindingLayoutType::Buffer, static_cast<uint8_t>(type));
+    };
+    for (const auto& [id, vis, type] :
+         {std::tuple{kBglC, GpuShaderStageBits::Compute, GpuBufferBindingType::Storage},
+          std::tuple{kBglV, GpuShaderStageBits::Vertex, GpuBufferBindingType::ReadOnlyStorage}}) {
+        std::vector<uint8_t> v;
+        append(v, GpuCreateBindGroupLayoutPayload{id, 1, 0, 0, 0});
+        append(v, stage_entry(vis, type));
+        emit(setup, GpuOpcode::CreateBindGroupLayout, v);
+    }
+    // Pipeline layouts: groups 0..2 are empty padding, group kMeshOutputGroup (3) is the output buffer.
+    for (const auto& [pl, out_bgl] : {std::pair{kPlC, kBglC}, std::pair{kPlV, kBglV}}) {
+        std::vector<uint8_t> v;
+        append(v, GpuCreatePipelineLayoutPayload{pl, 4, 0, 0, 0});
+        for (uint32_t i = 0; i < 3; ++i) append(v, kPadBgl);
+        append(v, out_bgl);
+        emit(setup, GpuOpcode::CreatePipelineLayout, v);
+    }
+    GpuCreateComputePipeline2Payload cp;
+    std::memset(&cp, 0, sizeof cp);
+    cp.id = kCsPipe;
+    cp.cs_module_id = kCsMod;
+    cp.pipeline_layout_id = kPlC;
+    emit(setup, GpuOpcode::CreateComputePipeline2, bytes_of(cp));
+    emit(setup, GpuOpcode::CreateRenderPipeline2, bytes_of(pipeline_to_bgra(kRenderPipe, kVsMod, kFsMod, kPlV)));
+    create_bind_group(setup, kPadGroup, kPadBgl, {});
+    create_bind_group(setup, kGroupC, kBglC, {bg_entry(0, GpuBindResourceType::Buffer, kOut)});
+    create_bind_group(setup, kGroupV, kBglV, {bg_entry(0, GpuBindResourceType::Buffer, kOut)});
+    run(ex, setup);
+
+    // DispatchMesh(2, 1, 1): two mesh groups, then a draw of groups * max_primitives * 3 vertices.
+    gpu::CommandEncoder frame;
+    frame.begin_frame();
+    frame.set_compute_pipeline(kCsPipe);
+    for (uint32_t g = 0; g < 3; ++g) set_bind_group2(frame, g, kPadGroup);
+    set_bind_group2(frame, bridge::kMeshOutputGroup, kGroupC);
+    frame.dispatch_compute(2, 1, 1);
+    auto pass = swapchain_pass(GpuLoadOp::Clear, 0, 0, 0, 1);
+    frame.emit_packet(GpuOpcode::BeginRenderPass, &pass, sizeof pass);
+    frame.set_pipeline(kRenderPipe);
+    for (uint32_t g = 0; g < 3; ++g) set_bind_group2(frame, g, kPadGroup);
+    set_bind_group2(frame, bridge::kMeshOutputGroup, kGroupV);
+    frame.draw(2 * layout.max_primitives * 3);
+    frame.emit_packet(GpuOpcode::EndRenderPass, nullptr, 0);
+    frame.present();
+    run(ex, frame);
+    ex.wait_idle();
+    ex.poll();
+    CHECK(ex.stats().device_errors == before.device_errors);
+    CHECK(ex.stats().packet_errors == before.packet_errors);
+    CHECK(ex.stats().dispatches == before.dispatches + 1);
+    CHECK(ex.stats().draws == before.draws + 1);
+
+    // The records: group 0 = 3 vertices / 1 primitive, group 1 = empty; vertex 1 position and the indices.
+    std::vector<uint8_t> raw;
+    std::string err;
+    CHECK(ex.read_buffer(kOut, 0, 248, &raw, &err) && raw.size() == 248);
+    std::vector<uint32_t> w(raw.size() / 4);
+    std::memcpy(w.data(), raw.data(), raw.size());
+    if (w.size() == 62) {
+        CHECK(w[0] == 3 && w[1] == 1 && w[31] == 0 && w[32] == 0);
+        float x1;
+        std::memcpy(&x1, &w[12], 4);
+        CHECK(x1 == 1.0f);
+        CHECK(w[28] == 0 && w[29] == 1 && w[30] == 2);
+    }
+
+    // The triangle (-1,-1) (1,-1) (-1,1) covers the lower-left half of the target in green; the rest stays cleared.
+    FrameImage img;
+    CHECK(ex.read_last_frame(&img, &err) && img.width == kW && img.height == kH);
+    CHECK(px_near(img, 8, 24, 0, 255, 0, 255, 1));    // inside (x + y < 0 in NDC)
+    CHECK(px_near(img, 56, 4, 0, 0, 0, 255, 1));      // outside
+    CHECK(px_near(img, 40, 8, 0, 0, 0, 255, 1));      // outside (x + y > 0 in NDC)
 }
 
 namespace playgta6::gpu::bridge {
@@ -2686,6 +5254,385 @@ void test_dawn_validation_fixes(NativeExecutor& ex) {
     CHECK(ex.stats().write_masks_cleared == before.write_masks_cleared + 1);
 }
 
+// Bind groups Dawn would reject are fitted (binding_fit_model.h): a whole 128 KiB uniform buffer is cut
+// to the 64 KiB binding maximum, an r32uint view on a float entry gets the entry's dummy. No device error.
+void test_bind_group_binding_fit(NativeExecutor& ex) {
+    const ExecutorStats before = ex.stats();
+    gpu::CommandEncoder setup;
+    setup.create_buffer(9500, GpuBufferUsage::Uniform | GpuBufferUsage::CopyDst, 128 * 1024);
+    emit(setup, GpuOpcode::CreateTexture2,
+         bytes_of(texture2(9501, 2, 2, GpuTextureUsage::TextureBinding | GpuTextureUsage::CopyDst, 14)));  // r32uint
+    std::vector<uint8_t> bgl;
+    const GpuBindGroupLayoutEntry u = layout_entry(0, GpuShaderStageBits::Compute, GpuBindingLayoutType::Buffer, 0);
+    const GpuBindGroupLayoutEntry t = layout_entry(1, GpuShaderStageBits::Compute, GpuBindingLayoutType::Texture, 0, 2);
+    append(bgl, GpuCreateBindGroupLayoutPayload{9502, 2, 0, 0, 0});
+    append(bgl, u);
+    append(bgl, t);
+    emit(setup, GpuOpcode::CreateBindGroupLayout, bgl);
+    create_bind_group(setup, 9503, 9502,
+                      {bg_entry(0, GpuBindResourceType::Buffer, 9500), bg_entry(1, GpuBindResourceType::TextureView, 9501)});
+    run(ex, setup);
+    ex.wait_idle();
+    ex.poll();
+    const ExecutorStats& s = ex.stats();
+    CHECK(s.device_errors == before.device_errors);
+    CHECK(s.buffer_bindings_clamped == before.buffer_bindings_clamped + 1);
+    CHECK(s.bind_group_sample_type_dummies == before.bind_group_sample_type_dummies + 1);
+}
+
+// An sRGB view of a storage-capable rgba8unorm texture (a sampled bind group entry): the view drops the
+// texture's StorageBinding usage, which no sRGB format allows. No device error.
+void test_srgb_view_of_storage_texture(NativeExecutor& ex) {
+    const ExecutorStats before = ex.stats();
+    gpu::CommandEncoder setup;
+    GpuCreateTexture2Payload ct = texture2(9510, 2, 2,
+                                           GpuTextureUsage::TextureBinding | GpuTextureUsage::StorageBinding |
+                                               GpuTextureUsage::RenderAttachment | GpuTextureUsage::CopyDst,
+                                           22);
+    ct.view_format_count = 1;
+    ct.view_formats[0] = 23;  // rgba8unorm-srgb
+    emit(setup, GpuOpcode::CreateTexture2, bytes_of(ct));
+    std::vector<uint8_t> bgl;
+    const GpuBindGroupLayoutEntry t = layout_entry(0, GpuShaderStageBits::Compute, GpuBindingLayoutType::Texture, 0, 2);
+    append(bgl, GpuCreateBindGroupLayoutPayload{9511, 1, 0, 0, 0});
+    append(bgl, t);
+    emit(setup, GpuOpcode::CreateBindGroupLayout, bgl);
+    GpuBindGroupEntry2 be = bg_entry(0, GpuBindResourceType::TextureView, 9510);
+    be.view.format = 23;
+    create_bind_group(setup, 9512, 9511, {be});
+    run(ex, setup);
+    ex.wait_idle();
+    ex.poll();
+    CHECK(ex.stats().device_errors == before.device_errors);
+}
+
+// A texture view bound to a layout entry takes the entry's viewDimension: a cube-array view of a 6-layer
+// texture meeting a 2d entry is a single-slice 2d view, a cube view meeting a 2d-array entry a 2d-array
+// view, a 2d-array view meeting a cube entry a cube view. No Dawn dimension error, counted as coerced.
+void test_view_dimension_matches_entry(NativeExecutor& ex) {
+    const ExecutorStats before = ex.stats();
+    gpu::CommandEncoder setup;
+    GpuCreateTexture2Payload ct = texture2(9600, 4, 4, GpuTextureUsage::TextureBinding | GpuTextureUsage::CopyDst, 22);
+    ct.depth_or_layers = 6;
+    emit(setup, GpuOpcode::CreateTexture2, bytes_of(ct));
+    struct Case {
+        uint8_t entry_dim, view_dim;
+    };
+    const Case cases[] = {{2, 5}, {3, 4}, {4, 3}, {5, 3}, {2, 3}, {4, 0}};
+    uint32_t id = 9610;
+    for (const Case& c : cases) {
+        std::vector<uint8_t> bgl;
+        append(bgl, GpuCreateBindGroupLayoutPayload{id, 1, 0, 0, 0});
+        append(bgl, layout_entry(0, GpuShaderStageBits::Compute, GpuBindingLayoutType::Texture, 0, c.entry_dim));
+        emit(setup, GpuOpcode::CreateBindGroupLayout, bgl);
+        GpuBindGroupEntry2 be = bg_entry(0, GpuBindResourceType::TextureView, 9600);
+        be.view.dimension = c.view_dim;
+        create_bind_group(setup, id + 1, id, {be});
+        id += 2;
+    }
+    run(ex, setup);
+    ex.wait_idle();
+    ex.poll();
+    const ExecutorStats& s = ex.stats();
+    CHECK(s.device_errors == before.device_errors);
+    CHECK(s.view_dim_coerced == before.view_dim_coerced + 6);
+    CHECK(s.view_dim_unfixable == before.view_dim_unfixable);
+
+    // A cube entry over a 2-layer texture cannot be satisfied: counted, not coerced.
+    gpu::CommandEncoder two;
+    GpuCreateTexture2Payload t2 = texture2(9650, 4, 4, GpuTextureUsage::TextureBinding | GpuTextureUsage::CopyDst, 22);
+    t2.depth_or_layers = 2;
+    emit(two, GpuOpcode::CreateTexture2, bytes_of(t2));
+    std::vector<uint8_t> bgl;
+    append(bgl, GpuCreateBindGroupLayoutPayload{9651, 1, 0, 0, 0});
+    append(bgl, layout_entry(0, GpuShaderStageBits::Compute, GpuBindingLayoutType::Texture, 0, 4));
+    emit(two, GpuOpcode::CreateBindGroupLayout, bgl);
+    GpuBindGroupEntry2 be = bg_entry(0, GpuBindResourceType::TextureView, 9650);
+    be.view.dimension = 3;
+    create_bind_group(two, 9652, 9651, {be});
+    run(ex, two);
+    ex.wait_idle();
+    ex.poll();
+    CHECK(ex.stats().view_dim_unfixable == before.view_dim_unfixable + 1);
+
+    // A volume meeting 2d / 2d-array entries (the title's default SRV of a 3d texture, a texture_2d binding) and
+    // a 2d texture meeting a 3d entry: no view has the entry's dimension, so the entry is its dummy and the
+    // group stays valid (it used to be rejected and its draws skipped).
+    gpu::CommandEncoder vol;
+    GpuCreateTexture2Payload t3 = texture2(9660, 4, 4, GpuTextureUsage::TextureBinding | GpuTextureUsage::CopyDst, 22);
+    t3.depth_or_layers = 4;
+    t3.dimension = 2;
+    emit(vol, GpuOpcode::CreateTexture2, bytes_of(t3));
+    const std::pair<uint32_t, uint8_t> vcases[] = {{9660, 2}, {9660, 3}, {9600, 6}};  // texture, entry dim
+    uint32_t vid = 9661;
+    for (const auto& [tex, entry_dim] : vcases) {
+        std::vector<uint8_t> vl;
+        append(vl, GpuCreateBindGroupLayoutPayload{vid, 1, 0, 0, 0});
+        append(vl, layout_entry(0, GpuShaderStageBits::Compute, GpuBindingLayoutType::Texture, 0, entry_dim));
+        emit(vol, GpuOpcode::CreateBindGroupLayout, vl);
+        create_bind_group(vol, vid + 1, vid, {bg_entry(0, GpuBindResourceType::TextureView, tex)});
+        vid += 2;
+    }
+    run(ex, vol);
+    ex.wait_idle();
+    ex.poll();
+    const ExecutorStats& sv = ex.stats();
+    CHECK(sv.device_errors == before.device_errors);
+    CHECK(sv.invalid_bind_groups == before.invalid_bind_groups);
+    CHECK(sv.view_dim_unfixable == before.view_dim_unfixable + 4);
+    CHECK(sv.view_dim_unfixable_kinds.at("3d->2d") >= 1);
+    CHECK(sv.view_dim_unfixable_kinds.at("3d->2d-array") >= 1);
+    CHECK(sv.view_dim_unfixable_kinds.at("2d-array->3d") >= 1);
+}
+
+// A title view whose array layer / mip range runs past the texture (an array T# longer than the resource):
+// the view covers the layers / mips the texture has, on the texture itself and on its norm16 float twin (which
+// used to take the title's raw range even where the entry had cut the view to one slice). No Dawn error.
+void test_view_range_past_texture(NativeExecutor& ex) {
+    const ExecutorStats before = ex.stats();
+    gpu::CommandEncoder setup;
+    // 0: rgba8unorm, 1 layer, 1 mip; 1: rgba16unorm (norm16, read through its float twin), 1 layer
+    emit(setup, GpuOpcode::CreateTexture2,
+         bytes_of(texture2(9660, 4, 4, GpuTextureUsage::TextureBinding | GpuTextureUsage::CopyDst, 22)));
+    emit(setup, GpuOpcode::CreateTexture2,
+         bytes_of(texture2(9661, 4, 4, GpuTextureUsage::TextureBinding | GpuTextureUsage::CopyDst, 36)));
+    struct Case {
+        uint32_t tex;
+        uint8_t entry_dim, view_dim;
+        uint32_t base_mip, mip_count, base_layer, layer_count;
+    };
+    const Case cases[] = {
+        {9660, 3, 3, 0, 1, 0, 4},  // 2d-array view of 4 layers over 1
+        {9660, 2, 2, 0, 3, 0, 1},  // 3 mips over 1
+        {9661, 2, 3, 0, 1, 0, 4},  // the entry takes one slice; the twin view must too
+        {9661, 3, 3, 0, 1, 0, 4},  // the twin of a 2d-array view of 4 layers over 1
+    };
+    uint32_t id = 9670;
+    for (const Case& c : cases) {
+        std::vector<uint8_t> bgl;
+        append(bgl, GpuCreateBindGroupLayoutPayload{id, 1, 0, 0, 0});
+        append(bgl, layout_entry(0, GpuShaderStageBits::Fragment, GpuBindingLayoutType::Texture, 0, c.entry_dim));
+        emit(setup, GpuOpcode::CreateBindGroupLayout, bgl);
+        GpuBindGroupEntry2 be = bg_entry(0, GpuBindResourceType::TextureView, c.tex);
+        be.view.dimension = c.view_dim;
+        be.view.base_mip_level = c.base_mip;
+        be.view.mip_level_count = c.mip_count;
+        be.view.base_array_layer = c.base_layer;
+        be.view.array_layer_count = c.layer_count;
+        create_bind_group(setup, id + 1, id, {be});
+        id += 2;
+    }
+    run(ex, setup);
+    ex.wait_idle();
+    ex.poll();
+    const ExecutorStats& s = ex.stats();
+    CHECK(s.device_errors == before.device_errors);
+    CHECK(s.view_layers_clamped == before.view_layers_clamped + 2);
+    CHECK(s.view_mips_clamped == before.view_mips_clamped + 1);
+    CHECK(s.view_range_unfixable == before.view_range_unfixable);
+    CHECK(s.norm16_twin_binds == before.norm16_twin_binds + 2);
+}
+
+const char* kAliasCompute = R"(
+@group(0) @binding(0) var<storage, read_write> out: array<u32>;
+@group(%G%) @binding(%B%) var<storage, read> inp: array<u32>;
+@compute @workgroup_size(4) fn cs_main(@builtin(local_invocation_index) i: u32) { out[i] = inp[i] + 10u; }
+)";
+
+// The same buffer bound writable and read-only in one dispatch (WebGPU forbids it; Dawn: "Writable storage
+// buffer binding aliasing"): inside one bind group, and across two bind groups. The read-only side is bound
+// through a copy taken at the dispatch, so the result is out = in + 10 and no device error is raised.
+void test_storage_buffer_aliasing(NativeExecutor& ex, bool across_groups) {
+    const ExecutorStats before = ex.stats();
+    const uint32_t base = across_groups ? 9720 : 9700;
+    const uint32_t buf = base, shader = base + 2, bgl0 = base + 3, bgl1 = base + 4, pl = base + 5, pipe = base + 6,
+                   bg0 = base + 7, bg1 = base + 8;
+    std::string src = kAliasCompute;
+    src.replace(src.find("%G%"), 3, across_groups ? "1" : "0");
+    src.replace(src.find("%B%"), 3, across_groups ? "0" : "1");
+    gpu::CommandEncoder setup;
+    setup.create_buffer(buf, GpuBufferUsage::Storage | GpuBufferUsage::CopyDst, 16);
+    const uint32_t init[4] = {1, 2, 3, 4};
+    setup.write_buffer(buf, 0, init, 16);
+    setup.create_shader_module(shader, GpuShaderStage::Compute, src.c_str());
+    const GpuBindGroupLayoutEntry rw = layout_entry(0, GpuShaderStageBits::Compute, GpuBindingLayoutType::Buffer, 1);
+    const GpuBindGroupLayoutEntry ro =
+        layout_entry(across_groups ? 0 : 1, GpuShaderStageBits::Compute, GpuBindingLayoutType::Buffer, 2);
+    std::vector<uint8_t> l0;
+    append(l0, GpuCreateBindGroupLayoutPayload{bgl0, across_groups ? 1u : 2u, 0, 0, 0});
+    append(l0, rw);
+    if (!across_groups) append(l0, ro);
+    emit(setup, GpuOpcode::CreateBindGroupLayout, l0);
+    std::vector<uint8_t> plv;
+    if (across_groups) {
+        std::vector<uint8_t> l1;
+        append(l1, GpuCreateBindGroupLayoutPayload{bgl1, 1, 0, 0, 0});
+        append(l1, ro);
+        emit(setup, GpuOpcode::CreateBindGroupLayout, l1);
+        append(plv, GpuCreatePipelineLayoutPayload{pl, 2, 0, 0, 0});
+        append(plv, bgl0);
+        append(plv, bgl1);
+    } else {
+        append(plv, GpuCreatePipelineLayoutPayload{pl, 1, 0, 0, 0});
+        append(plv, bgl0);
+    }
+    emit(setup, GpuOpcode::CreatePipelineLayout, plv);
+    GpuCreateComputePipeline2Payload cp;
+    std::memset(&cp, 0, sizeof cp);
+    cp.id = pipe;
+    cp.cs_module_id = shader;
+    cp.pipeline_layout_id = pl;
+    emit(setup, GpuOpcode::CreateComputePipeline2, bytes_of(cp));
+    if (across_groups) {
+        create_bind_group(setup, bg0, bgl0, {bg_entry(0, GpuBindResourceType::Buffer, buf)});
+        create_bind_group(setup, bg1, bgl1, {bg_entry(0, GpuBindResourceType::Buffer, buf)});
+    } else {
+        create_bind_group(setup, bg0, bgl0,
+                          {bg_entry(0, GpuBindResourceType::Buffer, buf), bg_entry(1, GpuBindResourceType::Buffer, buf)});
+    }
+    run(ex, setup);
+
+    gpu::CommandEncoder frame;
+    frame.begin_frame();
+    frame.set_compute_pipeline(pipe);
+    set_bind_group2(frame, 0, bg0);
+    if (across_groups) set_bind_group2(frame, 1, bg1);
+    frame.dispatch_compute(1, 1, 1);
+    frame.dispatch_compute(1, 1, 1);  // again: reads what the first dispatch wrote
+    frame.present();
+    run(ex, frame);
+    ex.wait_idle();
+    ex.poll();
+    std::vector<uint8_t> out;
+    std::string err;
+    CHECK(ex.read_buffer(buf, 0, 16, &out, &err));
+    const uint32_t want[4] = {21, 22, 23, 24};
+    CHECK(out.size() == 16 && std::memcmp(out.data(), want, 16) == 0);
+    const ExecutorStats& s = ex.stats();
+    CHECK(s.device_errors == before.device_errors);
+    CHECK(s.dispatches == before.dispatches + 2);
+    // the read-only side is copied once per dispatch (a usage-scope snapshot: read-only + writable storage of one
+    // buffer is a usage conflict before it is an aliasing one)
+    CHECK(s.storage_alias_copies + s.usage_buffer_snapshots ==
+          before.storage_alias_copies + before.usage_buffer_snapshots + 2);
+    CHECK(s.storage_alias_unfixable == before.storage_alias_unfixable);
+}
+
+// The same buffer bound twice as writable storage in one dispatch (Dawn: "Writable storage buffer binding
+// aliasing"): the shader writes disjoint words through each binding; the second runs on a scratch copy and its
+// changed words are merged back, so both writes land and no device error is raised.
+void test_storage_buffer_two_writers(NativeExecutor& ex) {
+    const ExecutorStats before = ex.stats();
+    const uint32_t buf = 9740, shader = 9742, bgl0 = 9743, pl = 9745, pipe = 9746, bg0 = 9747;
+    gpu::CommandEncoder setup;
+    setup.create_buffer(buf, GpuBufferUsage::Storage | GpuBufferUsage::CopyDst, 16);
+    const uint32_t init[4] = {1, 2, 3, 4};
+    setup.write_buffer(buf, 0, init, 16);
+    setup.create_shader_module(shader, GpuShaderStage::Compute,
+                               "@group(0) @binding(0) var<storage, read_write> a: array<u32>;\n"
+                               "@group(0) @binding(1) var<storage, read_write> b: array<u32>;\n"
+                               "@compute @workgroup_size(2) fn cs_main(@builtin(local_invocation_index) i: u32) {\n"
+                               "  a[i] = a[i] + 10u;\n  b[i + 2u] = b[i + 2u] + 20u;\n}\n");
+    create_layouts(setup, bgl0, pl,
+                   {layout_entry(0, GpuShaderStageBits::Compute, GpuBindingLayoutType::Buffer, 1),
+                    layout_entry(1, GpuShaderStageBits::Compute, GpuBindingLayoutType::Buffer, 1)});
+    GpuCreateComputePipeline2Payload cp;
+    std::memset(&cp, 0, sizeof cp);
+    cp.id = pipe;
+    cp.cs_module_id = shader;
+    cp.pipeline_layout_id = pl;
+    emit(setup, GpuOpcode::CreateComputePipeline2, bytes_of(cp));
+    create_bind_group(setup, bg0, bgl0,
+                      {bg_entry(0, GpuBindResourceType::Buffer, buf), bg_entry(1, GpuBindResourceType::Buffer, buf)});
+    run(ex, setup);
+
+    gpu::CommandEncoder frame;
+    frame.begin_frame();
+    frame.set_compute_pipeline(pipe);
+    set_bind_group2(frame, 0, bg0);
+    frame.dispatch_compute(1, 1, 1);
+    frame.dispatch_compute(1, 1, 1);
+    frame.present();
+    run(ex, frame);
+    ex.wait_idle();
+    ex.poll();
+    std::vector<uint8_t> out;
+    std::string err;
+    CHECK(ex.read_buffer(buf, 0, 16, &out, &err));
+    const uint32_t want[4] = {21, 22, 43, 44};
+    CHECK(out.size() == 16 && std::memcmp(out.data(), want, 16) == 0);
+    const ExecutorStats& s = ex.stats();
+    CHECK(s.device_errors == before.device_errors);
+    CHECK(s.dispatches == before.dispatches + 2);
+    CHECK(s.storage_alias_twin_writers == before.storage_alias_twin_writers + 2);
+    CHECK(s.storage_alias_unfixable == before.storage_alias_unfixable);
+}
+
+// A texture bound as a writable storage texture and as a sampled texture in one dispatch (Dawn: usage conflict
+// in the dispatch): the sampled side reads a twin copy, so dst = src + 7 per dispatch and no device error.
+void test_storage_texture_aliasing(NativeExecutor& ex) {
+    const ExecutorStats before = ex.stats();
+    const uint32_t tex = 9760, shader = 9761, bgl0 = 9762, pl = 9763, pipe = 9764, bg0 = 9765;
+    const uint8_t fmt = static_cast<uint8_t>(playgta6::gpu::pso::WgpuTextureFormat::R32Uint);
+    gpu::CommandEncoder setup;
+    emit(setup, GpuOpcode::CreateTexture2,
+         bytes_of(texture2(tex, 4, 4,
+                           GpuTextureUsage::StorageBinding | GpuTextureUsage::TextureBinding | GpuTextureUsage::CopySrc,
+                           fmt)));
+    GpuBindGroupLayoutEntry src = layout_entry(0, GpuShaderStageBits::Compute, GpuBindingLayoutType::Texture, 4, 2);
+    GpuBindGroupLayoutEntry dst = layout_entry(1, GpuShaderStageBits::Compute, GpuBindingLayoutType::StorageTexture,
+                                               static_cast<uint8_t>(GpuStorageTextureAccess::WriteOnly), 2);
+    dst.storage_format = fmt;
+    create_layouts(setup, bgl0, pl, {src, dst});
+    setup.create_shader_module(
+        shader, GpuShaderStage::Compute,
+        "@group(0) @binding(0) var src: texture_2d<u32>;\n"
+        "@group(0) @binding(1) var dst: texture_storage_2d<r32uint, write>;\n"
+        "@compute @workgroup_size(4, 4, 1) fn cs_main(@builtin(global_invocation_id) id: vec3<u32>) {\n"
+        "  textureStore(dst, id.xy, vec4<u32>(textureLoad(src, id.xy, 0).x + 7u, 0u, 0u, 0u));\n}\n");
+    GpuCreateComputePipeline2Payload cp;
+    std::memset(&cp, 0, sizeof cp);
+    cp.id = pipe;
+    cp.cs_module_id = shader;
+    cp.pipeline_layout_id = pl;
+    emit(setup, GpuOpcode::CreateComputePipeline2, bytes_of(cp));
+    GpuBindGroupEntry2 b0 = bg_entry(0, GpuBindResourceType::TextureView, tex);
+    GpuBindGroupEntry2 b1 = bg_entry(1, GpuBindResourceType::TextureView, tex);
+    for (GpuBindGroupEntry2* b : {&b0, &b1}) {
+        b->view.format = fmt;
+        b->view.dimension = 2;
+        b->view.mip_level_count = 1;
+        b->view.array_layer_count = 1;
+    }
+    create_bind_group(setup, bg0, bgl0, {b0, b1});
+    run(ex, setup);
+
+    gpu::CommandEncoder frame;
+    frame.begin_frame();
+    frame.set_compute_pipeline(pipe);
+    set_bind_group2(frame, 0, bg0);
+    frame.dispatch_compute(1, 1, 1);
+    frame.dispatch_compute(1, 1, 1);
+    frame.present();
+    run(ex, frame);
+    ex.wait_idle();
+    ex.poll();
+    std::vector<uint8_t> px;
+    uint32_t w = 0, h = 0;
+    std::string err;
+    CHECK(ex.read_texture(tex, 0, &px, &w, &h, &err) && w == 4 && h == 4 && px.size() == 64);
+    bool all = px.size() == 64;
+    for (size_t i = 0; all && i < 16; ++i) {
+        uint32_t v;
+        std::memcpy(&v, px.data() + i * 4, 4);
+        all = v == 14;
+    }
+    CHECK(all);
+    const ExecutorStats& s = ex.stats();
+    CHECK(s.device_errors == before.device_errors);
+    CHECK(s.storage_tex_alias_copies + s.usage_texture_snapshots == before.storage_tex_alias_copies + before.usage_texture_snapshots + 2);
+}
+
 void test_error_scope_attribution() {
     ExecutorOptions opts;
     opts.width = kW;
@@ -2723,6 +5670,44 @@ void test_error_scope_attribution() {
     CHECK(j.find("\"present_index\": 0") != std::string::npos);
 }
 
+// A texture Dawn rejects (over maxTextureDimension2D) is caught in its creation's own scope: counted with its
+// opcode, kept as an error texture, and it does not arm the per-packet diagnostic scopes. An error nothing
+// attributed (an unaligned WriteBuffer) still arms them.
+void test_rejected_texture_does_not_arm_scopes() {
+    ExecutorOptions opts;
+    opts.width = kW;
+    opts.height = kH;
+    NativeExecutor::CreateStatus status;
+    std::string error;
+    auto exu = NativeExecutor::create(opts, &status, &error);
+    if (!exu) {
+        CHECK(status == NativeExecutor::CreateStatus::NoAdapter);
+        return;
+    }
+    NativeExecutor& ex = *exu;
+    const uint8_t data[4] = {1, 2, 3, 4};
+    gpu::CommandEncoder setup;
+    emit(setup, GpuOpcode::CreateTexture2, bytes_of(texture2(3401, 70000, 1, GpuTextureUsage::TextureBinding, 22)));
+    setup.create_buffer(3402, GpuBufferUsage::CopySrc | GpuBufferUsage::CopyDst, 16);
+    setup.write_buffer(3402, 4, data, 4);
+    run(ex, setup);
+    ex.wait_idle();
+    ex.poll();
+    CHECK(ex.stats().invalid_textures == 1);
+    CHECK(ex.stats().device_errors == 1);
+    CHECK(ex.stats().error_scope_packets == 0);
+    gpu::CommandEncoder bad;
+    bad.write_buffer(3402, 2, data, 4);  // unaligned: uncaptured, unattributed
+    run(ex, bad);
+    ex.wait_idle();
+    ex.poll();
+    CHECK(ex.stats().device_errors == 2);
+    gpu::CommandEncoder good;
+    good.write_buffer(3402, 4, data, 4);
+    run(ex, good);
+    CHECK(ex.stats().error_scope_packets >= 1);
+}
+
 // Five RGBA16F targets = 40 bytes per sample, over the 32 B WebGPU default: the device must have been
 // created with the adapter's own maxColorAttachmentBytesPerSample or Dawn rejects the pipeline.
 void test_wide_mrt_pipeline(NativeExecutor& ex) {
@@ -2750,7 +5735,871 @@ void test_wide_mrt_pipeline(NativeExecutor& ex) {
     CHECK(ex.stats().write_masks_cleared == before.write_masks_cleared);
 }
 
+// A pipeline is drawn into a pass whose attachments have other formats than the pipeline's key (an sRGB
+// twin of the target, a depth attachment the key does not know): the executor draws with a variant built
+// with the pass's attachment state, so Dawn raises no "attachment state is not compatible" error.
+void test_pipeline_pass_formats(NativeExecutor& ex) {
+    const ExecutorStats before = ex.stats();
+    gpu::CommandEncoder setup;
+    emit(setup, GpuOpcode::CreateTexture2, bytes_of(texture2(9600, 4, 4, GpuTextureUsage::RenderAttachment, 22)));  // rgba8unorm
+    emit(setup, GpuOpcode::CreateTexture2, bytes_of(texture2(9601, 4, 4, GpuTextureUsage::RenderAttachment, 48)));  // depth32float
+    GpuCreateSampler2Payload sp;
+    std::memset(&sp, 0, sizeof sp);
+    sp.id = 9602;
+    sp.max_anisotropy = 1;
+    sp.lod_max_clamp = 32.0f;
+    emit(setup, GpuOpcode::CreateSampler2, bytes_of(sp));
+    setup.create_shader_module(9610, GpuShaderStage::Vertex,
+                               "@group(0) @binding(0) var smp: sampler;\n"
+                               "@vertex fn vs_main(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {"
+                               " var p = array<vec2f, 3>(vec2f(-1.0, -1.0), vec2f(3.0, -1.0), vec2f(-1.0, 3.0));"
+                               " return vec4f(p[i], 0.5, 1.0); }\n");
+    setup.create_shader_module(9611, GpuShaderStage::Fragment,
+                               "@fragment fn fs_main() -> @location(0) vec4f { return vec4f(1.0); }\n");
+    create_layouts(setup, 9620, 9621, {layout_entry(0, GpuShaderStageBits::Fragment, GpuBindingLayoutType::Sampler, 0)});
+    GpuCreateRenderPipeline2Payload rp = pipeline_to_bgra(9630, 9610, 9611, 9621);
+    rp.key.color_targets[0].format = 23;  // rgba8unorm-srgb: the pass renders into the rgba8unorm texture
+    emit(setup, GpuOpcode::CreateRenderPipeline2, bytes_of(rp));
+    create_bind_group(setup, 9640, 9620, {bg_entry(0, GpuBindResourceType::Sampler, 9602)});
+    run(ex, setup);
+
+    gpu::CommandEncoder frame;
+    frame.begin_frame();
+    for (int with_depth = 0; with_depth < 2; ++with_depth) {
+        GpuBeginRenderPassPayload bp = texture_pass(9600, 0, 0, 0, 1);
+        if (with_depth) {
+            bp.depth_stencil.texture_id = 9601;
+            bp.depth_stencil.depth_load_op = static_cast<uint8_t>(GpuLoadOp::Clear);
+            bp.depth_stencil.depth_store_op = static_cast<uint8_t>(GpuStoreOp::Store);
+            bp.depth_stencil.depth_clear_value = 1.0f;
+        }
+        frame.emit_packet(GpuOpcode::BeginRenderPass, &bp, sizeof bp);
+        frame.set_pipeline(9630);
+        set_bind_group2(frame, 0, 9640);
+        frame.draw(3);
+        frame.emit_packet(GpuOpcode::EndRenderPass, nullptr, 0);
+    }
+    GpuBeginRenderPassPayload pass = swapchain_pass(GpuLoadOp::Clear, 0, 0, 0, 1);
+    frame.emit_packet(GpuOpcode::BeginRenderPass, &pass, sizeof pass);
+    frame.emit_packet(GpuOpcode::EndRenderPass, nullptr, 0);
+    frame.present();
+    run(ex, frame);
+    ex.wait_idle();
+    ex.poll();
+    const ExecutorStats& after = ex.stats();
+    CHECK(after.device_errors == before.device_errors);
+    CHECK(after.draws == before.draws + 2);
+    CHECK(after.pipeline_variants_created == before.pipeline_variants_created + 2);
+}
+
+// --dump-targets-at: at present 1 every render target of the frame is written as a PNG with an index line; a
+// cleared-black target is reported BLACK, a green one ok and green in its PNG, a depth target through its twin.
+void test_dump_targets() {
+    const std::filesystem::path dir = std::filesystem::temp_directory_path() / "pg6_dump_targets_gpu_test";
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+    ExecutorOptions opts;
+    opts.width = kW;
+    opts.height = kH;
+    opts.dump_targets_at = {1};
+    opts.dump_targets_dir = dir.string();
+    opts.dump_targets_max_dim = 32;
+    NativeExecutor::CreateStatus status;
+    std::string error;
+    auto ex = NativeExecutor::create(opts, &status, &error);
+    if (!ex) {
+        CHECK(status == NativeExecutor::CreateStatus::NoAdapter);
+        return;
+    }
+    for (int i = 0; i < 3; ++i) {
+        gpu::CommandEncoder e;
+        e.begin_frame();
+        if (i == 0) {
+            emit(e, GpuOpcode::CreateTexture2, bytes_of(show_texture(100, 22)));
+            emit(e, GpuOpcode::CreateTexture2, bytes_of(show_texture(101, 22)));
+            emit(e, GpuOpcode::CreateTexture2, bytes_of(show_texture(103, 48)));
+        }
+        end_pass(e, texture_pass(100, 0, 1, 0, 1));  // pass 0: green
+        end_pass(e, texture_pass(101, 0, 0, 0, 0));  // pass 1: black
+        GpuBeginRenderPassPayload dp;                // pass 2: depth only, 0.5
+        std::memset(&dp, 0, sizeof dp);
+        dp.depth_stencil.texture_id = 103;
+        dp.depth_stencil.depth_load_op = static_cast<uint8_t>(GpuLoadOp::Clear);
+        dp.depth_stencil.depth_store_op = static_cast<uint8_t>(GpuStoreOp::Store);
+        dp.depth_stencil.depth_clear_value = 0.5f;
+        end_pass(e, dp);
+        end_pass(e, swapchain_pass(GpuLoadOp::Clear, 1, 0, 0, 1));  // pass 3: the swapchain
+        e.present();
+        run(*ex, e);
+    }
+    ex->wait_idle();
+    CHECK(ex->stats().targets_dumped == 3 && ex->stats().targets_dump_failed == 0);
+    CHECK(frame_is(*ex, {0, 0, 255, 255}));  // the guest's frame is untouched
+    std::ifstream idx(dir / "present-1" / "index.txt", std::ios::binary);
+    const std::string text((std::istreambuf_iterator<char>(idx)), std::istreambuf_iterator<char>());
+    CHECK(text.find("present 1: 4 render passes") == 0);
+    CHECK(text.find("pass 3 (swapchain)") != std::string::npos);
+    const size_t p0 = text.find("colour 0 tex 100 rgba8unorm 64x32");
+    CHECK(p0 != std::string::npos && text.find("FLAT", p0) < text.find('\n', p0));
+    const size_t p1 = text.find("colour 0 tex 101 ");
+    CHECK(p1 != std::string::npos && text.find("BLACK", p1) < text.find('\n', p1));
+    const size_t p2 = text.find("depth tex 103 depth");
+    CHECK(p2 != std::string::npos && text.find("rgb max 0.5", p2) < text.find('\n', p2));
+    CHECK(text.find("pass-002-tex-103-depth.png") != std::string::npos);
+    std::ifstream in(dir / "present-1" / "pass-000-tex-100.png", std::ios::binary);
+    std::vector<uint8_t> png((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    uint32_t w = 0, h = 0;
+    std::vector<uint8_t> rgb;
+    CHECK(png_test_decode_rgb(png, &w, &h, &rgb));
+    CHECK(w == 32 && h == 16 && rgb.size() == size_t{w} * h * 3);
+    bool green = !rgb.empty();
+    for (size_t i = 0; i + 2 < rgb.size(); i += 3) green = green && rgb[i] == 0 && rgb[i + 1] == 255 && rgb[i + 2] == 0;
+    CHECK(green);
+    CHECK(!std::filesystem::exists(dir / "present-0") && !std::filesystem::exists(dir / "present-2"));
+    CHECK(ex->stats().device_errors == 0);
+    ex.reset();
+    in.close();
+    idx.close();
+    std::filesystem::remove_all(dir, ec);
+}
+
+// PresentX plane composition (gpu::d3d12_guest::emit_present_plane_blit, the canvas pass of Device::present):
+// a 4x-canvas-sized base plane under a smaller transparent overlay shows the base; a half-covering
+// premultiplied overlay blends over it; an opaque overlay (plane 0) is on top; a base texture re-created
+// under the same id at another size gets a fresh bind group, and the canvas shows the new contents.
+// Every pixel of the last frame is (r, g, b, a) within tol, whichever 8-bit canvas format it has.
+bool canvas_near(NativeExecutor& ex, uint8_t r, uint8_t g, uint8_t b, uint8_t a, int tol = 1) {
+    FrameImage img;
+    std::string err;
+    if (!ex.read_last_frame(&img, &err) || img.width != kW || img.height != kH) return false;
+    const bool rgba = img.format == "rgba8unorm";
+    if (!rgba && img.format != "bgra8unorm") return false;
+    const uint8_t want[4] = {rgba ? r : b, g, rgba ? b : r, a};
+    for (size_t i = 0; i + 3 < img.pixels.size(); i += 4) {
+        for (int c = 0; c < 4; ++c) {
+            if (std::abs(int{img.pixels[i + c]} - int{want[c]}) > tol) {
+                std::fprintf(stderr, "pixel %zu = %u,%u,%u,%u (%s), want rgba %u,%u,%u,%u\n", i / 4, img.pixels[i],
+                             img.pixels[i + 1], img.pixels[i + 2], img.pixels[i + 3], img.format.c_str(), r, g, b, a);
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+void test_present_plane_composition() {
+    ExecutorOptions opts;
+    opts.width = kW;
+    opts.height = kH;
+    NativeExecutor::CreateStatus status;
+    std::string create_error;
+    auto owned = NativeExecutor::create(opts, &status, &create_error);
+    if (!owned) {
+        CHECK(status == NativeExecutor::CreateStatus::NoAdapter);
+        return;
+    }
+    NativeExecutor& ex = *owned;
+    using gpu::d3d12_guest::PresentPlaneDraw;
+    using gpu::d3d12_guest::PresentPlaneSource;
+    using Fmt = gpu::pso::WgpuTextureFormat;
+    const ExecutorStats before = ex.stats();
+    constexpr uint32_t kBase = 9700, kOverlay = 9701;
+    constexpr uint32_t kUsage = GpuTextureUsage::RenderAttachment | GpuTextureUsage::TextureBinding;
+    gpu::d3d12_guest::PresentBlitCache cache;
+    uint32_t next_id = 9710;
+    const std::function<uint32_t()> alloc = [&] { return next_id++; };
+    PresentPlaneSource planes[2];  // PresentX order: plane 0 (the overlay) on top of plane 1 (the base)
+    planes[0] = {kOverlay, Fmt::Rgba8Unorm, kW / 2, kH / 2};
+    planes[1] = {kBase, Fmt::Rgba8Unorm, kW * 4, kH * 4};
+    auto frame = [&](float br, float bg, float bb, float ov_r, float ov_a, std::vector<PresentPlaneDraw>* draws) {
+        gpu::CommandEncoder e;
+        e.begin_frame();
+        end_pass(e, texture_pass(kBase, br, bg, bb, 1.0f));
+        end_pass(e, texture_pass(kOverlay, ov_r, 0.0f, 0.0f, ov_a));
+        const uint32_t n = gpu::d3d12_guest::emit_present_plane_blit(cache, planes, alloc, e, draws);
+        e.present();
+        run(ex, e);
+        ex.wait_idle();
+        return n;
+    };
+    gpu::CommandEncoder setup;
+    emit(setup, GpuOpcode::CreateTexture2, bytes_of(texture2(kBase, kW * 4, kH * 4, kUsage, 22)));      // rgba8unorm
+    emit(setup, GpuOpcode::CreateTexture2, bytes_of(texture2(kOverlay, kW / 2, kH / 2, kUsage, 22)));  // rgba8unorm
+    run(ex, setup);
+
+    // Transparent overlay: the base plane's colour (51, 102, 204), drawn opaque, then the overlay blended.
+    std::vector<PresentPlaneDraw> draws;
+    CHECK(frame(0.2f, 0.4f, 0.8f, 0.0f, 0.0f, &draws) == 2);
+    CHECK(draws.size() == 2 && draws[0].texture_id == kBase && !draws[0].blended && draws[1].texture_id == kOverlay &&
+          draws[1].blended && draws[0].width == kW * 4 && draws[0].format == Fmt::Rgba8Unorm);
+    CHECK(canvas_near(ex, 51, 102, 204, 255));
+    // A premultiplied 40% red overlay: 0.4 + 0.2 * 0.6 = 0.52 red, the rest scaled by 0.6.
+    CHECK(frame(0.2f, 0.4f, 0.8f, 0.4f, 0.4f, nullptr) == 2);
+    CHECK(canvas_near(ex, 133, 61, 122, 255, 2));
+    // An opaque overlay covers the base.
+    CHECK(frame(0.2f, 0.4f, 0.8f, 1.0f, 1.0f, nullptr) == 2);
+    CHECK(canvas_near(ex, 255, 0, 0, 255));
+    const size_t groups = cache.groups.size();
+
+    // The base texture re-created under its id at another size: a new bind group, the new contents shown.
+    gpu::CommandEncoder recreate;
+    emit(recreate, GpuOpcode::CreateTexture2, bytes_of(texture2(kBase, kW * 2, kH * 2, kUsage, 22)));
+    run(ex, recreate);
+    planes[1].width = kW * 2;
+    planes[1].height = kH * 2;
+    const uint32_t old_group = draws[0].bind_group;
+    draws.clear();
+    CHECK(frame(0.0f, 1.0f, 0.0f, 0.0f, 0.0f, &draws) == 2);
+    CHECK(draws.size() == 2 && draws[0].bind_group != old_group && draws[0].width == kW * 2);
+    CHECK(cache.retired.size() == 1 && cache.retired[0] == old_group && cache.groups.size() == groups);
+    CHECK(canvas_near(ex, 0, 255, 0, 255));
+    // Not drawable (no texture, an unfilterable format): nothing composited, no packets.
+    const PresentPlaneSource none[2] = {{0, Fmt::Rgba8Unorm, 1, 1}, {kBase, Fmt::R32Float, kW, kH}};
+    gpu::CommandEncoder empty;
+    CHECK(gpu::d3d12_guest::emit_present_plane_blit(cache, none, alloc, empty) == 0 && empty.size() == 0);
+    ex.poll();
+    CHECK(ex.stats().device_errors == before.device_errors);
+}
+
+// End-to-end Brightness Calibration (#2085 / #2265) inter-stage @location remap test on Dawn:
+// VS exports constant gray COLOR0 at @location(0) (semantic_reg 1) and varying UV TEXCOORD0 at
+// @location(1) (semantic_reg 2); PS reads @location(0) as UV to sample a 2x2 high-contrast texture.
+// Without reflection, every pixel samples (0.25, 0.25) -> flat gray; with reflection loaded, the
+// fragment input is remapped @location(0) -> @location(1) and all 4 distinct quadrants render!
+void test_interstage_location_remap_brightness_calibration() {
+    ExecutorOptions opts;
+    opts.width = kW;
+    opts.height = kH;
+    NativeExecutor::CreateStatus status;
+    std::string create_error;
+    auto owned = NativeExecutor::create(opts, &status, &create_error);
+    if (!owned) {
+        CHECK(status == NativeExecutor::CreateStatus::NoAdapter);
+        return;
+    }
+    NativeExecutor& ex = *owned;
+    const ExecutorStats before = ex.stats();
+
+    static const char* kCalibVs = R"(
+struct VsOut {
+  @builtin(position) pos: vec4<f32>,
+  @location(0) color0: vec4<f32>,
+  @location(1) texcoord0: vec4<f32>,
+};
+@vertex fn vs_main(@builtin(vertex_index) i: u32) -> VsOut {
+  var p = array<vec2<f32>, 3>(vec2<f32>(-1.0, -1.0), vec2<f32>(3.0, -1.0), vec2<f32>(-1.0, 3.0));
+  var uv = array<vec2<f32>, 3>(vec2<f32>(0.0, 1.0), vec2<f32>(2.0, 1.0), vec2<f32>(0.0, -1.0));
+  var o: VsOut;
+  o.pos = vec4<f32>(p[i], 0.0, 1.0);
+  o.color0 = vec4<f32>(0.25, 0.25, 0.25, 1.0);
+  o.texcoord0 = vec4<f32>(uv[i], 0.0, 1.0);
+  return o;
+}
+)";
+    static const char* kCalibFs = R"(
+@group(0) @binding(0) var tex: texture_2d<f32>;
+@group(0) @binding(1) var smp: sampler;
+struct FragIn {
+  @location(0) attr0: vec4<f32>,
+};
+@fragment fn fs_main(in: FragIn) -> @location(0) vec4<f32> {
+  return textureSample(tex, smp, in.attr0.xy);
+}
+)";
+
+    // 2x2 RGBA8Unorm texture: (0,0)=dark gray (64,64,64), (1,0)=red, (0,1)=green, (1,1)=blue.
+    gpu::CommandEncoder setup;
+    emit(setup, GpuOpcode::CreateTexture2,
+         bytes_of(texture2(9800, 2, 2, GpuTextureUsage::TextureBinding | GpuTextureUsage::CopyDst, 22)));
+    std::vector<uint8_t> texels(256 + 8, 0);
+    auto put_texel = [&](int x, int y, uint8_t r, uint8_t g, uint8_t b, uint8_t a) {
+        const size_t off = static_cast<size_t>(y) * 256 + static_cast<size_t>(x) * 4;
+        texels[off + 0] = r;
+        texels[off + 1] = g;
+        texels[off + 2] = b;
+        texels[off + 3] = a;
+    };
+    put_texel(0, 0, 64, 64, 64, 255);
+    put_texel(1, 0, 255, 0, 0, 255);
+    put_texel(0, 1, 0, 255, 0, 255);
+    put_texel(1, 1, 0, 0, 255, 255);
+    GpuWriteTexturePayload wt;
+    std::memset(&wt, 0, sizeof wt);
+    wt.texture_id = 9800;
+    wt.width = 2;
+    wt.height = 2;
+    wt.depth_or_layers = 1;
+    wt.bytes_per_row = 256;
+    wt.rows_per_image = 2;
+    wt.data_len = static_cast<uint32_t>(texels.size());
+    std::vector<uint8_t> wtv = bytes_of(wt);
+    wtv.insert(wtv.end(), texels.begin(), texels.end());
+    emit(setup, GpuOpcode::WriteTexture, wtv);
+
+    GpuCreateSampler2Payload sp;
+    std::memset(&sp, 0, sizeof sp);
+    sp.id = 9801;
+    sp.max_anisotropy = 1;
+    sp.lod_max_clamp = 32.0f;
+    emit(setup, GpuOpcode::CreateSampler2, bytes_of(sp));
+
+    setup.create_shader_module(9810, GpuShaderStage::Vertex, kCalibVs);
+    setup.create_shader_module(9811, GpuShaderStage::Fragment, kCalibFs);
+    create_layouts(setup, 9820, 9821,
+                   {layout_entry(0, GpuShaderStageBits::Fragment, GpuBindingLayoutType::Texture, 0, 2),
+                    layout_entry(1, GpuShaderStageBits::Fragment, GpuBindingLayoutType::Sampler, 0)});
+    create_bind_group(setup, 9830, 9820,
+                      {bg_entry(0, GpuBindResourceType::TextureView, 9800),
+                       bg_entry(1, GpuBindResourceType::Sampler, 9801)});
+    emit(setup, GpuOpcode::CreateRenderPipeline2, bytes_of(pipeline_to_bgra(9840, 9810, 9811, 9821)));
+    run(ex, setup);
+
+    auto draw_with = [&](uint32_t pipe_id) {
+        gpu::CommandEncoder frame;
+        frame.begin_frame();
+        auto pass = swapchain_pass(GpuLoadOp::Clear, 0, 0, 0, 1);
+        frame.emit_packet(GpuOpcode::BeginRenderPass, &pass, sizeof pass);
+        frame.set_pipeline(pipe_id);
+        set_bind_group2(frame, 0, 9830);
+        frame.draw(3);
+        frame.emit_packet(GpuOpcode::EndRenderPass, nullptr, 0);
+        frame.present();
+        run(ex, frame);
+        ex.wait_idle();
+    };
+
+    auto pixel_near = [](const FrameImage& img, uint32_t x, uint32_t y, uint8_t r, uint8_t g, uint8_t b, uint8_t a) {
+        if (x >= img.width || y >= img.height) return false;
+        const bool rgba = img.format == "rgba8unorm";
+        if (!rgba && img.format != "bgra8unorm") return false;
+        const size_t off = (static_cast<size_t>(y) * img.width + x) * 4;
+        if (off + 3 >= img.pixels.size()) return false;
+        const uint8_t gr = rgba ? img.pixels[off + 0] : img.pixels[off + 2];
+        const uint8_t gg = img.pixels[off + 1];
+        const uint8_t gb = rgba ? img.pixels[off + 2] : img.pixels[off + 0];
+        const uint8_t ga = img.pixels[off + 3];
+        return std::abs(int{gr} - int{r}) <= 2 && std::abs(int{gg} - int{g}) <= 2 &&
+               std::abs(int{gb} - int{b}) <= 2 && std::abs(int{ga} - int{a}) <= 2;
+    };
+
+    // Phase 1: without reflection, PS reads constant COLOR0 (0.25, 0.25) -> flat gray across all 4 quadrants.
+    draw_with(9840);
+    FrameImage img;
+    std::string err;
+    CHECK(ex.read_last_frame(&img, &err));
+    CHECK(pixel_near(img, 8, 4, 64, 64, 64, 255));
+    CHECK(pixel_near(img, 56, 4, 64, 64, 64, 255));
+    CHECK(pixel_near(img, 8, 28, 64, 64, 64, 255));
+    CHECK(pixel_near(img, 56, 28, 64, 64, 64, 255));
+    CHECK(ex.stats().interstage_location_remaps == 0);
+    CHECK(ex.stats().interstage_remap_cache_hits == 0);
+
+    // Phase 2: load FSSM reflection mapping VS reg1->loc0, reg2->loc1 and PS reg1->loc0(mask=0), reg2->loc0(mask=3).
+    const std::string refl =
+        std::string(R"({"schema":"playgta6-stage-reflection","version":3,"stages":{")") + hash_hex_of(kCalibVs) +
+        R"(":{"stage":"vertex","bindings":[],"vs_outputs":[{"semantic_reg":1,"location":0},{"semantic_reg":2,"location":1}]},")" +
+        hash_hex_of(kCalibFs) +
+        R"(":{"stage":"fragment","bindings":[],"ps_inputs":[{"semantic_reg":1,"location":0,"mask":0},{"semantic_reg":2,"location":0,"mask":3}]}}})";
+    CHECK(ex.load_reflection_text(refl, &err));
+
+    gpu::CommandEncoder p1;
+    emit(p1, GpuOpcode::CreateRenderPipeline2, bytes_of(pipeline_to_bgra(9841, 9810, 9811, 9821)));
+    run(ex, p1);
+    CHECK(ex.stats().interstage_location_remaps == 1);
+    CHECK(ex.stats().interstage_remap_cache_hits == 0);
+
+    draw_with(9841);
+    CHECK(ex.read_last_frame(&img, &err));
+    CHECK(pixel_near(img, 8, 4, 64, 64, 64, 255));
+    CHECK(pixel_near(img, 56, 4, 255, 0, 0, 255));
+    CHECK(pixel_near(img, 8, 28, 0, 255, 0, 255));
+    CHECK(pixel_near(img, 56, 28, 0, 0, 255, 255));
+
+    // Phase 3: a second pipeline reusing the same remap hits the remapped fragment module cache.
+    gpu::CommandEncoder p2;
+    emit(p2, GpuOpcode::CreateRenderPipeline2, bytes_of(pipeline_to_bgra(9842, 9810, 9811, 9821)));
+    run(ex, p2);
+    CHECK(ex.stats().interstage_location_remaps == 1);
+    CHECK(ex.stats().interstage_remap_cache_hits == 1);
+    const std::string stats_str = ex.stats_json();
+    CHECK(stats_str.find("\"interstage_location_remaps\": 1") != std::string::npos);
+    CHECK(stats_str.find("\"interstage_remap_cache_hits\": 1") != std::string::npos);
+    ex.poll();
+    CHECK(ex.stats().device_errors == before.device_errors);
+}
+
+// End-to-end Dawn render + compute test for per-pass redundant state-call elimination (#2268):
+// - Repeated identical draws in one render pass increment stats.redundant_state_calls_skipped and render exact pixels.
+// - Changing dynamic offset, vertex buffer offset, index buffer offset, viewport, scissor, stencil reference, or
+//   blend constant immediately re-binds and produces exact distinct pixels.
+// - Starting a new render or compute pass always resets tracked state so the first bind is never skipped.
+// - Repeated identical compute dispatches elide redundant SetPipeline/SetBindGroup and produce exact buffer outputs.
+void test_pass_state_diff_elision() {
+    ExecutorOptions opts;
+    opts.width = kW;
+    opts.height = kH;
+    NativeExecutor::CreateStatus status;
+    std::string create_error;
+    auto owned = NativeExecutor::create(opts, &status, &create_error);
+    if (!owned) {
+        CHECK(status == NativeExecutor::CreateStatus::NoAdapter);
+        return;
+    }
+    NativeExecutor& ex = *owned;
+    const ExecutorStats before = ex.stats();
+
+    static const char* kPassDiffVsFs = R"(
+@group(0) @binding(0) var<uniform> color: vec4<f32>;
+@vertex fn vs_main(@location(0) pos: vec2<f32>) -> @builtin(position) vec4<f32> {
+  return vec4<f32>(pos, 0.0, 1.0);
+}
+@fragment fn fs_main() -> @location(0) vec4<f32> {
+  return color;
+}
+)";
+
+    gpu::CommandEncoder setup;
+    // Uniform buffer (768 B): offset 0 = red, offset 256 = green, offset 512 = white.
+    setup.create_buffer(9910, GpuBufferUsage::Uniform | GpuBufferUsage::CopyDst, 768);
+    const float kRed[4] = {1.0f, 0.0f, 0.0f, 1.0f};
+    const float kGreen[4] = {0.0f, 1.0f, 0.0f, 1.0f};
+    const float kWhite[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+    setup.write_buffer(9910, 0, kRed, static_cast<uint32_t>(sizeof kRed));
+    setup.write_buffer(9910, 256, kGreen, static_cast<uint32_t>(sizeof kGreen));
+    setup.write_buffer(9910, 512, kWhite, static_cast<uint32_t>(sizeof kWhite));
+
+    // Vertex buffer (96 B): offset 0 = left half [-1, 0] x [-1, 1], offset 48 = right half [0, 1] x [-1, 1].
+    setup.create_buffer(9911, GpuBufferUsage::Vertex | GpuBufferUsage::CopyDst, 96);
+    const float kVerts[24] = {
+        -1.0f, -1.0f,  0.0f, -1.0f, -1.0f,  1.0f,  0.0f, -1.0f,  0.0f,  1.0f, -1.0f,  1.0f,
+         0.0f, -1.0f,  1.0f, -1.0f,  0.0f,  1.0f,  1.0f, -1.0f,  1.0f,  1.0f,  0.0f,  1.0f,
+    };
+    setup.write_buffer(9911, 0, kVerts, static_cast<uint32_t>(sizeof kVerts));
+
+    // Index buffer (32 B): offset 0 = vertices 0..5 (left), offset 16 = vertices 6..11 (right).
+    setup.create_buffer(9912, GpuBufferUsage::Index | GpuBufferUsage::CopyDst, 32);
+    const uint16_t kIdxLeft[6] = {0, 1, 2, 3, 4, 5};
+    const uint16_t kIdxRight[6] = {6, 7, 8, 9, 10, 11};
+    setup.write_buffer(9912, 0, kIdxLeft, static_cast<uint32_t>(sizeof kIdxLeft));
+    setup.write_buffer(9912, 16, kIdxRight, static_cast<uint32_t>(sizeof kIdxRight));
+
+    // Depth24PlusStencil8 texture (format 47) for stencil-ref verification.
+    emit(setup, GpuOpcode::CreateTexture2, bytes_of(texture2(9913, kW, kH, GpuTextureUsage::RenderAttachment, 47)));
+
+    setup.create_shader_module(9920, GpuShaderStage::Vertex, kPassDiffVsFs);
+    setup.create_shader_module(9921, GpuShaderStage::Fragment, kPassDiffVsFs);
+    GpuBindGroupLayoutEntry ule = layout_entry(0, GpuShaderStageBits::Fragment, GpuBindingLayoutType::Buffer, 0);
+    ule.flags = 1;  // hasDynamicOffset
+    ule.min_binding_size = 16;
+    create_layouts(setup, 9930, 9931, {ule});
+    GpuBindGroupEntry2 ube = bg_entry(0, GpuBindResourceType::Buffer, 9910);
+    ube.offset = 0;
+    ube.size = 16;
+    create_bind_group(setup, 9940, 9930, {ube});
+
+    // Main pipeline (no blend, no depth/stencil) with float32x2 position attribute at location 0.
+    GpuCreateRenderPipeline2Payload pmain = pipeline_to_bgra(9950, 9920, 9921, 9931);
+    pmain.key.vertex_buffer_count = 1;
+    pmain.key.vertex_attribute_count = 1;
+    pmain.key.vertex_buffers[0] = {8, 1, 1, {0, 0}};
+    pmain.key.vertex_attributes[0] = {0, 29, 0, 0, 0};
+    emit(setup, GpuOpcode::CreateRenderPipeline2, bytes_of(pmain));
+
+    // Blend-constant + stencil-equal pipeline (color = Constant * Src, stencil passes iff ref == cleared stencil).
+    GpuCreateRenderPipeline2Payload pbs = pmain;
+    pbs.id = 9951;
+    pbs.key.color_targets[0].blend_enabled = 1;
+    pbs.key.color_targets[0].color = {0, 11, 0, 0};  // Add, Constant, Zero
+    pbs.key.color_targets[0].alpha = {0, 1, 0, 0};   // Add, One, Zero
+    pbs.key.depth_stencil.format = 47;               // Depth24PlusStencil8
+    pbs.key.depth_stencil.depth_write_enabled = 0;
+    pbs.key.depth_stencil.depth_compare = 8;         // Always
+    pbs.key.depth_stencil.stencil_front = {3, 0, 0, 0};  // Equal, Keep, Keep, Keep
+    pbs.key.depth_stencil.stencil_back = {3, 0, 0, 0};
+    pbs.key.depth_stencil.stencil_read_mask = 0xffu;
+    pbs.key.depth_stencil.stencil_write_mask = 0xffu;
+    emit(setup, GpuOpcode::CreateRenderPipeline2, bytes_of(pbs));
+
+    // Compute resources (kComputeInc increments each of 4 u32s by 1 per dispatch).
+    setup.create_buffer(9960, GpuBufferUsage::Storage | GpuBufferUsage::CopySrc | GpuBufferUsage::CopyDst, 16);
+    const uint32_t kZero4[4] = {0, 0, 0, 0};
+    setup.write_buffer(9960, 0, kZero4, static_cast<uint32_t>(sizeof kZero4));
+    setup.create_shader_module(9961, GpuShaderStage::Compute, kComputeInc);
+    create_layouts(setup, 9962, 9963, {layout_entry(0, GpuShaderStageBits::Compute, GpuBindingLayoutType::Buffer, 1)});
+    GpuCreateComputePipeline2Payload cp;
+    std::memset(&cp, 0, sizeof cp);
+    cp.id = 9964;
+    cp.cs_module_id = 9961;
+    cp.pipeline_layout_id = 9963;
+    emit(setup, GpuOpcode::CreateComputePipeline2, bytes_of(cp));
+    create_bind_group(setup, 9965, 9962, {bg_entry(0, GpuBindResourceType::Buffer, 9960)});
+    run(ex, setup);
+
+    auto set_bg_dyn = [](gpu::CommandEncoder& enc, uint32_t group, uint32_t id, uint32_t dyn_off) {
+        std::vector<uint8_t> sb;
+        append(sb, GpuSetBindGroup2Payload{group, id, 1, 0});
+        append(sb, dyn_off);
+        emit(enc, GpuOpcode::SetBindGroup2, sb);
+    };
+    auto set_vp = [](gpu::CommandEncoder& enc, float x, float y, float w, float h) {
+        const GpuSetViewportPayload vp{x, y, w, h, 0.0f, 1.0f};
+        enc.emit_packet(GpuOpcode::SetViewport, &vp, static_cast<uint32_t>(sizeof vp));
+    };
+    auto set_sc = [](gpu::CommandEncoder& enc, uint32_t x, uint32_t y, uint32_t w, uint32_t h) {
+        const GpuSetScissorRectPayload sc{x, y, w, h};
+        enc.emit_packet(GpuOpcode::SetScissorRect, &sc, static_cast<uint32_t>(sizeof sc));
+    };
+    auto set_blend = [](gpu::CommandEncoder& enc, float r, float g, float b, float a) {
+        const GpuSetBlendConstantPayload bc{r, g, b, a};
+        enc.emit_packet(GpuOpcode::SetBlendConstant, &bc, static_cast<uint32_t>(sizeof bc));
+    };
+    auto set_stencil = [](gpu::CommandEncoder& enc, uint32_t ref) {
+        const GpuSetStencilReferencePayload st{ref};
+        enc.emit_packet(GpuOpcode::SetStencilReference, &st, static_cast<uint32_t>(sizeof st));
+    };
+    auto pixel_is = [](const FrameImage& img, uint32_t x, uint32_t y, uint8_t r, uint8_t g, uint8_t b, uint8_t a) {
+        if (x >= img.width || y >= img.height) return false;
+        const bool rgba = img.format == "rgba8unorm";
+        if (!rgba && img.format != "bgra8unorm") return false;
+        const size_t off = (static_cast<size_t>(y) * img.width + x) * 4;
+        if (off + 3 >= img.pixels.size()) return false;
+        const uint8_t gr = rgba ? img.pixels[off + 0] : img.pixels[off + 2];
+        const uint8_t gg = img.pixels[off + 1];
+        const uint8_t gb = rgba ? img.pixels[off + 2] : img.pixels[off + 0];
+        const uint8_t ga = img.pixels[off + 3];
+        return std::abs(int{gr} - int{r}) <= 1 && std::abs(int{gg} - int{g}) <= 1 &&
+               std::abs(int{gb} - int{b}) <= 1 && std::abs(int{ga} - int{a}) <= 1;
+    };
+
+    FrameImage img;
+    std::string err;
+
+    // Phase 1: two identical indexed draws in one render pass skip all 6 duplicate Set* calls.
+    {
+        const uint64_t skip0 = ex.stats().redundant_state_calls_skipped;
+        gpu::CommandEncoder f;
+        f.begin_frame();
+        auto pass = swapchain_pass(GpuLoadOp::Clear, 0, 0, 0, 1);
+        f.emit_packet(GpuOpcode::BeginRenderPass, &pass, sizeof pass);
+        for (int i = 0; i < 2; ++i) {
+            f.set_pipeline(9950);
+            set_bg_dyn(f, 0, 9940, 0);
+            f.set_vertex_buffer(0, 9911, 0);
+            f.set_index_buffer(9912, GpuIndexFormat::Uint16, 0);
+            set_vp(f, 0.0f, 0.0f, static_cast<float>(kW), static_cast<float>(kH));
+            set_sc(f, 0, 0, kW, kH);
+            f.draw_indexed(6);
+        }
+        f.emit_packet(GpuOpcode::EndRenderPass, nullptr, 0);
+        f.present();
+        run(ex, f);
+        ex.wait_idle();
+        CHECK(ex.stats().redundant_state_calls_skipped == skip0 + 6);
+        CHECK(ex.read_last_frame(&img, &err));
+        CHECK(pixel_is(img, 16, 16, 255, 0, 0, 255));
+        CHECK(pixel_is(img, 48, 16, 0, 0, 0, 255));
+    }
+
+    // Phase 2: changing dynamic offset, VB offset, IB offset, viewport, and scissor re-binds immediately.
+    {
+        const uint64_t skip0 = ex.stats().redundant_state_calls_skipped;
+        gpu::CommandEncoder f;
+        f.begin_frame();
+        auto pass = swapchain_pass(GpuLoadOp::Clear, 0, 0, 0, 1);
+        f.emit_packet(GpuOpcode::BeginRenderPass, &pass, sizeof pass);
+        // Draw A (top-left [0..32, 0..16]): red via dyn offset 0, VB offset 0, full viewport, top-left scissor.
+        f.set_pipeline(9950);
+        set_bg_dyn(f, 0, 9940, 0);
+        f.set_vertex_buffer(0, 9911, 0);
+        set_vp(f, 0.0f, 0.0f, static_cast<float>(kW), static_cast<float>(kH));
+        set_sc(f, 0, 0, 32, 16);
+        f.draw(6);
+        // Draw B (bottom-left [0..32, 16..32]): change dyn offset -> 256 (green) & scissor; pipe/VB/VP skipped (+3).
+        f.set_pipeline(9950);
+        set_bg_dyn(f, 0, 9940, 256);
+        f.set_vertex_buffer(0, 9911, 0);
+        set_vp(f, 0.0f, 0.0f, static_cast<float>(kW), static_cast<float>(kH));
+        set_sc(f, 0, 16, 32, 16);
+        f.draw(6);
+        // Draw C (top-right [32..64, 0..16]): change VB offset -> 48, dyn offset -> 0 (red) & scissor; pipe/VP skipped (+2).
+        f.set_pipeline(9950);
+        set_bg_dyn(f, 0, 9940, 0);
+        f.set_vertex_buffer(0, 9911, 48);
+        set_vp(f, 0.0f, 0.0f, static_cast<float>(kW), static_cast<float>(kH));
+        set_sc(f, 32, 0, 32, 16);
+        f.draw(6);
+        // Draw D (bottom-right [48..64, 16..32]): change VB->0, IB offset->16 (right-half NDC [0,1]), viewport->(32,16,32,16),
+        // scissor->(32,16,32,16), dyn offset->256 (green); only pipe skipped (+1).
+        f.set_pipeline(9950);
+        set_bg_dyn(f, 0, 9940, 256);
+        f.set_vertex_buffer(0, 9911, 0);
+        f.set_index_buffer(9912, GpuIndexFormat::Uint16, 16);
+        set_vp(f, 32.0f, 16.0f, 32.0f, 16.0f);
+        set_sc(f, 32, 16, 32, 16);
+        f.draw_indexed(6);
+        f.emit_packet(GpuOpcode::EndRenderPass, nullptr, 0);
+        f.present();
+        run(ex, f);
+        ex.wait_idle();
+        CHECK(ex.stats().redundant_state_calls_skipped == skip0 + 6);
+        CHECK(ex.read_last_frame(&img, &err));
+        CHECK(pixel_is(img, 16, 8, 255, 0, 0, 255));
+        CHECK(pixel_is(img, 16, 24, 0, 255, 0, 255));
+        CHECK(pixel_is(img, 48, 8, 255, 0, 0, 255));
+        CHECK(pixel_is(img, 40, 24, 0, 0, 0, 255));
+        CHECK(pixel_is(img, 56, 24, 0, 255, 0, 255));
+    }
+
+    // Phase 3: stencil reference & blend constant elision and re-binding produce exact distinct pixels.
+    {
+        const uint64_t skip0 = ex.stats().redundant_state_calls_skipped;
+        gpu::CommandEncoder f;
+        f.begin_frame();
+        GpuBeginRenderPassPayload bp = swapchain_pass(GpuLoadOp::Clear, 0, 0, 0, 1);
+        bp.depth_stencil.texture_id = 9913;
+        bp.depth_stencil.depth_load_op = static_cast<uint8_t>(GpuLoadOp::Clear);
+        bp.depth_stencil.depth_store_op = static_cast<uint8_t>(GpuStoreOp::Store);
+        bp.depth_stencil.stencil_load_op = static_cast<uint8_t>(GpuLoadOp::Clear);
+        bp.depth_stencil.stencil_store_op = static_cast<uint8_t>(GpuStoreOp::Store);
+        bp.depth_stencil.depth_clear_value = 1.0f;
+        bp.depth_stencil.stencil_clear_value = 2;
+        f.emit_packet(GpuOpcode::BeginRenderPass, &bp, sizeof bp);
+        // Draw 1: ref 1 != cleared stencil 2 -> rejected (left stays black).
+        f.set_pipeline(9951);
+        set_bg_dyn(f, 0, 9940, 512);  // white
+        f.set_vertex_buffer(0, 9911, 0);
+        set_stencil(f, 1);
+        set_blend(f, 0.0f, 0.0f, 1.0f, 1.0f);  // blue
+        f.draw(6);
+        // Draw 2: duplicate ref 1 and blend blue -> both skipped (+2), still rejected.
+        set_stencil(f, 1);
+        set_blend(f, 0.0f, 0.0f, 1.0f, 1.0f);
+        f.draw(6);
+        // Draw 3: change stencil ref -> 2 (passes!), duplicate blend blue -> blend skipped (+1) -> left becomes blue.
+        set_stencil(f, 2);
+        set_blend(f, 0.0f, 0.0f, 1.0f, 1.0f);
+        f.draw(6);
+        // Draw 4: right half (VB offset 48), duplicate stencil ref 2 -> stencil skipped (+1), blend -> cyan.
+        f.set_vertex_buffer(0, 9911, 48);
+        set_stencil(f, 2);
+        set_blend(f, 0.0f, 1.0f, 1.0f, 1.0f);  // cyan
+        f.draw(6);
+        f.emit_packet(GpuOpcode::EndRenderPass, nullptr, 0);
+        f.present();
+        run(ex, f);
+        ex.wait_idle();
+        CHECK(ex.stats().redundant_state_calls_skipped == skip0 + 4);
+        CHECK(ex.read_last_frame(&img, &err));
+        CHECK(pixel_is(img, 16, 16, 0, 0, 255, 255));
+        CHECK(pixel_is(img, 48, 16, 0, 255, 255, 255));
+    }
+
+    // Phase 4: pass boundary resets tracked render state so the first bind of a new pass is never skipped.
+    {
+        const uint64_t skip0 = ex.stats().redundant_state_calls_skipped;
+        gpu::CommandEncoder f;
+        f.begin_frame();
+        auto pass1 = swapchain_pass(GpuLoadOp::Clear, 0, 0, 0, 1);
+        auto pass2 = swapchain_pass(GpuLoadOp::Load, 0, 0, 0, 1);
+        for (int p = 0; p < 2; ++p) {
+            const auto& pass = p == 0 ? pass1 : pass2;
+            f.emit_packet(GpuOpcode::BeginRenderPass, &pass, sizeof pass);
+            f.set_pipeline(9950);
+            set_bg_dyn(f, 0, 9940, 0);
+            f.set_vertex_buffer(0, 9911, 0);
+            f.set_index_buffer(9912, GpuIndexFormat::Uint16, 0);
+            set_vp(f, 0.0f, 0.0f, static_cast<float>(kW), static_cast<float>(kH));
+            set_sc(f, 0, 0, kW, kH);
+            f.draw_indexed(6);
+            f.emit_packet(GpuOpcode::EndRenderPass, nullptr, 0);
+        }
+        f.present();
+        run(ex, f);
+        ex.wait_idle();
+        CHECK(ex.stats().redundant_state_calls_skipped == skip0);
+        CHECK(ex.read_last_frame(&img, &err));
+        CHECK(pixel_is(img, 16, 16, 255, 0, 0, 255));
+    }
+
+    // Phase 5: repeated identical compute dispatches elide SetPipeline/SetBindGroup, and a new compute pass resets state.
+    {
+        const uint64_t skip0 = ex.stats().redundant_state_calls_skipped;
+        gpu::CommandEncoder f;
+        f.begin_frame();
+        // Three identical dispatches in one compute pass -> 4 skipped calls (pipe + bg on 2nd and 3rd).
+        for (int i = 0; i < 3; ++i) {
+            f.set_compute_pipeline(9964);
+            set_bind_group2(f, 0, 9965);
+            f.dispatch_compute(1, 1, 1);
+        }
+        // Close compute pass via a render pass, then start a second compute pass -> 0 skipped on its first bind.
+        auto pass = swapchain_pass(GpuLoadOp::Clear, 0, 0, 0, 1);
+        f.emit_packet(GpuOpcode::BeginRenderPass, &pass, sizeof pass);
+        f.emit_packet(GpuOpcode::EndRenderPass, nullptr, 0);
+        f.set_compute_pipeline(9964);
+        set_bind_group2(f, 0, 9965);
+        f.dispatch_compute(1, 1, 1);
+        f.present();
+        run(ex, f);
+        ex.wait_idle();
+        ex.poll();
+        CHECK(ex.stats().redundant_state_calls_skipped == skip0 + 4);
+        std::vector<uint8_t> out;
+        CHECK(ex.read_buffer(9960, 0, 16, &out, &err));
+        const uint32_t want[4] = {4, 4, 4, 4};
+        CHECK(out.size() == 16 && std::memcmp(out.data(), want, 16) == 0);
+    }
+
+    ex.poll();
+    CHECK(ex.stats().device_errors == before.device_errors);
+    CHECK(ex.stats().packet_errors == before.packet_errors);
+    CHECK(ex.stats().redundant_state_calls_skipped == before.redundant_state_calls_skipped + 20);
+    CHECK(ex.stats_json().find("\"redundant_state_calls_skipped\": 20") != std::string::npos);
+}
+
+// #2348 (Refs #663): compute shaders translated with `rt_arena == true` call `pg6_bvh_intersect`
+// and `pg6_load32` without defining them, expecting the runtime to prepend `rt_bvh::prelude_wgsl()`.
+// Verify both inline WGSL and pack-backed (worker-thread) shader materialization compile and create
+// compute pipelines with zero Dawn validation errors, and execute cleanly with fitted group-3 dummies.
+void test_rt_bvh_prelude_compute() {
+    static const char* const kRtComputeWgsl = R"(
+diagnostic(off, derivative_uniformity);
+@group(0) @binding(0) var<storage, read_write> out_buf: array<u32>;
+@compute @workgroup_size(1) fn cs_main() {
+    let loaded = pg6_load32(vec2<u32>(0u, 0u));
+    let hit = pg6_bvh_intersect(
+        vec4<u32>(0u, 0u, 0u, 0u),
+        vec2<u32>(4u, 0u),
+        100.0,
+        vec3<f32>(0.0, 0.0, 0.0),
+        vec3<f32>(0.0, 0.0, 1.0),
+        vec3<f32>(1e30, 1e30, 1.0));
+    out_buf[0] = loaded;
+    out_buf[1] = hit.x;
+    out_buf[2] = hit.y;
+    out_buf[3] = hit.z;
+}
+)";
+    const uint32_t sentinel[4] = {0x11223344u, 0x22334455u, 0x33445566u, 0x44556677u};
+    const uint32_t want[4] = {0u, 0xffffffffu, 0xffffffffu, 0xffffffffu};
+
+    // 1) Inline WGSL path (both fitted explicit group-0-only layout and layout:'auto').
+    {
+        ExecutorOptions opts;
+        opts.width = kW;
+        opts.height = kH;
+        NativeExecutor::CreateStatus status;
+        std::string error;
+        auto ex = NativeExecutor::create(opts, &status, &error);
+        if (!ex) {
+            CHECK(status == NativeExecutor::CreateStatus::NoAdapter);
+            return;
+        }
+        gpu::CommandEncoder setup;
+        setup.create_buffer(10, GpuBufferUsage::Storage | GpuBufferUsage::CopySrc | GpuBufferUsage::CopyDst, 16);
+        setup.write_buffer(10, 0, sentinel, static_cast<uint32_t>(sizeof sentinel));
+        setup.create_shader_module(11, GpuShaderStage::Compute, kRtComputeWgsl);
+        create_layouts(setup, 12, 13, {layout_entry(0, GpuShaderStageBits::Compute, GpuBindingLayoutType::Buffer, 1)});
+        GpuCreateComputePipeline2Payload cp{};
+        cp.id = 14;
+        cp.cs_module_id = 11;
+        cp.pipeline_layout_id = 13;
+        emit(setup, GpuOpcode::CreateComputePipeline2, bytes_of(cp));
+        GpuCreateComputePipeline2Payload cp_auto{};
+        cp_auto.id = 15;
+        cp_auto.cs_module_id = 11;
+        cp_auto.pipeline_layout_id = 0;  // layout: 'auto'
+        emit(setup, GpuOpcode::CreateComputePipeline2, bytes_of(cp_auto));
+        create_bind_group(setup, 16, 12, {bg_entry(0, GpuBindResourceType::Buffer, 10)});
+        run(*ex, setup);
+
+        gpu::CommandEncoder frame;
+        frame.begin_frame();
+        frame.set_compute_pipeline(14);
+        set_bind_group2(frame, 0, 16);
+        frame.dispatch_compute(1, 1, 1);
+        frame.present();
+        run(*ex, frame);
+        ex->wait_idle();
+        ex->poll();
+
+        std::vector<uint8_t> out;
+        std::string err;
+        CHECK(ex->read_buffer(10, 0, 16, &out, &err));
+        CHECK(out.size() == 16 && std::memcmp(out.data(), want, 16) == 0);
+        const ExecutorStats& s = ex->stats();
+        CHECK(s.device_errors == 0);
+        CHECK(s.invalid_pipelines == 0);
+        CHECK(s.layout_fit_pipelines == 1);
+        CHECK(s.dispatches == 1);
+    }
+
+    // 2) Pack-backed shader-worker materialization path (std-pack boot path).
+    {
+        const std::string pack_path = "test_rt_bvh_prelude_compute.wgsl.pack";
+        const uint64_t hash = 0x00b16b00b5c02348ull;
+        CHECK(write_one_shader_pack(pack_path, hash, 3, kRtComputeWgsl));
+
+        ExecutorOptions opts;
+        opts.width = kW;
+        opts.height = kH;
+        opts.async_pipelines = true;
+        set_env("PG6_PIPELINE_WAIT_MS", "10000");
+        NativeExecutor::CreateStatus status;
+        std::string error;
+        auto ex = NativeExecutor::create(opts, &status, &error);
+        set_env("PG6_PIPELINE_WAIT_MS", "");
+        if (!ex) {
+            std::error_code ec;
+            std::filesystem::remove(pack_path, ec);
+            CHECK(status == NativeExecutor::CreateStatus::NoAdapter);
+            return;
+        }
+        CHECK(ex->load_wgsl_pack(pack_path, &error));
+
+        gpu::CommandEncoder setup;
+        setup.create_buffer(20, GpuBufferUsage::Storage | GpuBufferUsage::CopySrc | GpuBufferUsage::CopyDst, 16);
+        setup.write_buffer(20, 0, sentinel, static_cast<uint32_t>(sizeof sentinel));
+        setup.create_shader_module(21, GpuShaderStage::Compute, "0x00b16b00b5c02348");
+        create_layouts(setup, 22, 23, {layout_entry(0, GpuShaderStageBits::Compute, GpuBindingLayoutType::Buffer, 1)});
+        GpuCreateComputePipeline2Payload cp{};
+        cp.id = 24;
+        cp.cs_module_id = 21;
+        cp.pipeline_layout_id = 23;
+        emit(setup, GpuOpcode::CreateComputePipeline2, bytes_of(cp));
+        create_bind_group(setup, 25, 22, {bg_entry(0, GpuBindResourceType::Buffer, 20)});
+        run(*ex, setup);
+
+        gpu::CommandEncoder frame;
+        frame.begin_frame();
+        frame.set_compute_pipeline(24);
+        set_bind_group2(frame, 0, 25);
+        frame.dispatch_compute(1, 1, 1);
+        frame.present();
+        run(*ex, frame);
+        ex->wait_idle();
+        ex->poll();
+
+        std::vector<uint8_t> out;
+        std::string err;
+        CHECK(ex->read_buffer(20, 0, 16, &out, &err));
+        CHECK(out.size() == 16 && std::memcmp(out.data(), want, 16) == 0);
+        const ExecutorStats& s = ex->stats();
+        CHECK(s.device_errors == 0);
+        CHECK(s.invalid_pipelines == 0);
+        CHECK(s.async_pipeline_failures == 0);
+        CHECK(s.dispatches == 1);
+        if (s.shader_workers > 0) {
+            CHECK(s.shader_async == 1);
+        }
+        ex.reset();
+        std::error_code ec;
+        std::filesystem::remove(pack_path, ec);
+    }
+}
+
 int main() {
+    if (const char* v = std::getenv("PG6_TEST_REAL_TDR"); v && *v == '1') return test_real_tdr();
     ExecutorOptions opts;
     opts.width = kW;
     opts.height = kH;
@@ -2770,35 +6619,80 @@ int main() {
     test_clear_present(*ex);
     test_buffers(*ex);
     test_textured_draw(*ex);
+    test_invalid_bind_group_skipped(*ex);
     test_compute(*ex);
     test_auto_layout_remap(*ex);
+    test_indirect_dispatch_remaps_and_skips_invalid_pipeline(*ex);
+    test_layout_fit_missing_group(*ex);
+    test_layout_fit_over_limits(*ex);
+    test_layout_fit_unused_group_over_limits(*ex);
     test_indirect_constants_pass(*ex);
+    test_compute_pipeline_survives_copy(*ex);
+    test_bindings_survive_copy(*ex);
+    test_render_bindings_survive_copy(*ex);
+    test_indirect_clamp_work(*ex);
+    test_mesh_pipeline(*ex);
     test_pack_and_formats(*ex);
     test_stream_accounting(*ex);
     test_readbacks(*ex);
     test_clear_texture(*ex);
+    test_copy_texture(*ex);
+    test_queries(*ex);
     test_readbacks_host_addresses(*ex);
     test_v1(*ex);
     test_reflection();
+    test_interstage_location_remap_brightness_calibration();
+    test_pass_state_diff_elision();
     CHECK(ex->stats().device_lost == 0);
     test_timers();
     test_timer_split();
     test_blit();
     test_depth_texture_float_layout(*ex);
+    test_depth_twin_refresh_on_read(*ex);
     test_depth_read_variants(*ex);
+    test_norm16_filtered_read(*ex);
+    test_norm16_volume_filtered_read(*ex);
     test_depth_read_no_float32_filterable();
     test_stencil_twin(*ex);
     test_show_target();
     test_show_target_read_only();
     test_overlay_read_only();
     test_show_target_bad_option();
+    test_destroyed_texture_leaves_caches();
+    test_bind_group_budget();
+    test_bind_group_resolution_unchanged(*ex);
+    test_dump_targets();
+    test_present_plane_composition();
+    test_dispatch_clamp_and_removed_reason();
+    test_device_loss();
+    test_device_loss_lazy_bind_groups();
+    test_device_loss_journal();
     test_async_pipelines_and_blob_cache();
+    test_shader_workers("0");
+    test_shader_workers("10000");
+    test_worker_group_metadata();
+    for (const char* scenario : {"unchanged", "unknown-mask", "missing", "same-hash", "in-place", "truncated", "failed-open"})
+        test_shader_pack_identity(scenario);
     test_remap_reflected_layout(true);
     test_remap_reflected_layout(false);
     test_dawn_validation_fixes(*ex);
+    test_bind_group_binding_fit(*ex);
+    test_srgb_view_of_storage_texture(*ex);
+    test_view_dimension_matches_entry(*ex);
+    test_view_range_past_texture(*ex);
+    test_storage_buffer_aliasing(*ex, false);
+    test_storage_buffer_aliasing(*ex, true);
+    test_storage_buffer_two_writers(*ex);
+    test_storage_texture_aliasing(*ex);
     test_wide_mrt_pipeline(*ex);
     test_screenshot();
     test_error_scope_attribution();
+    test_rejected_texture_does_not_arm_scopes();
+    test_pipeline_pass_formats(*ex);
+    test_split_passes(*ex);
+    test_usage_snapshots(*ex);
+    test_usage_scope_skips(*ex);
+    test_rt_bvh_prelude_compute();
     if (g_failures) {
         std::fprintf(stderr, "%d failure(s)\n", g_failures);
         return 1;

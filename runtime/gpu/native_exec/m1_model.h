@@ -6,10 +6,12 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -103,9 +105,11 @@ public:
     size_t size() const { return entries_.size(); }
     bool has(uint64_t hash) const { return entries_.count(hash) != 0; }
 
+    // Thread-safe (the shader workers read concurrently): one seek + read at a time.
     std::optional<std::string> get(uint64_t hash) {
         auto it = entries_.find(hash);
         if (it == entries_.end() || !file_) return std::nullopt;
+        std::lock_guard<std::mutex> lock(read_mu_);
 #ifdef _WIN32
         _fseeki64(file_, static_cast<long long>(it->second.offset), SEEK_SET);
 #else
@@ -119,6 +123,7 @@ public:
 private:
     std::string path_;
     FILE* file_ = nullptr;
+    std::mutex read_mu_;
     std::unordered_map<uint64_t, Entry> entries_;
 };
 
@@ -172,6 +177,84 @@ inline std::optional<uint64_t> parse_hash_only_shader_payload(std::string_view t
     if (t.size() >= 3 && t[0] == '0' && (t[1] == 'x' || t[1] == 'X')) return parse_hex_u64(t.substr(2));
     if (t.size() == 16) return parse_hex_u64(t);
     return std::nullopt;
+}
+
+// A pack shader whose @group(0) bindings are renumbered (gpu::pack_key_code(key, shift), for
+// fragment stages of packs translated before the disjoint fragment numbering):
+// `wgpk:0x<1..16 hex>;group0_binding_shift=<decimal 1..999>`, exactly. Not a hash-only payload.
+struct ShiftedPackShader {
+    uint64_t hash = 0;
+    uint32_t group0_binding_shift = 0;
+};
+inline std::optional<ShiftedPackShader> parse_shifted_pack_shader_payload(std::string_view t) {
+    static constexpr std::string_view kSep = ";group0_binding_shift=";
+    const size_t sep = t.find(kSep);
+    if (sep == std::string_view::npos || t.substr(0, 7) != "wgpk:0x") return std::nullopt;
+    const std::optional<uint64_t> hash = parse_hex_u64(t.substr(7, sep - 7));
+    const std::string_view digits = t.substr(sep + kSep.size());
+    if (!hash || digits.empty() || digits.size() > 3) return std::nullopt;
+    uint32_t shift = 0;
+    for (char c : digits) {
+        if (c < '0' || c > '9') return std::nullopt;
+        shift = shift * 10 + static_cast<uint32_t>(c - '0');
+    }
+    if (shift == 0) return std::nullopt;
+    return ShiftedPackShader{*hash, shift};
+}
+
+// Raises N of every `@group(0) @binding(N)` (either attribute order, whitespace between them
+// allowed) by `shift`; other groups and all other text are kept byte for byte.
+inline std::string shift_wgsl_group0_bindings(std::string_view wgsl, uint32_t shift) {
+    auto ws = [&](size_t p) {
+        while (p < wgsl.size() && is_space(wgsl[p])) ++p;
+        return p;
+    };
+    // `@name ( digits )` at p: the digits' [begin, end) and the position after `)`.
+    auto attr = [&](size_t p, std::string_view name, size_t* d0, size_t* d1, size_t* after) {
+        if (wgsl.substr(p, name.size()) != name) return false;
+        p = ws(p + name.size());
+        if (p >= wgsl.size() || wgsl[p] != '(') return false;
+        p = ws(p + 1);
+        const size_t b = p;
+        while (p < wgsl.size() && wgsl[p] >= '0' && wgsl[p] <= '9') ++p;
+        if (p == b || p - b > 9) return false;
+        const size_t e = p;
+        p = ws(p);
+        if (p >= wgsl.size() || wgsl[p] != ')') return false;
+        *d0 = b;
+        *d1 = e;
+        *after = p + 1;
+        return true;
+    };
+    auto is_zero = [&](size_t b, size_t e) {
+        for (size_t i = b; i < e; ++i)
+            if (wgsl[i] != '0') return false;
+        return true;
+    };
+    std::string out;
+    out.reserve(wgsl.size() + 64);
+    size_t copied = 0;
+    for (size_t i = wgsl.find('@'); i != std::string_view::npos; i = wgsl.find('@', i)) {
+        size_t g0, g1, b0, b1, a1, a2;
+        bool hit = false;
+        if (attr(i, "@group", &g0, &g1, &a1) && attr(ws(a1), "@binding", &b0, &b1, &a2)) {
+            hit = is_zero(g0, g1);
+        } else if (attr(i, "@binding", &b0, &b1, &a1) && attr(ws(a1), "@group", &g0, &g1, &a2)) {
+            hit = is_zero(g0, g1);
+        }
+        if (!hit) {
+            ++i;
+            continue;
+        }
+        uint64_t n = 0;
+        for (size_t k = b0; k < b1; ++k) n = n * 10 + static_cast<uint64_t>(wgsl[k] - '0');
+        out.append(wgsl.substr(copied, b0 - copied));
+        out += std::to_string(n + shift);
+        copied = b1;
+        i = a2;
+    }
+    out.append(wgsl.substr(copied));
+    return out;
 }
 
 // ---- WGSL scanning (render_state_packets.js) ----
@@ -229,11 +312,9 @@ inline size_t match_word(std::string_view s, size_t i, std::string_view kw) {
 
 // findWgslStageEntryPoints: every `@<stage> (@attr(...))* fn name`, in order, without duplicates.
 // stage: "vertex" | "fragment" | "compute".
-inline std::vector<std::string> find_wgsl_stage_entry_points(std::string_view code, std::string_view stage) {
+inline std::vector<std::string> find_wgsl_stage_entry_points_cleaned(std::string_view s, std::string_view stage) {
     std::vector<std::string> found;
-    if (code.empty() || (stage != "vertex" && stage != "fragment" && stage != "compute")) return found;
-    const std::string cleaned = strip_wgsl_comments(code);
-    const std::string_view s = cleaned;
+    if (s.empty() || (stage != "vertex" && stage != "fragment" && stage != "compute")) return found;
     for (size_t at = s.find('@'); at != std::string_view::npos; at = s.find('@', at + 1)) {
         size_t i = match_word(s, at + 1, stage);
         if (i == std::string_view::npos) continue;
@@ -265,6 +346,10 @@ inline std::vector<std::string> find_wgsl_stage_entry_points(std::string_view co
         if (std::find(found.begin(), found.end(), name) == found.end()) found.push_back(std::move(name));
     }
     return found;
+}
+
+inline std::vector<std::string> find_wgsl_stage_entry_points(std::string_view code, std::string_view stage) {
+    return find_wgsl_stage_entry_points_cleaned(strip_wgsl_comments(code), stage);
 }
 
 // wgpu_worker.js extractWgslEntryPoint: the first `@<stage>` followed (anywhere, lazily) by
@@ -299,10 +384,10 @@ inline std::optional<std::string> extract_wgsl_entry_point(std::string_view code
 
 // resolveShaderEntryPoint(shaderEntry, stage): `explicit_ep` is the entry's recorded entryPoint
 // (extract_wgsl_entry_point of the shader's own stage), `stage` the stage it is used as.
-inline std::string resolve_shader_entry_point(std::string_view code, const std::optional<std::string>& explicit_ep,
-                                              std::string_view stage) {
+inline std::string resolve_shader_entry_point_cleaned(std::string_view cleaned, const std::optional<std::string>& explicit_ep,
+                                                      std::string_view stage) {
     const char* def = stage == "fragment" ? "fs_main" : stage == "compute" ? "cs_main" : "vs_main";
-    const auto declared = find_wgsl_stage_entry_points(code, stage);
+    const auto declared = find_wgsl_stage_entry_points_cleaned(cleaned, stage);
     auto valid_ident = [](const std::string& s) {
         if (s.empty() || !is_ident_start(s[0])) return false;
         return std::all_of(s.begin(), s.end(), [](char c) { return is_ident_char(c); });
@@ -315,6 +400,20 @@ inline std::string resolve_shader_entry_point(std::string_view code, const std::
         return declared.front();
     }
     return ex.empty() ? std::string(def) : ex;
+}
+
+inline std::string resolve_shader_entry_point(std::string_view code, const std::optional<std::string>& explicit_ep,
+                                              std::string_view stage) {
+    return resolve_shader_entry_point_cleaned(strip_wgsl_comments(code), explicit_ep, stage);
+}
+
+// Preserve alternate-stage decisions with one comment-stripping pass before dropping pack text.
+inline std::array<std::string, 3> resolve_all_shader_entry_points(
+    std::string_view code, const std::optional<std::string>& explicit_ep) {
+    const std::string cleaned = strip_wgsl_comments(code);
+    return {resolve_shader_entry_point_cleaned(cleaned, explicit_ep, "vertex"),
+            resolve_shader_entry_point_cleaned(cleaned, explicit_ep, "fragment"),
+            resolve_shader_entry_point_cleaned(cleaned, explicit_ep, "compute")};
 }
 
 // WGSL_GROUP0_RE: /@group\(\s*0\s*\)/

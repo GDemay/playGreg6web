@@ -1,7 +1,9 @@
+pub mod binding_pack;
 pub mod compat;
 pub mod convert;
 pub mod dxbc;
 pub mod dxil_reflect;
+pub mod ir_opt;
 pub mod lower;
 pub mod pack;
 pub mod rdna2;

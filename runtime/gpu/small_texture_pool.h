@@ -41,10 +41,29 @@ inline constexpr uint64_t kLargeTexturePoolMaxBytes = 256ull << 20;
 // share of the budget, so parked textures never push live ones into the size cap (texture_budget.h).
 inline constexpr uint32_t kLargeTexturePoolBudgetPercent = 60;
 
-// The GPU consumer zeroes textures itself (kGpuOpcodeClearTexture; the native executor). Off by
-// default: the browser worker does not have the packet yet.
+// The GPU consumer zeroes textures itself (kGpuOpcodeClearTexture). Enabled by live native
+// and browser boots, otherwise off for consumers that do not implement the packet.
 void set_gpu_texture_clear(bool on) noexcept;
 bool gpu_texture_clear() noexcept;
+
+// The GPU consumer copies texture to texture itself (kGpuOpcodeCopyTexture): D3D12
+// copies whose destination is neither a render target nor a UAV are emitted as that packet instead of
+// being skipped. Enabled by live native and browser boots, otherwise off for consumers that do not
+// implement the packet.
+void set_gpu_texture_copy(bool on) noexcept;
+bool gpu_texture_copy() noexcept;
+// Extension of the CopyTexture packet (reserved = kCopyTextureTranscode): a copy between a block-compressed
+// texture and an uncompressed one of the same bytes per block (D3D12 allows it; copyTextureToTexture does
+// not), which the native executor serves through a scratch buffer. Native live boots only; the browser
+// worker does not implement it.
+void set_gpu_texture_copy_transcode(bool on) noexcept;
+bool gpu_texture_copy_transcode() noexcept;
+
+// The GPU consumer runs guest query heaps itself (kGpuOpcodeCreateQuerySet / Query / ResolveQuery):
+// occlusion and timestamp query heaps get query sets, BeginQuery / EndQuery / ResolveQueryData become
+// packets. Enabled by live native boots only (the browser worker does not implement the packets).
+void set_gpu_queries(bool on) noexcept;
+bool gpu_queries() noexcept;
 
 struct SmallTextureShape {
     uint64_t owner = 0;  // the device that owns the host texture ids (ids are per device)

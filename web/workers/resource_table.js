@@ -5,1077 +5,265 @@
 // size/write 4-byte alignment padding.
 // Zero external dependencies; UMD/CommonJS/ESM compatible for classic Web Workers
 // (importScripts -> globalThis.PlayGta6ResourceTable), browsers, and Node.js.
+//
+// Descriptor keying, 64-bit bind-group hashing, format/usage validators, and
+// metadata normalization live in web/workers/resource_table_codec.js
+// (`globalThis.PlayGta6ResourceTableCodec`).
+// Bounded LRU bind-group eviction, generation tracking, and deferred GPU
+// destruction live in web/workers/resource_table_lru.js
+// (`globalThis.PlayGta6ResourceTableLru`).
 
 (function (globalScope) {
-  const CREATE_TEXTURE2_OPCODE = 35;
-  const CREATE_TEXTURE2_PAYLOAD_BYTES = 40;
-  const MAX_TEXTURE_VIEW_FORMATS = 8;
-
-  const TEXTURE_COMPRESSION_BC_FEATURE = 'texture-compression-bc';
-  const BC_FALLBACK_FORMAT = 'rgba8unorm';
-  const BC_FALLBACK_SRGB_FORMAT = 'rgba8unorm-srgb';
-
-  const BUFFER_ALIGNMENT_BYTES = 4;
-  const UNIFORM_BUFFER_MIN_BYTES = 16;
-  const DEFAULT_MAX_WRITE_CHUNK_BYTES = 4 * 1024 * 1024; // 4 MiB cap per queue.writeBuffer (W352)
-  const DEFAULT_FAST_SLOT_CAPACITY = 1024;
-  const DEFAULT_MAX_BIND_GROUPS = 4096;
-  const DEFAULT_FAST_BIND_GROUP_BUCKETS = 512;
-  const FAST_BIND_GROUP_PROBE_WINDOW = 8;
-  const MAX_FAST_BIND_GROUP_ENTRIES = 64;
-  const MAX_GENERATION_TOMBSTONES = 65536;
-
-  // Dual-u32 FNV-1a + splitmix32 constants for zero-alloc bind-group key hashing (W320).
-  const FNV1A_32_OFFSET = 0x811c9dc5;
-  const FNV1A_32_PRIME = 0x01000193;
-  const FNV1A_HI_OFFSET = 0x9e3779b9;
-  const SPLITMIX_C1 = 0x85ebca6b;
-  const SPLITMIX_C2 = 0xc2b2ae35;
-  const TWO_POW_32 = 4294967296;
-
-  const BG_KIND_BUFFER = 1;
-  const BG_KIND_TEXTURE = 2;
-  const BG_KIND_TEXTURE_VIEW = 3;
-  const BG_KIND_SAMPLER = 4;
-  const BG_KIND_SLOT = 5;
-  const BG_KIND_EXT_BUFFER = 6;
-  const BG_KIND_EXT_OBJECT = 7;
-
-  function splitmix32(x) {
-    let z = (x + 0x9e3779b9) >>> 0;
-    z = Math.imul(z ^ (z >>> 16), SPLITMIX_C1) >>> 0;
-    z = Math.imul(z ^ (z >>> 13), SPLITMIX_C2) >>> 0;
-    return (z ^ (z >>> 16)) >>> 0;
-  }
-
-  function nextPowerOfTwo(n) {
-    let p = 1;
-    while (p < n && p < 0x40000000) {
-      p <<= 1;
+  function resolveSiblingModule(globalKey, relPath) {
+    if (typeof globalThis !== 'undefined' && globalThis[globalKey]) {
+      return globalThis[globalKey];
     }
-    return p;
-  }
-
-  /**
-   * Compute a zero-allocation deterministic dual-u32 (64-bit) FNV-1a + splitmix32
-   * hash over `(layoutId, entryCount, bindingSlots[], resourceHandles[], generations[])`
-   * with optional extra typed arrays `(kinds[], offsets[], sizes[])`.
-   *
-   * When `outPair` (e.g. a pre-allocated `Uint32Array(2)`) is provided, writes
-   * the full 64-bit `(lo, hi)` state into `outPair[0]` and `outPair[1]`.
-   * Returns a non-negative 53-bit safe integer combining both 32-bit halves with
-   * zero heap allocations.
-   *
-   * @param {number | string} layoutId
-   * @param {number} entryCount
-   * @param {ArrayLike<number> | null | undefined} bindingSlots
-   * @param {ArrayLike<number> | null | undefined} resourceHandles
-   * @param {ArrayLike<number> | null | undefined} generations
-   * @param {Uint32Array | Array<number> | null | undefined} [outPair]
-   * @param {ArrayLike<number> | null | undefined} [kinds]
-   * @param {ArrayLike<number> | null | undefined} [offsets]
-   * @param {ArrayLike<number> | null | undefined} [sizes]
-   * @returns {number}
-   */
-  function computeBindGroupHashFast(
-    layoutId,
-    entryCount,
-    bindingSlots,
-    resourceHandles,
-    generations,
-    outPair,
-    kinds,
-    offsets,
-    sizes
-  ) {
-    let h1 = FNV1A_32_OFFSET;
-    let h2 = FNV1A_HI_OFFSET;
-
-    if (typeof layoutId === 'number') {
-      const lo = layoutId >>> 0;
-      const hi = layoutId > 0xffffffff ? Math.floor(layoutId / TWO_POW_32) >>> 0 : 0;
-      h1 = Math.imul(h1 ^ lo, FNV1A_32_PRIME) >>> 0;
-      h2 = Math.imul(h2 ^ (hi ^ splitmix32(lo)), FNV1A_32_PRIME) >>> 0;
-    } else if (typeof layoutId === 'string') {
-      const strLen = layoutId.length;
-      for (let i = 0; i < strLen; i += 1) {
-        const ch = layoutId.charCodeAt(i);
-        h1 = Math.imul(h1 ^ ch, FNV1A_32_PRIME) >>> 0;
-        h2 = Math.imul(h2 ^ splitmix32((ch + i) >>> 0), FNV1A_32_PRIME) >>> 0;
-      }
-    } else {
-      h1 = Math.imul(h1, FNV1A_32_PRIME) >>> 0;
-      h2 = Math.imul(h2 ^ 0x27d4eb2d, FNV1A_32_PRIME) >>> 0;
+    if (globalScope && globalScope[globalKey]) {
+      return globalScope[globalKey];
     }
-
-    const count = entryCount > 0 ? entryCount >>> 0 : 0;
-    h1 = Math.imul(h1 ^ count, FNV1A_32_PRIME) >>> 0;
-    h2 = Math.imul(h2 ^ splitmix32(count), FNV1A_32_PRIME) >>> 0;
-
-    const hasSlots = bindingSlots !== undefined && bindingSlots !== null;
-    const hasHandles = resourceHandles !== undefined && resourceHandles !== null;
-    const hasGens = generations !== undefined && generations !== null;
-    const hasKinds = kinds !== undefined && kinds !== null;
-    const hasOffsets = offsets !== undefined && offsets !== null;
-    const hasSizes = sizes !== undefined && sizes !== null;
-
-    for (let i = 0; i < count; i += 1) {
-      const slot = hasSlots ? bindingSlots[i] >>> 0 : 0;
-      const handle = hasHandles ? resourceHandles[i] >>> 0 : 0;
-      const gen = hasGens ? generations[i] >>> 0 : 0;
-
-      h1 = Math.imul(h1 ^ slot, FNV1A_32_PRIME) >>> 0;
-      h1 = Math.imul(h1 ^ handle, FNV1A_32_PRIME) >>> 0;
-      h1 = Math.imul(h1 ^ gen, FNV1A_32_PRIME) >>> 0;
-
-      const idxSalt = Math.imul(i + 1, 0x27d4eb2d) >>> 0;
-      h2 = Math.imul(h2 ^ splitmix32((slot ^ idxSalt) >>> 0), FNV1A_32_PRIME) >>> 0;
-      h2 = Math.imul(h2 ^ splitmix32((handle ^ gen) >>> 0), FNV1A_32_PRIME) >>> 0;
-      h2 = ((h2 << 13) | (h2 >>> 19)) >>> 0;
-      h2 = Math.imul(h2 ^ gen, FNV1A_32_PRIME) >>> 0;
-
-      if (hasKinds) {
-        const k = kinds[i] >>> 0;
-        h1 = Math.imul(h1 ^ k, FNV1A_32_PRIME) >>> 0;
-        h2 = Math.imul(h2 ^ splitmix32(k), FNV1A_32_PRIME) >>> 0;
-      }
-      if (hasOffsets) {
-        const off = offsets[i];
-        if (off !== 0) {
-          const offLo = off >>> 0;
-          h1 = Math.imul(h1 ^ offLo, FNV1A_32_PRIME) >>> 0;
-          h2 = Math.imul(h2 ^ splitmix32(offLo), FNV1A_32_PRIME) >>> 0;
-          if (off > 0xffffffff) {
-            const offHi = Math.floor(off / TWO_POW_32) >>> 0;
-            h1 = Math.imul(h1 ^ offHi, FNV1A_32_PRIME) >>> 0;
-            h2 = Math.imul(h2 ^ splitmix32(offHi), FNV1A_32_PRIME) >>> 0;
-          }
+    if (typeof importScripts === 'function') {
+      try {
+        importScripts(relPath);
+        if (typeof globalThis !== 'undefined' && globalThis[globalKey]) {
+          return globalThis[globalKey];
         }
-      }
-      if (hasSizes) {
-        const sz = sizes[i];
-        if (sz !== -1) {
-          const szLo = sz >>> 0;
-          h1 = Math.imul(h1 ^ szLo, FNV1A_32_PRIME) >>> 0;
-          h2 = Math.imul(h2 ^ splitmix32(szLo), FNV1A_32_PRIME) >>> 0;
-          if (sz > 0xffffffff) {
-            const szHi = Math.floor(sz / TWO_POW_32) >>> 0;
-            h1 = Math.imul(h1 ^ szHi, FNV1A_32_PRIME) >>> 0;
-            h2 = Math.imul(h2 ^ splitmix32(szHi), FNV1A_32_PRIME) >>> 0;
-          }
+        if (globalScope && globalScope[globalKey]) {
+          return globalScope[globalKey];
         }
+      } catch (_err) {
+        // Optional sibling worker script unavailable in isolated environments.
       }
     }
-
-    const finalLo = splitmix32((h1 ^ (h2 >>> 16)) >>> 0);
-    const finalHi = splitmix32((h2 ^ (finalLo >>> 16) ^ 0x517cc1b7) >>> 0);
-
-    if (outPair !== undefined && outPair !== null) {
-      outPair[0] = finalLo;
-      outPair[1] = finalHi;
+    if (typeof require === 'function') {
+      try {
+        const mod = require(relPath);
+        if (mod) return mod;
+      } catch (_err) {
+        // Optional sibling CommonJS module unavailable in isolated environments.
+      }
     }
-
-    return (finalHi & 0x1fffff) * TWO_POW_32 + finalLo;
+    return null;
   }
 
-  const SLOT_KIND_MAP = Object.freeze({
-    buffer: 'buffer',
-    gpubuffer: 'buffer',
-    uniform: 'buffer',
-    storage: 'buffer',
-    'read-only-storage': 'buffer',
-    texture: 'texture',
-    gputexture: 'texture',
-    storagetexture: 'texture',
-    'storage-texture': 'texture',
-    textureview: 'textureView',
-    'texture-view': 'textureView',
-    texture_view: 'textureView',
-    gputextureview: 'textureView',
-    sampler: 'sampler',
-    gpusampler: 'sampler',
-    shadermodule: 'shaderModule',
-    'shader-module': 'shaderModule',
-    shader_module: 'shaderModule',
-    gpushadermodule: 'shaderModule',
-    generic: 'generic',
-  });
-
-  const KNOWN_SLOT_DESCRIPTOR_KEYS = new Set([
-    'kind',
-    'handle',
-    'id',
-    'resourceId',
-    'resource',
-    'offset',
-    'size',
-    'format',
-    'dimension',
-    'aspect',
-    'baseMipLevel',
-    'mipLevelCount',
-    'baseArrayLayer',
-    'arrayLayerCount',
-    'usage',
-    'view',
-    'viewParams',
-  ]);
-
-  function isValidSlotIndex(slotIndex) {
-    return typeof slotIndex === 'number' && Number.isInteger(slotIndex) && slotIndex >= 0;
-  }
-
-  function isDirectGpuResource(value) {
-    if (!value || typeof value !== 'object') {
-      return false;
+  function bindExtractedFn(mod, globalKey, fnName) {
+    if (mod && typeof mod[fnName] === 'function') {
+      return mod[fnName];
     }
-    if (
-      value.kind === 'GPUBuffer' ||
-      value.kind === 'GPUTexture' ||
-      value.kind === 'GPUTextureView' ||
-      value.kind === 'GPUSampler' ||
-      value.kind === 'GPUShaderModule'
-    ) {
-      return true;
-    }
-    return typeof value.destroy === 'function' || typeof value.createView === 'function';
-  }
-
-  function normalizeSlotKind(rawKind, directResource) {
-    if (typeof rawKind === 'string' && rawKind.length > 0) {
-      const mapped = SLOT_KIND_MAP[rawKind.toLowerCase()];
-      if (mapped) {
-        return mapped;
+    return function deferredExtractedHelper() {
+      const live =
+        (typeof globalThis !== 'undefined' && globalThis[globalKey]) ||
+        (globalScope && globalScope[globalKey]) ||
+        null;
+      if (live && typeof live[fnName] === 'function') {
+        return live[fnName].apply(live, arguments);
       }
-      return rawKind.toLowerCase();
-    }
-    if (directResource && typeof directResource === 'object') {
-      if (typeof directResource.kind === 'string') {
-        const mapped = SLOT_KIND_MAP[directResource.kind.toLowerCase()];
-        if (mapped) {
-          return mapped;
-        }
-      }
-      if (typeof directResource.createView === 'function') {
-        return 'texture';
-      }
-      if (typeof directResource.destroy === 'function') {
-        return 'buffer';
-      }
-    }
-    return 'generic';
-  }
-
-  function canonicalizeExtraValue(value, depth) {
-    if (value === null) return 'null';
-    if (value === undefined) return 'undefined';
-    const t = typeof value;
-    if (t === 'number' || t === 'boolean' || t === 'bigint') {
-      return `${t}:${String(value)}`;
-    }
-    if (t === 'string') {
-      return `s:${JSON.stringify(value)}`;
-    }
-    if (depth > 4) {
-      return '[depth]';
-    }
-    if (Array.isArray(value)) {
-      let out = '[';
-      for (let i = 0; i < value.length; i += 1) {
-        if (i > 0) out += ',';
-        out += canonicalizeExtraValue(value[i], depth + 1);
-      }
-      return out + ']';
-    }
-    if (ArrayBuffer.isView(value)) {
-      return `view:${value.constructor ? value.constructor.name : 'view'}:${value.byteLength}`;
-    }
-    if (t === 'object') {
-      const keys = Object.keys(value).sort();
-      let out = '{';
-      for (let i = 0; i < keys.length; i += 1) {
-        const k = keys[i];
-        if (i > 0) out += ',';
-        out += `${JSON.stringify(k)}:${canonicalizeExtraValue(value[k], depth + 1)}`;
-      }
-      return out + '}';
-    }
-    return `${t}:${String(value)}`;
-  }
-
-  function extractExtraViewParams(primaryObj, nestedViewObj) {
-    let extra = null;
-    if (primaryObj && typeof primaryObj === 'object') {
-      const keys = Object.keys(primaryObj);
-      for (let i = 0; i < keys.length; i += 1) {
-        const k = keys[i];
-        if (!KNOWN_SLOT_DESCRIPTOR_KEYS.has(k) && primaryObj[k] !== undefined) {
-          if (!extra) extra = Object.create(null);
-          extra[k] = primaryObj[k];
-        }
-      }
-    }
-    if (nestedViewObj && typeof nestedViewObj === 'object') {
-      const keys = Object.keys(nestedViewObj);
-      for (let i = 0; i < keys.length; i += 1) {
-        const k = keys[i];
-        if (!KNOWN_SLOT_DESCRIPTOR_KEYS.has(k) && nestedViewObj[k] !== undefined) {
-          if (!extra) extra = Object.create(null);
-          extra[k] = nestedViewObj[k];
-        }
-      }
-    }
-    if (!extra) {
-      return { extraViewParams: null, extraViewKey: '' };
-    }
-    return {
-      extraViewParams: extra,
-      extraViewKey: canonicalizeExtraValue(extra, 0),
+      throw new Error(`${globalKey}.${fnName} is unavailable; load sibling worker helper scripts`);
     };
   }
 
-  // WebGPU-compatible GPUBufferUsage bitmask values (runtime/abi/playgta6_abi.h).
-  const GPU_BUFFER_USAGE = Object.freeze({
-    MAP_READ: 0x0001,
-    MAP_WRITE: 0x0002,
-    COPY_SRC: 0x0004,
-    COPY_DST: 0x0008,
-    INDEX: 0x0010,
-    VERTEX: 0x0020,
-    UNIFORM: 0x0040,
-    STORAGE: 0x0080,
-    INDIRECT: 0x0100,
-    QUERY_RESOLVE: 0x0200,
-  });
+  const codecMod = resolveSiblingModule('PlayGta6ResourceTableCodec', './resource_table_codec.js');
+  const lruMod = resolveSiblingModule('PlayGta6ResourceTableLru', './resource_table_lru.js');
 
-  // WebGPU-compatible GPUTextureUsage bitmask values (runtime/abi/playgta6_abi.h).
-  const GPU_TEXTURE_USAGE = Object.freeze({
-    COPY_SRC: 0x0001,
-    COPY_DST: 0x0002,
-    TEXTURE_BINDING: 0x0004,
-    STORAGE_BINDING: 0x0008,
-    RENDER_ATTACHMENT: 0x0010,
-  });
-
-  // v1 GpuTextureFormat enum names (runtime/abi/playgta6_abi.h).
-  const V1_TEXTURE_FORMAT_NAMES = Object.freeze([
-    'rgba8unorm',
-    'bgra8unorm',
-    'rgba16float',
-    'depth24plus',
-    'depth32float',
-    'bc7-rgba-unorm',
-  ]);
-
-  // v2 texture format codes ("WebGPU enum codes" in docs/gpu_commands.md & texture_packets.js).
-  const TEXTURE_FORMAT_NAMES = Object.freeze([
-    'undefined', 'r8unorm', 'r8snorm', 'r8uint', 'r8sint', 'r16unorm', 'r16snorm', 'r16uint',
-    'r16sint', 'r16float', 'rg8unorm', 'rg8snorm', 'rg8uint', 'rg8sint', 'r32uint', 'r32sint',
-    'r32float', 'rg16unorm', 'rg16snorm', 'rg16uint', 'rg16sint', 'rg16float', 'rgba8unorm',
-    'rgba8unorm-srgb', 'rgba8snorm', 'rgba8uint', 'rgba8sint', 'bgra8unorm', 'bgra8unorm-srgb',
-    'rgb9e5ufloat', 'rgb10a2uint', 'rgb10a2unorm', 'rg11b10ufloat', 'rg32uint', 'rg32sint',
-    'rg32float', 'rgba16unorm', 'rgba16snorm', 'rgba16uint', 'rgba16sint', 'rgba16float',
-    'rgba32uint', 'rgba32sint', 'rgba32float', 'stencil8', 'depth16unorm', 'depth24plus',
-    'depth24plus-stencil8', 'depth32float', 'depth32float-stencil8', 'bc1-rgba-unorm',
-    'bc1-rgba-unorm-srgb', 'bc2-rgba-unorm', 'bc2-rgba-unorm-srgb', 'bc3-rgba-unorm',
-    'bc3-rgba-unorm-srgb', 'bc4-r-unorm', 'bc4-r-snorm', 'bc5-rg-unorm', 'bc5-rg-snorm',
-    'bc6h-rgb-ufloat', 'bc6h-rgb-float', 'bc7-rgba-unorm', 'bc7-rgba-unorm-srgb',
-  ]);
-
-  // GpuTextureDimension enum names (runtime/abi/playgta6_abi.h).
-  const TEXTURE_DIMENSION_NAMES = Object.freeze(['1d', '2d', '3d']);
-
-  // Valid GPUTextureViewDimension values per GPUTextureDimension per WebGPU spec.
-  const VALID_VIEW_DIMENSIONS_BY_TEXTURE_DIMENSION = Object.freeze({
-    '1d': new Set(['1d']),
-    '2d': new Set(['2d', '2d-array', 'cube', 'cube-array']),
-    '3d': new Set(['3d']),
-  });
-
-  /**
-   * Check whether a requested `GPUTextureViewDimension` is valid for a
-   * `GPUTexture` of the given `GPUTextureDimension` per WebGPU validation rules:
-   * - `'1d'` texture -> `'1d'` only
-   * - `'2d'` texture -> `'2d'`, `'2d-array'`, `'cube'`, `'cube-array'`
-   * - `'3d'` texture -> `'3d'` only
-   *
-   * When `viewDimension` is `undefined` or `null`, returns `true` (WebGPU picks
-   * the texture's default compatible view dimension).
-   *
-   * @param {string | number | null | undefined} textureDimension
-   * @param {string | null | undefined} viewDimension
-   * @returns {boolean}
-   */
-  function isViewDimensionCompatible(textureDimension, viewDimension) {
-    if (viewDimension === undefined || viewDimension === null) {
-      return true;
+  function getLru() {
+    if (lruMod) {
+      return lruMod;
     }
-    if (typeof viewDimension !== 'string') {
-      return false;
+    const live =
+      (typeof globalThis !== 'undefined' && globalThis.PlayGta6ResourceTableLru) ||
+      (globalScope && globalScope.PlayGta6ResourceTableLru) ||
+      null;
+    if (live) {
+      return live;
     }
-    let texDim;
-    if (typeof textureDimension === 'string') {
-      texDim = textureDimension.toLowerCase();
-    } else if (typeof textureDimension === 'number' && Number.isInteger(textureDimension)) {
-      texDim = TEXTURE_DIMENSION_NAMES[textureDimension];
-    } else {
-      return false;
-    }
-    const allowed = VALID_VIEW_DIMENSIONS_BY_TEXTURE_DIMENSION[texDim];
-    if (!allowed) {
-      return false;
-    }
-    return allowed.has(viewDimension.toLowerCase());
-  }
-
-  // All WebGPU BC1..BC7 4x4 block-compressed texture formats.
-  const BC_TEXTURE_FORMATS = Object.freeze([
-    'bc1-rgba-unorm',
-    'bc1-rgba-unorm-srgb',
-    'bc2-rgba-unorm',
-    'bc2-rgba-unorm-srgb',
-    'bc3-rgba-unorm',
-    'bc3-rgba-unorm-srgb',
-    'bc4-r-unorm',
-    'bc4-r-snorm',
-    'bc5-rg-unorm',
-    'bc5-rg-snorm',
-    'bc6h-rgb-ufloat',
-    'bc6h-rgb-float',
-    'bc7-rgba-unorm',
-    'bc7-rgba-unorm-srgb',
-  ]);
-
-  const BC_FORMAT_SET = new Set(BC_TEXTURE_FORMATS);
-
-  function isBcFormat(format) {
-    return typeof format === 'string' && BC_FORMAT_SET.has(format.toLowerCase());
-  }
-
-  /**
-   * Estimate GPU VRAM footprint in bytes for a WebGPU texture across all mip levels,
-   * array layers / 3D depth slices, and MSAA samples (#1077 live VRAM accounting).
-   */
-  function estimateTextureByteSize(
-    width,
-    height,
-    depthOrArrayLayers = 1,
-    mipLevelCount = 1,
-    format = BC_FALLBACK_FORMAT,
-    dimension = '2d',
-    sampleCount = 1
-  ) {
-    const w0 = Math.max(1, Math.floor(Number(width) || 1));
-    const h0 = dimension === '1d' ? 1 : Math.max(1, Math.floor(Number(height) || 1));
-    const d0 = dimension === '1d' ? 1 : Math.max(1, Math.floor(Number(depthOrArrayLayers) || 1));
-    const mips = Math.max(1, Math.floor(Number(mipLevelCount) || 1));
-    const samples = Math.max(1, Math.floor(Number(sampleCount) || 1));
-    const fmt = typeof format === 'string' ? format.toLowerCase() : BC_FALLBACK_FORMAT;
-
-    let blockDim = 1;
-    let bytesPerBlock = 4;
-    if (fmt.startsWith('bc1-') || fmt.startsWith('bc4-')) {
-      blockDim = 4;
-      bytesPerBlock = 8;
-    } else if (
-      fmt.startsWith('bc2-') ||
-      fmt.startsWith('bc3-') ||
-      fmt.startsWith('bc5-') ||
-      fmt.startsWith('bc6h-') ||
-      fmt.startsWith('bc7-')
-    ) {
-      blockDim = 4;
-      bytesPerBlock = 16;
-    } else if (fmt === 'r8unorm' || fmt === 'r8snorm' || fmt === 'r8uint' || fmt === 'r8sint' || fmt === 'stencil8') {
-      bytesPerBlock = 1;
-    } else if (
-      fmt.startsWith('r16') ||
-      fmt.startsWith('rg8') ||
-      fmt === 'depth16unorm'
-    ) {
-      bytesPerBlock = 2;
-    } else if (
-      fmt.startsWith('rg32') ||
-      fmt.startsWith('rgba16') ||
-      fmt === 'depth32float-stencil8'
-    ) {
-      bytesPerBlock = 8;
-    } else if (fmt.startsWith('rgba32')) {
-      bytesPerBlock = 16;
-    }
-
-    let total = 0;
-    for (let mip = 0; mip < mips; mip += 1) {
-      const mw = Math.max(1, Math.floor(w0 / Math.pow(2, mip)));
-      const mh = dimension === '1d' ? 1 : Math.max(1, Math.floor(h0 / Math.pow(2, mip)));
-      const md = dimension === '3d' ? Math.max(1, Math.floor(d0 / Math.pow(2, mip))) : d0;
-      const bw = Math.ceil(mw / blockDim);
-      const bh = Math.ceil(mh / blockDim);
-      total += bw * bh * md * bytesPerBlock * samples;
-    }
-    return total;
-  }
-
-  /**
-   * Check whether a WebGPU device supports `texture-compression-bc`.
-   * Returns `false` only when `device.features` exists and does not contain
-   * `'texture-compression-bc'`.
-   *
-   * @param {object | null | undefined} device
-   * @returns {boolean}
-   */
-  function deviceSupportsBc(device) {
-    if (!device || !device.features) {
-      return true;
-    }
-    const features = device.features;
-    if (typeof features.has === 'function') {
-      return Boolean(features.has(TEXTURE_COMPRESSION_BC_FEATURE));
-    }
-    if (Array.isArray(features)) {
-      return features.includes(TEXTURE_COMPRESSION_BC_FEATURE);
-    }
-    if (typeof features[Symbol.iterator] === 'function') {
-      for (const item of features) {
-        if (item === TEXTURE_COMPRESSION_BC_FEATURE) {
-          return true;
-        }
-      }
-      return false;
-    }
-    if (typeof features === 'object') {
-      return Boolean(features[TEXTURE_COMPRESSION_BC_FEATURE]);
-    }
-    return false;
-  }
-
-  function resolveTextureFormat(format, useV1Table = false) {
-    if (typeof format === 'string' && format.length > 0 && format !== 'undefined') {
-      return format.toLowerCase();
-    }
-    if (typeof format === 'number' && Number.isInteger(format)) {
-      if (useV1Table) {
-        return V1_TEXTURE_FORMAT_NAMES[format] || BC_FALLBACK_FORMAT;
-      }
-      const name = TEXTURE_FORMAT_NAMES[format];
-      if (format > 0 && name && name !== 'undefined') {
-        return name;
-      }
-    }
-    return BC_FALLBACK_FORMAT;
-  }
-
-  function resolveTextureDimension(dimension) {
-    if (typeof dimension === 'string') {
-      const lower = dimension.toLowerCase();
-      if (lower === '1d' || lower === '2d' || lower === '3d') {
-        return lower;
-      }
-    }
-    if (typeof dimension === 'number' && Number.isInteger(dimension)) {
-      const name = TEXTURE_DIMENSION_NAMES[dimension];
-      if (name) {
-        return name;
-      }
-    }
-    return '2d';
-  }
-
-  /**
-   * Compute maximum valid WebGPU mip level count for texture dimensions.
-   * For 1D/2D/2D-array textures this is `floor(log2(max(width, height))) + 1`;
-   * for 3D textures this is `floor(log2(max(width, height, depth))) + 1`.
-   *
-   * @param {number} width
-   * @param {number} height
-   * @param {number} [depthOrArrayLayers=1]
-   * @param {string} [dimension='2d']
-   * @returns {number}
-   */
-  function computeMaxMipLevels(width, height, depthOrArrayLayers = 1, dimension = '2d') {
-    const w = Math.max(1, Math.floor(Number(width) || 1));
-    const h = dimension === '1d' ? 1 : Math.max(1, Math.floor(Number(height) || 1));
-    const d = Math.max(1, Math.floor(Number(depthOrArrayLayers) || 1));
-    const maxDim = dimension === '3d' ? Math.max(w, h, d) : Math.max(w, h);
-    return Math.floor(Math.log2(maxDim)) + 1;
-  }
-
-  /**
-   * Clamp a requested mip level count into `[1, maxMipLevels]`.
-   *
-   * @param {number | undefined} requestedMipLevels
-   * @param {number} width
-   * @param {number} height
-   * @param {number} [depthOrArrayLayers=1]
-   * @param {string} [dimension='2d']
-   * @returns {{ mipLevelCount: number, maxMipLevels: number, clamped: boolean }}
-   */
-  function clampMipLevelCount(
-    requestedMipLevels,
-    width,
-    height,
-    depthOrArrayLayers = 1,
-    dimension = '2d'
-  ) {
-    const maxMipLevels = computeMaxMipLevels(width, height, depthOrArrayLayers, dimension);
-    if (requestedMipLevels === undefined || requestedMipLevels === null) {
-      return { mipLevelCount: 1, maxMipLevels, clamped: false };
-    }
-    const numeric = Number(requestedMipLevels);
-    if (!Number.isFinite(numeric)) {
-      return { mipLevelCount: 1, maxMipLevels, clamped: true };
-    }
-    const truncated = Math.floor(numeric);
-    const clampedValue = Math.min(maxMipLevels, Math.max(1, truncated));
-    return {
-      mipLevelCount: clampedValue,
-      maxMipLevels,
-      clamped: clampedValue !== numeric,
-    };
-  }
-
-  /**
-   * Clamp a texture `sampleCount` to WebGPU's valid set `{1, 4}`, falling back
-   * to `1` whenever `mipLevelCount > 1` or multisampling is unsupported for the
-   * texture's format/dimension/layers/usage.
-   *
-   * @param {number | undefined} requestedSampleCount
-   * @param {{
-   *   mipLevelCount?: number,
-   *   format?: string,
-   *   dimension?: string,
-   *   depthOrArrayLayers?: number,
-   *   usage?: number,
-   * }} [context]
-   * @returns {{ sampleCount: number, clamped: boolean }}
-   */
-  function clampSampleCount(requestedSampleCount, context = {}) {
-    if (requestedSampleCount === undefined || requestedSampleCount === null) {
-      return { sampleCount: 1, clamped: false };
-    }
-    const numeric = Number(requestedSampleCount);
-    if (!Number.isFinite(numeric)) {
-      return { sampleCount: 1, clamped: true };
-    }
-
-    const mipLevelCount = context.mipLevelCount !== undefined ? context.mipLevelCount : 1;
-    const format = context.format || BC_FALLBACK_FORMAT;
-    const dimension = context.dimension || '2d';
-    const depthOrArrayLayers =
-      context.depthOrArrayLayers !== undefined ? context.depthOrArrayLayers : 1;
-    const usage = context.usage !== undefined ? context.usage >>> 0 : 0;
-
-    const multisampleSupported =
-      mipLevelCount <= 1 &&
-      dimension === '2d' &&
-      depthOrArrayLayers === 1 &&
-      !isBcFormat(format) &&
-      (usage & GPU_TEXTURE_USAGE.STORAGE_BINDING) === 0;
-
-    let resolved;
-    if (numeric <= 1) {
-      resolved = 1;
-    } else if (numeric >= 4 && multisampleSupported) {
-      resolved = 4;
-    } else {
-      // Unsupported MSAA count (e.g. 2x) or texture constraints disallow MSAA.
-      resolved = 1;
-    }
-
-    return {
-      sampleCount: resolved,
-      clamped: resolved !== numeric,
-    };
-  }
-
-  /**
-   * Round a single texture dimension up to a multiple of 4 (minimum 4) for BCn blocks.
-   *
-   * @param {number} dim
-   * @returns {number}
-   */
-  function alignBcDimension(dim) {
-    const n = Math.max(1, Math.floor(Number(dim) || 1));
-    return Math.ceil(n / 4) * 4;
-  }
-
-  /**
-   * Align a WebGPU `createBuffer` byte size to 4 bytes, enforcing a minimum of
-   * 4 bytes (or 16 bytes when `GPUBufferUsage.UNIFORM` is present).
-   * Uses floating-point ceiling rather than 32-bit bitwise ops so sizes > 2 GiB
-   * never overflow.
-   *
-   * @param {number | bigint} requestedSize
-   * @param {number} [usage=0]
-   * @returns {{ requestedSize: number, alignedSize: number, padded: boolean, isUniform: boolean }}
-   */
-  function alignBufferSize(requestedSize, usage = 0) {
-    const numeric = typeof requestedSize === 'bigint' ? Number(requestedSize) : Number(requestedSize);
-    const rawSize = Number.isFinite(numeric) && numeric > 0 ? Math.floor(numeric) : 0;
-    const usageFlags = Number(usage) >>> 0;
-    const isUniform = (usageFlags & GPU_BUFFER_USAGE.UNIFORM) !== 0;
-    const minSize = isUniform ? UNIFORM_BUFFER_MIN_BYTES : BUFFER_ALIGNMENT_BYTES;
-    const aligned4 = rawSize <= 0 ? BUFFER_ALIGNMENT_BYTES : Math.ceil(rawSize / 4) * 4;
-    const alignedSize = Math.max(minSize, aligned4);
-    return {
-      requestedSize: rawSize,
-      alignedSize,
-      padded: alignedSize !== rawSize,
-      isUniform,
-    };
-  }
-
-  /**
-   * Normalize and 4-byte-align a `queue.writeBuffer` payload so odd-length
-   * CBV/VB uploads never fail WebGPU validation.
-   *
-   * @param {ArrayBufferView | ArrayBuffer | SharedArrayBuffer} data
-   * @param {number} [dataOffset]
-   * @param {number} [size]
-   * @returns {{ bytes: Uint8Array, originalByteLength: number, alignedByteLength: number, padded: boolean }}
-   */
-  function padBufferUploadData(data, dataOffset, size) {
-    let byteView;
-    if (data instanceof Uint8Array) {
-      const start = dataOffset !== undefined ? Math.max(0, Math.floor(dataOffset)) : 0;
-      const maxLen = Math.max(0, data.byteLength - start);
-      const len = size !== undefined ? Math.min(maxLen, Math.max(0, Math.floor(size))) : maxLen;
-      byteView = data.subarray(start, start + len);
-    } else if (ArrayBuffer.isView(data)) {
-      const elemSize = data.BYTES_PER_ELEMENT || 1;
-      const startBytes =
-        dataOffset !== undefined ? Math.max(0, Math.floor(dataOffset) * elemSize) : 0;
-      const maxBytes = Math.max(0, data.byteLength - startBytes);
-      const lenBytes =
-        size !== undefined
-          ? Math.min(maxBytes, Math.max(0, Math.floor(size) * elemSize))
-          : maxBytes;
-      byteView = new Uint8Array(data.buffer, data.byteOffset + startBytes, lenBytes);
-    } else if (
-      data instanceof ArrayBuffer ||
-      (typeof SharedArrayBuffer !== 'undefined' && data instanceof SharedArrayBuffer)
-    ) {
-      const startBytes = dataOffset !== undefined ? Math.max(0, Math.floor(dataOffset)) : 0;
-      const maxBytes = Math.max(0, data.byteLength - startBytes);
-      const lenBytes =
-        size !== undefined ? Math.min(maxBytes, Math.max(0, Math.floor(size))) : maxBytes;
-      byteView = new Uint8Array(data, startBytes, lenBytes);
-    } else {
-      throw new TypeError('writeBuffer data must be an ArrayBufferView or ArrayBuffer');
-    }
-
-    const originalByteLength = byteView.byteLength;
-    if (originalByteLength === 0) {
-      return {
-        bytes: new Uint8Array(0),
-        originalByteLength: 0,
-        alignedByteLength: 0,
-        padded: false,
-      };
-    }
-
-    const remainder = originalByteLength % BUFFER_ALIGNMENT_BYTES;
-    if (remainder !== 0) {
-      const alignedByteLength = originalByteLength + (BUFFER_ALIGNMENT_BYTES - remainder);
-      const paddedCopy = new Uint8Array(alignedByteLength);
-      paddedCopy.set(byteView, 0);
-      return {
-        bytes: paddedCopy,
-        originalByteLength,
-        alignedByteLength,
-        padded: true,
-      };
-    }
-
-    const isShared =
-      typeof SharedArrayBuffer !== 'undefined' && byteView.buffer instanceof SharedArrayBuffer;
-    if (isShared) {
-      const copy = new Uint8Array(originalByteLength);
-      copy.set(byteView, 0);
-      return {
-        bytes: copy,
-        originalByteLength,
-        alignedByteLength: originalByteLength,
-        padded: false,
-      };
-    }
-
-    return {
-      bytes: byteView,
-      originalByteLength,
-      alignedByteLength: originalByteLength,
-      padded: false,
-    };
-  }
-
-  /**
-   * Decode a binary ABI v2 `CreateTexture2` payload (opcode 35, 40 bytes,
-   * `GpuCreateTexture2Payload` in `runtime/abi/playgta6_abi.h`).
-   *
-   * Preserves raw `mipLevelCount` and `sampleCount` so `sanitizeTextureDescriptor`
-   * can clamp them accurately and update telemetry counters.
-   *
-   * @param {DataView} view
-   * @param {number} [offset=0]
-   * @param {number} [payloadBytes]
-   * @returns {{ id: number, descriptor?: object, error?: string }}
-   */
-  function decodeCreateTexture2(view, offset = 0, payloadBytes) {
-    if (!(view instanceof DataView)) {
-      throw new TypeError('decodeCreateTexture2 expects a DataView');
-    }
-    const available =
-      payloadBytes !== undefined ? payloadBytes : view.byteLength - offset;
-    if (available < CREATE_TEXTURE2_PAYLOAD_BYTES || offset + CREATE_TEXTURE2_PAYLOAD_BYTES > view.byteLength) {
-      return {
-        id: 0,
-        error: `CreateTexture2: payload ${available} < ${CREATE_TEXTURE2_PAYLOAD_BYTES} bytes`,
-      };
-    }
-
-    const id = view.getUint32(offset, true);
-    const width = view.getUint32(offset + 4, true);
-    const height = view.getUint32(offset + 8, true);
-    const depthOrArrayLayers = Math.max(1, view.getUint32(offset + 12, true));
-    const mipLevelCount = view.getUint32(offset + 16, true);
-    const sampleCount = view.getUint32(offset + 20, true);
-    const usage = view.getUint32(offset + 24, true);
-    const dimensionCode = view.getUint8(offset + 28);
-    const formatCode = view.getUint8(offset + 29);
-    const viewFormatCount = view.getUint8(offset + 30);
-
-    const format = TEXTURE_FORMAT_NAMES[formatCode];
-    if (formatCode === 0 || format === undefined) {
-      return {
-        id,
-        error: `CreateTexture2 ${id}: invalid texture format code ${formatCode}`,
-      };
-    }
-
-    const dimension = TEXTURE_DIMENSION_NAMES[dimensionCode];
-    if (dimension === undefined) {
-      return {
-        id,
-        error: `CreateTexture2 ${id}: invalid dimension ${dimensionCode}`,
-      };
-    }
-
-    if (viewFormatCount > MAX_TEXTURE_VIEW_FORMATS) {
-      return {
-        id,
-        error: `CreateTexture2 ${id}: view_format_count ${viewFormatCount} > ${MAX_TEXTURE_VIEW_FORMATS}`,
-      };
-    }
-
-    const viewFormats = [];
-    for (let i = 0; i < viewFormatCount; i += 1) {
-      const code = view.getUint8(offset + 32 + i);
-      const name = TEXTURE_FORMAT_NAMES[code];
-      if (code === 0 || name === undefined) {
-        return {
-          id,
-          error: `CreateTexture2 ${id}: invalid view format code ${code}`,
-        };
-      }
-      viewFormats.push(name);
-    }
-
-    const descriptor = {
-      size: { width, height, depthOrArrayLayers },
-      mipLevelCount,
-      sampleCount,
-      dimension,
-      format,
-      usage,
-    };
-    if (viewFormats.length > 0) {
-      descriptor.viewFormats = viewFormats;
-    }
-
-    return { id, descriptor };
-  }
-
-  function extractTextureSize(descriptor, dimension) {
-    let rawWidth = 1;
-    let rawHeight = 1;
-    let rawDepth = 1;
-
-    if (descriptor.size !== undefined && descriptor.size !== null) {
-      if (Array.isArray(descriptor.size)) {
-        rawWidth = descriptor.size[0] !== undefined ? descriptor.size[0] : 1;
-        rawHeight = descriptor.size[1] !== undefined ? descriptor.size[1] : 1;
-        rawDepth = descriptor.size[2] !== undefined ? descriptor.size[2] : 1;
-      } else if (typeof descriptor.size === 'object') {
-        rawWidth = descriptor.size.width !== undefined ? descriptor.size.width : 1;
-        rawHeight = descriptor.size.height !== undefined ? descriptor.size.height : 1;
-        rawDepth =
-          descriptor.size.depthOrArrayLayers !== undefined
-            ? descriptor.size.depthOrArrayLayers
-            : descriptor.size.depth !== undefined
-              ? descriptor.size.depth
-              : 1;
-      }
-    } else {
-      rawWidth = descriptor.width !== undefined ? descriptor.width : 1;
-      rawHeight = descriptor.height !== undefined ? descriptor.height : 1;
-      rawDepth =
-        descriptor.depthOrArrayLayers !== undefined
-          ? descriptor.depthOrArrayLayers
-          : descriptor.depth !== undefined
-            ? descriptor.depth
-            : descriptor.arrayLayers !== undefined
-              ? descriptor.arrayLayers
-              : 1;
-    }
-
-    const width = Math.max(1, Math.floor(Number(rawWidth) || 1));
-    const height = dimension === '1d' ? 1 : Math.max(1, Math.floor(Number(rawHeight) || 1));
-    const depthOrArrayLayers =
-      dimension === '1d' ? 1 : Math.max(1, Math.floor(Number(rawDepth) || 1));
-
-    return { width, height, depthOrArrayLayers };
-  }
-
-  /**
-   * Sanitize a WebGPU texture descriptor (including `CreateTexture2` metadata):
-   * - Falls back `BC1..BC7` formats to `'rgba8unorm'` when `device.features`
-   *   exists and lacks `'texture-compression-bc'`.
-   * - Aligns `BC1..BC7` width/height up to multiples of 4 when BC is supported.
-   * - Clamps `mipLevelCount` into `[1, floor(log2(max(width, height))) + 1]`
-   *   (or including `depth` for `'3d'`).
-   * - Clamps `sampleCount` to `{1, 4}` (falling back to `1` if `mipLevelCount > 1`
-   *   or multisampling is unsupported).
-   * - Normalizes `viewFormats` (remapping BC view formats on BC fallback).
-   *
-   * @param {object} rawDescriptor
-   * @param {object | null | undefined} [device]
-   * @param {{ useV1FormatTable?: boolean, promote1DTo2D?: boolean }} [options]
-   * @returns {{
-   *   descriptor: object,
-   *   originalFormat: string,
-   *   effectiveFormat: string,
-   *   bcFormatFallback: boolean,
-   *   bcDimensionAligned: boolean,
-   *   mipClamped: boolean,
-   *   sampleClamped: boolean,
-   *   promoted1DTo2D: boolean,
-   * }}
-   */
-  function sanitizeTextureDescriptor(rawDescriptor, device, options = {}) {
-    if (!rawDescriptor || typeof rawDescriptor !== 'object') {
-      throw new TypeError('sanitizeTextureDescriptor expects a descriptor object');
-    }
-
-    const rawDimension = resolveTextureDimension(rawDescriptor.dimension);
-    const promoted1DTo2D = rawDimension === '1d' && Boolean(options && options.promote1DTo2D);
-    const dimension = promoted1DTo2D ? '2d' : rawDimension;
-    const originalFormat = resolveTextureFormat(
-      rawDescriptor.format,
-      Boolean(options && options.useV1FormatTable)
+    throw new Error(
+      'PlayGta6ResourceTableLru is unavailable; load ./resource_table_lru.js before ./resource_table.js'
     );
-    const usage =
-      rawDescriptor.usage !== undefined
-        ? Number(rawDescriptor.usage) >>> 0
-        : rawDescriptor.usageFlags !== undefined
-          ? Number(rawDescriptor.usageFlags) >>> 0
-          : GPU_TEXTURE_USAGE.TEXTURE_BINDING | GPU_TEXTURE_USAGE.COPY_DST;
-
-    let { width, height, depthOrArrayLayers } = extractTextureSize(rawDescriptor, rawDimension);
-
-    let effectiveFormat = originalFormat;
-    let bcFormatFallback = false;
-    let bcDimensionAligned = false;
-
-    if (isBcFormat(originalFormat)) {
-      if (!deviceSupportsBc(device)) {
-        effectiveFormat = BC_FALLBACK_FORMAT;
-        bcFormatFallback = true;
-      } else {
-        const alignedWidth = alignBcDimension(width);
-        const alignedHeight = dimension === '1d' ? height : alignBcDimension(height);
-        if (alignedWidth !== width || alignedHeight !== height) {
-          width = alignedWidth;
-          height = alignedHeight;
-          bcDimensionAligned = true;
-        }
-      }
-    }
-
-    const requestedMipLevels =
-      rawDescriptor.mipLevelCount !== undefined
-        ? rawDescriptor.mipLevelCount
-        : rawDescriptor.mipLevels;
-    const mipResult = clampMipLevelCount(
-      requestedMipLevels,
-      width,
-      height,
-      depthOrArrayLayers,
-      dimension
-    );
-
-    const requestedSampleCount =
-      rawDescriptor.sampleCount !== undefined
-        ? rawDescriptor.sampleCount
-        : rawDescriptor.samples;
-    const sampleResult = clampSampleCount(requestedSampleCount, {
-      mipLevelCount: mipResult.mipLevelCount,
-      format: effectiveFormat,
-      dimension,
-      depthOrArrayLayers,
-      usage,
-    });
-
-    const sanitizedDesc = {
-      size: { width, height, depthOrArrayLayers },
-      mipLevelCount: mipResult.mipLevelCount,
-      sampleCount: sampleResult.sampleCount,
-      dimension,
-      format: effectiveFormat,
-      usage,
-    };
-
-    if (typeof rawDescriptor.label === 'string' && rawDescriptor.label.length > 0) {
-      sanitizedDesc.label = rawDescriptor.label;
-    }
-
-    if (Array.isArray(rawDescriptor.viewFormats) && rawDescriptor.viewFormats.length > 0) {
-      const normalizedViews = [];
-      const seen = new Set();
-      for (let i = 0; i < rawDescriptor.viewFormats.length; i += 1) {
-        const rawVf = rawDescriptor.viewFormats[i];
-        let vf =
-          typeof rawVf === 'string'
-            ? rawVf.toLowerCase()
-            : typeof rawVf === 'number' && rawVf > 0
-              ? TEXTURE_FORMAT_NAMES[rawVf]
-              : undefined;
-        if (!vf || vf === 'undefined') {
-          continue;
-        }
-        if (bcFormatFallback && isBcFormat(vf)) {
-          vf = vf.endsWith('-srgb') ? BC_FALLBACK_SRGB_FORMAT : BC_FALLBACK_FORMAT;
-        }
-        if (!seen.has(vf)) {
-          seen.add(vf);
-          normalizedViews.push(vf);
-        }
-      }
-      if (normalizedViews.length > 0) {
-        sanitizedDesc.viewFormats = normalizedViews;
-      }
-    }
-
-    return {
-      descriptor: sanitizedDesc,
-      originalFormat,
-      effectiveFormat,
-      bcFormatFallback,
-      bcDimensionAligned,
-      mipClamped: mipResult.clamped,
-      sampleClamped: sampleResult.clamped,
-      promoted1DTo2D,
-    };
   }
+
+  // Re-exported constants from resource_table_codec.js (strict === identity).
+  const CREATE_TEXTURE2_OPCODE = codecMod ? codecMod.CREATE_TEXTURE2_OPCODE : 35;
+  const CREATE_TEXTURE2_PAYLOAD_BYTES = codecMod ? codecMod.CREATE_TEXTURE2_PAYLOAD_BYTES : 40;
+  const MAX_TEXTURE_VIEW_FORMATS = codecMod ? codecMod.MAX_TEXTURE_VIEW_FORMATS : 8;
+  const TEXTURE_COMPRESSION_BC_FEATURE = codecMod
+    ? codecMod.TEXTURE_COMPRESSION_BC_FEATURE
+    : 'texture-compression-bc';
+  const BC_FALLBACK_FORMAT = codecMod ? codecMod.BC_FALLBACK_FORMAT : 'rgba8unorm';
+  const BUFFER_ALIGNMENT_BYTES = codecMod ? codecMod.BUFFER_ALIGNMENT_BYTES : 4;
+  const UNIFORM_BUFFER_MIN_BYTES = codecMod ? codecMod.UNIFORM_BUFFER_MIN_BYTES : 16;
+  const DEFAULT_MAX_WRITE_CHUNK_BYTES = codecMod
+    ? codecMod.DEFAULT_MAX_WRITE_CHUNK_BYTES
+    : 4 * 1024 * 1024;
+  const MODERATE_PRESSURE_MAX_WRITE_CHUNK_BYTES = 2 * 1024 * 1024;
+  const LOW_RAM_MAX_WRITE_CHUNK_BYTES = 1 * 1024 * 1024;
+  const DEFAULT_FAST_SLOT_CAPACITY = codecMod ? codecMod.DEFAULT_FAST_SLOT_CAPACITY : 1024;
+
+  function resolveTableMemoryProfile(profile) {
+    if (typeof profile !== 'string' || profile.trim().length === 0) {
+      return 'default';
+    }
+    const key = profile.trim().toLowerCase();
+    if (key === 'low-ram' || key === 'low' || key === '16gb') {
+      return key;
+    }
+    if (key === 'balanced' || key === 'high' || key === 'default') {
+      return key;
+    }
+    return 'default';
+  }
+
+  function isLowRamProfile(profileName) {
+    return profileName === 'low-ram' || profileName === 'low' || profileName === '16gb';
+  }
+
+  function alignWriteChunkBytesDown(bytes) {
+    const floored = Math.floor(bytes);
+    const aligned = floored - (floored % BUFFER_ALIGNMENT_BYTES);
+    return aligned >= BUFFER_ALIGNMENT_BYTES ? aligned : BUFFER_ALIGNMENT_BYTES;
+  }
+  const DEFAULT_MAX_BIND_GROUPS = codecMod ? codecMod.DEFAULT_MAX_BIND_GROUPS : 4096;
+  const DEFAULT_FAST_BIND_GROUP_BUCKETS = codecMod
+    ? codecMod.DEFAULT_FAST_BIND_GROUP_BUCKETS
+    : 512;
+
+  const GPU_BUFFER_USAGE = codecMod ? codecMod.GPU_BUFFER_USAGE : Object.freeze({});
+  const GPU_TEXTURE_USAGE = codecMod ? codecMod.GPU_TEXTURE_USAGE : Object.freeze({});
+  const V1_TEXTURE_FORMAT_NAMES = codecMod ? codecMod.V1_TEXTURE_FORMAT_NAMES : Object.freeze([]);
+  const TEXTURE_FORMAT_NAMES = codecMod ? codecMod.TEXTURE_FORMAT_NAMES : Object.freeze([]);
+  const TEXTURE_DIMENSION_NAMES = codecMod
+    ? codecMod.TEXTURE_DIMENSION_NAMES
+    : Object.freeze(['1d', '2d', '3d']);
+  const BC_TEXTURE_FORMATS = codecMod ? codecMod.BC_TEXTURE_FORMATS : Object.freeze([]);
+  const EMPTY_VIEW_FORMATS = codecMod ? codecMod.EMPTY_VIEW_FORMATS : Object.freeze([]);
+
+  // Re-exported codec functions (strict === identity when sibling module is loaded).
+  const isBcFormat = bindExtractedFn(codecMod, 'PlayGta6ResourceTableCodec', 'isBcFormat');
+  const estimateTextureByteSize = bindExtractedFn(
+    codecMod,
+    'PlayGta6ResourceTableCodec',
+    'estimateTextureByteSize'
+  );
+  const isViewDimensionCompatible = bindExtractedFn(
+    codecMod,
+    'PlayGta6ResourceTableCodec',
+    'isViewDimensionCompatible'
+  );
+  const deviceSupportsBc = bindExtractedFn(
+    codecMod,
+    'PlayGta6ResourceTableCodec',
+    'deviceSupportsBc'
+  );
+  const computeMaxMipLevels = bindExtractedFn(
+    codecMod,
+    'PlayGta6ResourceTableCodec',
+    'computeMaxMipLevels'
+  );
+  const clampMipLevelCount = bindExtractedFn(
+    codecMod,
+    'PlayGta6ResourceTableCodec',
+    'clampMipLevelCount'
+  );
+  const clampSampleCount = bindExtractedFn(
+    codecMod,
+    'PlayGta6ResourceTableCodec',
+    'clampSampleCount'
+  );
+  const alignBcDimension = bindExtractedFn(
+    codecMod,
+    'PlayGta6ResourceTableCodec',
+    'alignBcDimension'
+  );
+  const alignBufferSize = bindExtractedFn(
+    codecMod,
+    'PlayGta6ResourceTableCodec',
+    'alignBufferSize'
+  );
+  const padBufferUploadData = bindExtractedFn(
+    codecMod,
+    'PlayGta6ResourceTableCodec',
+    'padBufferUploadData'
+  );
+  const decodeCreateTexture2 = bindExtractedFn(
+    codecMod,
+    'PlayGta6ResourceTableCodec',
+    'decodeCreateTexture2'
+  );
+  const sanitizeTextureDescriptor = bindExtractedFn(
+    codecMod,
+    'PlayGta6ResourceTableCodec',
+    'sanitizeTextureDescriptor'
+  );
+  const computeBindGroupHashFast = bindExtractedFn(
+    codecMod,
+    'PlayGta6ResourceTableCodec',
+    'computeBindGroupHashFast'
+  );
+  const canonicalizeTextureViewDescriptorKey = bindExtractedFn(
+    codecMod,
+    'PlayGta6ResourceTableCodec',
+    'canonicalizeTextureViewDescriptorKey'
+  );
+  const canonicalizeSlotDescriptorKey = bindExtractedFn(
+    codecMod,
+    'PlayGta6ResourceTableCodec',
+    'canonicalizeSlotDescriptorKey'
+  );
+
+  // Internal codec helpers.
+  const isValidSlotIndex = bindExtractedFn(
+    codecMod,
+    'PlayGta6ResourceTableCodec',
+    'isValidSlotIndex'
+  );
+  const normalizeBufferUploadView = bindExtractedFn(
+    codecMod,
+    'PlayGta6ResourceTableCodec',
+    'normalizeBufferUploadView'
+  );
+  const normalizeBufferCreateArgs = bindExtractedFn(
+    codecMod,
+    'PlayGta6ResourceTableCodec',
+    'normalizeBufferCreateArgs'
+  );
+  const normalizeExternalTextureMeta = bindExtractedFn(
+    codecMod,
+    'PlayGta6ResourceTableCodec',
+    'normalizeExternalTextureMeta'
+  );
+  const resolveActualTextureDimension = bindExtractedFn(
+    codecMod,
+    'PlayGta6ResourceTableCodec',
+    'resolveActualTextureDimension'
+  );
+  const sanitizeViewDescriptorForTextureInto = bindExtractedFn(
+    codecMod,
+    'PlayGta6ResourceTableCodec',
+    'sanitizeViewDescriptorForTextureInto'
+  );
+  const parseSlotDescriptorInto = bindExtractedFn(
+    codecMod,
+    'PlayGta6ResourceTableCodec',
+    'parseSlotDescriptorInto'
+  );
+  const buildSlotSnapshot = bindExtractedFn(
+    codecMod,
+    'PlayGta6ResourceTableCodec',
+    'buildSlotSnapshot'
+  );
+  const buildCustomSlotViewDescriptor = bindExtractedFn(
+    codecMod,
+    'PlayGta6ResourceTableCodec',
+    'buildCustomSlotViewDescriptor'
+  );
+  const normalizeGenerationBucket = bindExtractedFn(
+    codecMod,
+    'PlayGta6ResourceTableCodec',
+    'normalizeGenerationBucket'
+  );
+  const normalizeGenerationBucketFast = bindExtractedFn(
+    codecMod,
+    'PlayGta6ResourceTableCodec',
+    'normalizeGenerationBucketFast'
+  );
 
   /**
    * Hardened WebGPU resource table managing buffers, textures (v1 & ABI v2
@@ -1107,52 +295,6 @@
       this.device = device;
       this.resourceRegistry = options.resourceRegistry || options.registry || null;
       this._onWarning = typeof options.onWarning === 'function' ? options.onWarning : null;
-
-      // Mid-frame deferred destruction state (W340 / #1459) & W352 destroy/chunk telemetry.
-      // Defaults to false so synchronous destroys outside a frame stay 100% backwards compatible.
-      this._deferDestroys = Boolean(options.deferDestroys);
-      this._inFrame = false;
-      this._suppressDeferDestroys = false;
-      /** @type {Array<object>} */
-      this._deferredDestroys = [];
-      /** @type {Array<string>} */
-      this._deferredDestroyKinds = [];
-      /** @type {Set<object>} */
-      this._deferredDestroySet = new Set();
-      /** @type {WeakMap<object, number> | null} */
-      this._deferredResourceBytes = typeof WeakMap === 'function' ? new WeakMap() : null;
-      /** @type {Set<{ items: Array<object>, kinds: Array<string> }>} */
-      this._inFlightDeferredBatches = new Set();
-      this._deferredDestroyCount = 0;
-      this._pendingDeferredDestroyBytes = 0;
-      this._destroyedObjects = typeof WeakSet === 'function' ? new WeakSet() : null;
-      this._destroyedBuffers = 0;
-      this._destroyedTextures = 0;
-
-      // W371 (#1077): Live & peak GPU buffer/texture byte accounting.
-      this._liveBufferBytes = 0;
-      this._peakBufferBytes = 0;
-      this._liveTextureBytes = 0;
-      this._peakTextureBytes = 0;
-
-      // W352: Bounded chunk size for queue.writeBuffer to prevent Dawn upload ring spikes.
-      const rawMaxWriteChunk =
-        options.maxWriteChunkBytes !== undefined
-          ? options.maxWriteChunkBytes
-          : DEFAULT_MAX_WRITE_CHUNK_BYTES;
-      if (!Number.isInteger(rawMaxWriteChunk) || rawMaxWriteChunk < BUFFER_ALIGNMENT_BYTES) {
-        throw new RangeError(
-          `ResourceTable maxWriteChunkBytes must be an integer >= ${BUFFER_ALIGNMENT_BYTES}, got ${rawMaxWriteChunk}`
-        );
-      }
-      this._maxWriteChunkBytes = Math.ceil(rawMaxWriteChunk / BUFFER_ALIGNMENT_BYTES) * BUFFER_ALIGNMENT_BYTES;
-      this._writeScratch = null;
-      this._chunkedWrites = 0;
-
-      // Optional 1D -> 2D (width x 1) promotion and view dimension guard telemetry (W340 / #1459).
-      this._promote1DTo2D = Boolean(options.promote1DTo2D);
-      this._promoted1DTo2DCount = 0;
-      this._viewDimensionGuardCount = 0;
 
       /** @type {Map<number, object>} */
       this.buffers = new Map();
@@ -1194,362 +336,138 @@
       this._totalInserts = 0;
       this._totalDeletes = 0;
 
-      // Fast descriptor slot cache & monotonic versioned bind-group invalidation (W207).
-      const fastSlotCapacity =
-        options.fastSlotCapacity !== undefined
-          ? options.fastSlotCapacity
-          : DEFAULT_FAST_SLOT_CAPACITY;
-      if (!Number.isInteger(fastSlotCapacity) || fastSlotCapacity < 0) {
+      // Profile-aware bounded writeBuffer chunking & opt-in lazy buffer materialization (#2392).
+      const memoryProfile = resolveTableMemoryProfile(options.memoryProfile);
+      const explicitChunk =
+        options.maxWriteBufferChunkBytes !== undefined
+          ? options.maxWriteBufferChunkBytes
+          : options.maxWriteChunkBytes;
+      let resolvedChunkCap;
+      if (explicitChunk !== undefined) {
+        if (!Number.isInteger(explicitChunk) || explicitChunk < BUFFER_ALIGNMENT_BYTES) {
+          throw new RangeError(
+            `ResourceTable maxWriteBufferChunkBytes must be an integer >= ${BUFFER_ALIGNMENT_BYTES}, got ${explicitChunk}`
+          );
+        }
+        resolvedChunkCap = alignWriteChunkBytesDown(explicitChunk);
+      } else {
+        resolvedChunkCap = isLowRamProfile(memoryProfile)
+          ? LOW_RAM_MAX_WRITE_CHUNK_BYTES
+          : DEFAULT_MAX_WRITE_CHUNK_BYTES;
+      }
+
+      const rawMaxEager =
+        options.maxEagerBufferBytes !== undefined ? options.maxEagerBufferBytes : 0;
+      if (
+        typeof rawMaxEager !== 'number' ||
+        !Number.isFinite(rawMaxEager) ||
+        !Number.isInteger(rawMaxEager) ||
+        rawMaxEager < 0
+      ) {
         throw new RangeError(
-          `ResourceTable fastSlotCapacity must be a non-negative integer, got ${fastSlotCapacity}`
+          `ResourceTable maxEagerBufferBytes must be a non-negative integer, got ${rawMaxEager}`
         );
       }
-      this._fastSlotCapacity = fastSlotCapacity;
-      /** @type {Array<object | undefined>} */
-      this._fastSlots = [];
+
+      const lruInitOpts =
+        explicitChunk !== undefined || isLowRamProfile(memoryProfile)
+          ? { ...options, maxWriteChunkBytes: resolvedChunkCap }
+          : options;
+      getLru().initLruAndLifecycleState(this, lruInitOpts);
+
+      this._memoryProfile = memoryProfile;
+      this._pressureLevel = 'normal';
+      this._baseMaxWriteChunkBytes = this._maxWriteChunkBytes;
+      this._writeChunkCalls = 0;
+      this._peakWriteBufferCallBytes = 0;
+
+      // Opt-in lazy GPUBuffer materialization when maxEagerBufferBytes > 0 (default 0 = eager).
+      this._maxEagerBufferBytes = rawMaxEager;
       /** @type {Map<number, object>} */
-      this._overflowSlots = new Map();
-      this._activeSlots = 0;
-      this._tableVersion = 0;
-      this._slotWrites = 0;
-      this._elidedNoOpWrites = 0;
-      this._slotLookups = 0;
-
-      // Per-resource monotonic version tracking & reverse slot index for O(1) invalidation.
-      this._nextResourceVersion = 1;
-      this._resourceVersions = {
-        buffer: new Map(),
-        texture: new Map(),
-        sampler: new Map(),
-        shaderModule: new Map(),
-      };
-      this._resourceSlotRefs = {
-        buffer: new Map(),
-        texture: new Map(),
-        sampler: new Map(),
-        shaderModule: new Map(),
-        generic: new Map(),
-      };
-
-      // Bounded LRU GPUBindGroup cache with generation-stamped stale eviction (W267).
-      const maxBindGroups =
-        options.maxBindGroups !== undefined
-          ? options.maxBindGroups
-          : DEFAULT_MAX_BIND_GROUPS;
-      if (!Number.isInteger(maxBindGroups) || maxBindGroups < 0) {
-        throw new RangeError(
-          `ResourceTable maxBindGroups must be a non-negative integer, got ${maxBindGroups}`
-        );
-      }
-      this._maxBindGroups = maxBindGroups;
-      /** @type {Map<string, object>} */
-      this._bindGroupCache = new Map();
-      /** @type {Map<string, Set<string>>} */
-      this._bindGroupResourceRefs = new Map();
-      this._bindGroupHits = 0;
-      this._bindGroupMisses = 0;
-      this._staleBindGroupEvictions = 0;
-      this._lruBindGroupEvictions = 0;
-
-      // Zero-alloc numeric 64-bit fast-cache & scratch probe arrays for GPUBindGroup lookups (W320).
-      const requestedFastBgBuckets =
-        options.fastBindGroupBuckets !== undefined
-          ? options.fastBindGroupBuckets
-          : DEFAULT_FAST_BIND_GROUP_BUCKETS;
-      if (!Number.isInteger(requestedFastBgBuckets) || requestedFastBgBuckets < 0) {
-        throw new RangeError(
-          `ResourceTable fastBindGroupBuckets must be a non-negative integer, got ${requestedFastBgBuckets}`
-        );
-      }
-      this._fastBgBucketCount =
-        requestedFastBgBuckets > 0 && maxBindGroups > 0
-          ? nextPowerOfTwo(requestedFastBgBuckets)
-          : 0;
-      this._fastBgMask = this._fastBgBucketCount > 0 ? this._fastBgBucketCount - 1 : 0;
-      /** @type {Array<object | null> | null} */
-      this._fastBgSlots =
-        this._fastBgBucketCount > 0 ? new Array(this._fastBgBucketCount).fill(null) : null;
-      this._fastBgReplaceCursor = 0;
-      this._bindGroupHashFn =
-        typeof options.bindGroupHashFn === 'function' ? options.bindGroupHashFn : null;
-      this._probeMaxEntries = MAX_FAST_BIND_GROUP_ENTRIES;
-      this._probeBindings = new Uint32Array(MAX_FAST_BIND_GROUP_ENTRIES);
-      this._probeKinds = new Uint8Array(MAX_FAST_BIND_GROUP_ENTRIES);
-      this._probeHandles = new Uint32Array(MAX_FAST_BIND_GROUP_ENTRIES);
-      this._probeGenerations = new Uint32Array(MAX_FAST_BIND_GROUP_ENTRIES);
-      this._probeOffsets = new Float64Array(MAX_FAST_BIND_GROUP_ENTRIES);
-      this._probeSizes = new Float64Array(MAX_FAST_BIND_GROUP_ENTRIES);
-      this._probeHashPair = new Uint32Array(2);
-      this._probeEpoch = 0;
-      this._zeroAllocKeyProbes = 0;
-      this._zeroAllocKeyHits = 0;
-      this._hashCollisions = 0;
-
-      // Monotonic per-resource generation stamps across create/overwrite/destroy (W267).
-      this._nextResourceGeneration = 1;
-      this._resourceGenerations = {
-        buffer: new Map(),
-        texture: new Map(),
-        textureView: new Map(),
-        sampler: new Map(),
-        shaderModule: new Map(),
-      };
-      this._liveResourceGenerations = {
-        buffer: new Map(),
-        texture: new Map(),
-        textureView: new Map(),
-        sampler: new Map(),
-        shaderModule: new Map(),
-      };
-      /** @type {Map<number, number>} */
-      this._textureViewParents = new Map();
-      /** @type {Map<number, Set<number>>} */
-      this._textureChildViews = new Map();
-      this._objectOrigin = typeof WeakMap === 'function' ? new WeakMap() : null;
-      this._layoutIds = typeof WeakMap === 'function' ? new WeakMap() : null;
-      this._primitiveLayoutIds = new Map();
-      this._externalObjectIds = typeof WeakMap === 'function' ? new WeakMap() : null;
-      this._nextLayoutId = 1;
-      this._nextExternalObjectId = 1;
+      this._deferredBuffers = new Map();
+      this._deferredBufferBytes = 0;
+      this._lazyBuffersCreated = 0;
+      this._lazyBuffersMaterialized = 0;
+      this._lazyBuffersDestroyedUnmaterialized = 0;
+      this._deferredBufferBytesSaved = 0;
     }
 
+    // -------------------------------------------------------------------------
+    // Monotonic version, generation tracking & view-parent lineage (delegated)
+    // -------------------------------------------------------------------------
+
     _getResourceVersionBucket(kind) {
-      if (kind === 'buffer') return 'buffer';
-      if (kind === 'texture' || kind === 'textureView') return 'texture';
-      if (kind === 'sampler') return 'sampler';
-      if (kind === 'shaderModule') return 'shaderModule';
-      return null;
+      return getLru().getResourceVersionBucket(kind);
     }
 
     _getResourceVersion(kind, handle) {
-      if (handle === null || handle === undefined) {
-        return 0;
-      }
-      const bucket = this._getResourceVersionBucket(kind);
-      if (bucket !== null) {
-        return this._resourceVersions[bucket].get(handle) || 0;
-      }
-      return (
-        this._resourceVersions.buffer.get(handle) ||
-        this._resourceVersions.texture.get(handle) ||
-        this._resourceVersions.sampler.get(handle) ||
-        this._resourceVersions.shaderModule.get(handle) ||
-        0
-      );
+      return getLru().getResourceVersionOnTable(this, kind, handle);
     }
 
     _bumpResourceVersion(bucket, id) {
-      const ver = this._nextResourceVersion;
-      this._nextResourceVersion += 1;
-      this._resourceVersions[bucket].set(id, ver);
-      return ver;
+      return getLru().bumpResourceVersionOnTable(this, bucket, id);
     }
 
     _addSlotResourceRef(kind, handle, slotIndex) {
-      if (handle === null || handle === undefined) {
-        return;
-      }
-      const bucket = this._getResourceVersionBucket(kind) || 'generic';
-      const refMap = this._resourceSlotRefs[bucket];
-      let slotSet = refMap.get(handle);
-      if (slotSet === undefined) {
-        slotSet = new Set();
-        refMap.set(handle, slotSet);
-      }
-      slotSet.add(slotIndex);
+      return getLru().addSlotResourceRefOnTable(this, kind, handle, slotIndex);
     }
 
     _removeSlotResourceRef(kind, handle, slotIndex) {
-      if (handle === null || handle === undefined) {
-        return;
-      }
-      const bucket = this._getResourceVersionBucket(kind) || 'generic';
-      const refMap = this._resourceSlotRefs[bucket];
-      const slotSet = refMap.get(handle);
-      if (slotSet !== undefined) {
-        slotSet.delete(slotIndex);
-        if (slotSet.size === 0) {
-          refMap.delete(handle);
-        }
-      }
+      return getLru().removeSlotResourceRefOnTable(this, kind, handle, slotIndex);
     }
 
     _invalidateSlotsForResource(bucket, id, newResourceVersion) {
-      const typedSet = this._resourceSlotRefs[bucket].get(id);
-      const genericSet = this._resourceSlotRefs.generic.get(id);
-      if (typedSet === undefined && genericSet === undefined) {
-        return 0;
-      }
-      let invalidated = 0;
-      if (typedSet !== undefined) {
-        for (const slotIndex of typedSet) {
-          const entry = this._getSlotEntry(slotIndex);
-          if (entry && entry.bound) {
-            entry.resourceVersion = newResourceVersion;
-            entry.cachedView = null;
-            entry.snapshot = null;
-            entry.version += 1;
-            invalidated += 1;
-          }
-        }
-      }
-      if (genericSet !== undefined) {
-        for (const slotIndex of genericSet) {
-          const entry = this._getSlotEntry(slotIndex);
-          if (entry && entry.bound) {
-            entry.resourceVersion = this._getResourceVersion('generic', id);
-            entry.cachedView = null;
-            entry.snapshot = null;
-            entry.version += 1;
-            invalidated += 1;
-          }
-        }
-      }
-      if (invalidated > 0) {
-        this._tableVersion += 1;
-      }
-      return invalidated;
+      return getLru().invalidateSlotsForResourceOnTable(this, bucket, id, newResourceVersion);
     }
 
     _normalizeGenerationBucket(kind) {
-      const normalized = normalizeSlotKind(kind, null);
-      if (
-        normalized === 'buffer' ||
-        normalized === 'texture' ||
-        normalized === 'textureView' ||
-        normalized === 'sampler' ||
-        normalized === 'shaderModule'
-      ) {
-        return normalized;
-      }
-      return null;
+      return normalizeGenerationBucket(kind);
+    }
+
+    _normalizeGenerationBucketFast(kind) {
+      return normalizeGenerationBucketFast(kind);
     }
 
     _resourceRefKey(bucket, handle) {
-      return `${bucket}:${handle}`;
+      return getLru().resourceRefKey(bucket, handle);
     }
 
     _advanceResourceGeneration(bucket, id, isLive) {
-      const gen = this._nextResourceGeneration;
-      this._nextResourceGeneration += 1;
-      const genMap = this._resourceGenerations[bucket];
-      if (genMap.has(id)) {
-        genMap.delete(id);
-      }
-      genMap.set(id, gen);
-      const liveMap = this._liveResourceGenerations[bucket];
-      if (isLive) {
-        liveMap.set(id, gen);
-      } else {
-        liveMap.delete(id);
-        if (genMap.size > liveMap.size + MAX_GENERATION_TOMBSTONES) {
-          for (const candidateId of genMap.keys()) {
-            if (!liveMap.has(candidateId)) {
-              genMap.delete(candidateId);
-              break;
-            }
-          }
-        }
-      }
-      return gen;
+      return getLru().advanceResourceGenerationOnTable(this, bucket, id, isLive);
     }
 
     _trackObjectOrigin(obj, kind, handle, generation, parentTextureHandle, parentTextureGeneration) {
-      if (!obj || typeof obj !== 'object' || this._objectOrigin === null) {
-        return;
-      }
-      const meta = { kind, handle, generation };
-      if (parentTextureHandle !== undefined) {
-        meta.parentTextureHandle = parentTextureHandle;
-        meta.parentTextureGeneration = parentTextureGeneration;
-      }
-      this._objectOrigin.set(obj, meta);
+      return getLru().trackObjectOriginOnTable(
+        this,
+        obj,
+        kind,
+        handle,
+        generation,
+        parentTextureHandle,
+        parentTextureGeneration
+      );
     }
 
     _linkTextureViewParent(viewId, textureId) {
-      const prevParent = this._textureViewParents.get(viewId);
-      if (prevParent !== undefined && prevParent !== textureId) {
-        const prevSet = this._textureChildViews.get(prevParent);
-        if (prevSet !== undefined) {
-          prevSet.delete(viewId);
-          if (prevSet.size === 0) {
-            this._textureChildViews.delete(prevParent);
-          }
-        }
-      }
-      this._textureViewParents.set(viewId, textureId);
-      let childSet = this._textureChildViews.get(textureId);
-      if (childSet === undefined) {
-        childSet = new Set();
-        this._textureChildViews.set(textureId, childSet);
-      }
-      childSet.add(viewId);
+      return getLru().linkTextureViewParentOnTable(this, viewId, textureId);
     }
 
     _unlinkTextureViewParent(viewId) {
-      const parentId = this._textureViewParents.get(viewId);
-      if (parentId !== undefined) {
-        this._textureViewParents.delete(viewId);
-        const childSet = this._textureChildViews.get(parentId);
-        if (childSet !== undefined) {
-          childSet.delete(viewId);
-          if (childSet.size === 0) {
-            this._textureChildViews.delete(parentId);
-          }
-        }
-      }
-      return parentId;
+      return getLru().unlinkTextureViewParentOnTable(this, viewId);
     }
 
-    /**
-     * Return the latest monotonic generation stamp for a tracked resource handle
-     * (`0` if never created or pruned as an ancient destroyed tombstone).
-     * Advances monotonically on every create, overwrite, and destroy.
-     *
-     * @param {string} kind
-     * @param {number} handle
-     * @returns {number}
-     */
     getResourceGeneration(kind, handle) {
-      if (handle === null || handle === undefined) {
-        return 0;
-      }
-      const bucket = this._normalizeGenerationBucket(kind);
-      if (bucket === null) {
-        return 0;
-      }
-      return this._resourceGenerations[bucket].get(handle) || 0;
+      return getLru().getResourceGenerationOnTable(this, kind, handle);
     }
 
-    /**
-     * Return `true` iff `(kind, handle)` is currently live at `generation`.
-     * Returns `false` if the handle was destroyed, overwritten, or never created.
-     *
-     * @param {string} kind
-     * @param {number} handle
-     * @param {number} generation
-     * @returns {boolean}
-     */
     isResourceGenerationCurrent(kind, handle, generation) {
-      if (
-        handle === null ||
-        handle === undefined ||
-        typeof generation !== 'number' ||
-        !Number.isSafeInteger(generation) ||
-        generation < 1
-      ) {
-        return false;
-      }
-      const bucket = this._normalizeGenerationBucket(kind);
-      if (bucket === null) {
-        return false;
-      }
-      return this._liveResourceGenerations[bucket].get(handle) === generation;
+      return getLru().isResourceGenerationCurrentOnTable(this, kind, handle, generation);
     }
 
     _getLiveHandleCount() {
       return (
         this.buffers.size +
+        this._deferredBuffers.size +
         this.textures.size +
         this.samplers.size +
         this.shaderModules.size
@@ -1582,43 +500,188 @@
       this._lastError = String(message);
     }
 
-    /**
-     * Create and track a WebGPU buffer with 4-byte size alignment (minimum 4
-     * bytes, or 16 bytes when `GPUBufferUsage.UNIFORM` is set).
-     *
-     * Accepts either:
-     * - `createBuffer(id, { size, usage, mappedAtCreation, label })`
-     * - `createBuffer(id, byteSize, usage)`
-     *
-     * @param {number} id
-     * @param {object | number | bigint} descOrSize
-     * @param {number} [usageArg]
-     * @returns {object} GPUBuffer
-     */
-    createBuffer(id, descOrSize, usageArg) {
-      let rawSize;
-      let usage;
-      let mappedAtCreation = false;
-      let label = `buffer:${id}`;
+    // -------------------------------------------------------------------------
+    // Profile-aware writeBuffer chunk budget & memory pressure hooks (#2392)
+    // -------------------------------------------------------------------------
 
-      if (descOrSize !== null && typeof descOrSize === 'object') {
-        rawSize = descOrSize.size !== undefined ? descOrSize.size : descOrSize.byteSize;
-        usage = descOrSize.usage !== undefined ? descOrSize.usage : descOrSize.usageFlags;
-        mappedAtCreation = Boolean(descOrSize.mappedAtCreation);
-        if (typeof descOrSize.label === 'string' && descOrSize.label.length > 0) {
-          label = descOrSize.label;
+    get maxWriteBufferChunkBytes() {
+      return this._maxWriteChunkBytes;
+    }
+
+    get maxWriteChunkBytes() {
+      return this._maxWriteChunkBytes;
+    }
+
+    get memoryProfile() {
+      return this._memoryProfile;
+    }
+
+    get pressureLevel() {
+      return this._pressureLevel;
+    }
+
+    get maxEagerBufferBytes() {
+      return this._maxEagerBufferBytes;
+    }
+
+    setMaxWriteBufferChunkBytes(bytes) {
+      if (
+        typeof bytes !== 'number' ||
+        !Number.isFinite(bytes) ||
+        bytes < BUFFER_ALIGNMENT_BYTES
+      ) {
+        throw new RangeError(
+          `ResourceTable maxWriteBufferChunkBytes must be a finite number >= ${BUFFER_ALIGNMENT_BYTES}, got ${bytes}`
+        );
+      }
+      const aligned = alignWriteChunkBytesDown(bytes);
+      this._baseMaxWriteChunkBytes = aligned;
+      if (this._pressureLevel === 'high' || this._pressureLevel === 'critical') {
+        this._maxWriteChunkBytes = Math.min(aligned, LOW_RAM_MAX_WRITE_CHUNK_BYTES);
+      } else if (this._pressureLevel === 'moderate') {
+        this._maxWriteChunkBytes = Math.min(aligned, MODERATE_PRESSURE_MAX_WRITE_CHUNK_BYTES);
+      } else {
+        this._maxWriteChunkBytes = aligned;
+      }
+      if (this._writeScratch && this._writeScratch.byteLength > this._maxWriteChunkBytes) {
+        this._writeScratch = null;
+      }
+      return this._maxWriteChunkBytes;
+    }
+
+    setMemoryProfile(profile) {
+      const normalized = resolveTableMemoryProfile(profile);
+      this._memoryProfile = normalized;
+      const baseCap = isLowRamProfile(normalized)
+        ? LOW_RAM_MAX_WRITE_CHUNK_BYTES
+        : DEFAULT_MAX_WRITE_CHUNK_BYTES;
+      this.setMaxWriteBufferChunkBytes(baseCap);
+      return this._memoryProfile;
+    }
+
+    /**
+     * Adjust `queue.writeBuffer` chunk cap and release reusable scratch under memory pressure.
+     *
+     * @param {'normal' | 'low' | 'moderate' | 'high' | 'critical'} level
+     */
+    onMemoryPressure(level) {
+      if (typeof level !== 'string') {
+        throw new RangeError(
+          `ResourceTable pressure level must be 'normal', 'low', 'moderate', 'high', or 'critical', got ${String(level)}`
+        );
+      }
+      const normalized = level.trim().toLowerCase();
+      if (
+        normalized !== 'normal' &&
+        normalized !== 'low' &&
+        normalized !== 'moderate' &&
+        normalized !== 'high' &&
+        normalized !== 'critical'
+      ) {
+        throw new RangeError(
+          `ResourceTable pressure level must be 'normal', 'low', 'moderate', 'high', or 'critical', got ${level}`
+        );
+      }
+      this._pressureLevel = normalized;
+      let scratchBytesReclaimed = 0;
+      let deferredDestroysFlushed = 0;
+
+      if (normalized === 'normal' || normalized === 'low') {
+        this._maxWriteChunkBytes = this._baseMaxWriteChunkBytes;
+      } else if (normalized === 'moderate') {
+        this._maxWriteChunkBytes = Math.min(
+          this._baseMaxWriteChunkBytes,
+          MODERATE_PRESSURE_MAX_WRITE_CHUNK_BYTES
+        );
+        if (this._writeScratch && this._writeScratch.byteLength > this._maxWriteChunkBytes) {
+          scratchBytesReclaimed = this.trimWriteScratch();
         }
       } else {
-        rawSize = descOrSize;
-        usage = usageArg;
+        // 'high' or 'critical'
+        this._maxWriteChunkBytes = Math.min(
+          this._baseMaxWriteChunkBytes,
+          LOW_RAM_MAX_WRITE_CHUNK_BYTES
+        );
+        scratchBytesReclaimed = this.trimWriteScratch();
+        if (normalized === 'critical' && !this._inFrame) {
+          deferredDestroysFlushed = this.flushDeferredDestroys();
+        }
       }
 
-      const usageFlags =
-        usage !== undefined
-          ? Number(usage) >>> 0
-          : GPU_BUFFER_USAGE.COPY_DST | GPU_BUFFER_USAGE.VERTEX;
+      return {
+        level: normalized,
+        maxWriteBufferChunkBytes: this._maxWriteChunkBytes,
+        scratchBytesReclaimed,
+        deferredDestroysFlushed,
+      };
+    }
 
-      const aligned = alignBufferSize(rawSize, usageFlags);
+    // -------------------------------------------------------------------------
+    // Buffer lifecycle & chunked 4-byte-aligned queue.writeBuffer
+    // -------------------------------------------------------------------------
+
+    /**
+     * Materialize a lazily deferred buffer (when opt-in `maxEagerBufferBytes > 0`) on first
+     * actual write, lookup, or slot bind. Returns the live `GPUBuffer` or `undefined`.
+     *
+     * @param {number} id
+     * @returns {object | undefined}
+     */
+    materializeBuffer(id) {
+      const existing = this.buffers.get(id);
+      if (existing !== undefined) {
+        return existing;
+      }
+      const rec = this._deferredBuffers.get(id);
+      if (!rec) {
+        return undefined;
+      }
+      const buffer = this.device.createBuffer(rec.createDesc);
+      this._deferredBuffers.delete(id);
+      this._deferredBufferBytes = Math.max(0, this._deferredBufferBytes - rec.aligned.alignedSize);
+      this.buffers.set(id, buffer);
+      const meta = this._bufferMeta.get(id);
+      if (meta) {
+        meta.materialized = true;
+      } else {
+        this._bufferMeta.set(id, {
+          id,
+          requestedSize: rec.aligned.requestedSize,
+          alignedSize: rec.aligned.alignedSize,
+          usage: rec.usageFlags,
+          isUniform: rec.aligned.isUniform,
+          padded: rec.aligned.padded,
+          label: rec.label,
+          materialized: true,
+        });
+      }
+      this._liveBufferBytes += rec.aligned.alignedSize;
+      if (this._liveBufferBytes > this._peakBufferBytes) {
+        this._peakBufferBytes = this._liveBufferBytes;
+      }
+      if (this._deferredResourceBytes !== null && buffer && typeof buffer === 'object') {
+        this._deferredResourceBytes.set(buffer, rec.aligned.alignedSize);
+      }
+      if (this.resourceRegistry && typeof this.resourceRegistry.register === 'function') {
+        this.resourceRegistry.register('buffer', id, buffer, {
+          byteSize: rec.aligned.alignedSize,
+          label: rec.label,
+        });
+      }
+      const liveGen = this._liveResourceGenerations.buffer.get(id) || this.getResourceGeneration('buffer', id);
+      if (liveGen > 0) {
+        this._trackObjectOrigin(buffer, 'buffer', id, liveGen);
+      }
+      this._lazyBuffersMaterialized += 1;
+      return buffer;
+    }
+
+    createBuffer(id, descOrSize, usageArg) {
+      const { usageFlags, label, aligned, createDesc } = normalizeBufferCreateArgs(
+        id,
+        descOrSize,
+        usageArg
+      );
       if (aligned.padded) {
         this._bufferAlignPadCount += 1;
         this._warn(
@@ -1628,20 +691,51 @@
         );
       }
 
-      const existed = this.buffers.has(id);
+      const existed = this.buffers.has(id) || this._deferredBuffers.has(id);
       if (existed) {
         this._destroyBufferInternal(id, false);
       }
 
-      const createDesc = {
-        size: aligned.alignedSize,
-        usage: usageFlags,
-      };
-      if (mappedAtCreation) {
-        createDesc.mappedAtCreation = true;
-      }
-      if (label) {
-        createDesc.label = label;
+      // Opt-in lazy GPUBuffer materialization for oversized buffers when maxEagerBufferBytes > 0.
+      const mappedAtCreation = Boolean(createDesc && createDesc.mappedAtCreation);
+      if (
+        this._maxEagerBufferBytes > 0 &&
+        !mappedAtCreation &&
+        aligned.alignedSize > this._maxEagerBufferBytes
+      ) {
+        const deferredHandle = {
+          __deferredBuffer: true,
+          id,
+          size: aligned.alignedSize,
+          usage: usageFlags,
+          label,
+        };
+        this._deferredBuffers.set(id, {
+          id,
+          createDesc,
+          usageFlags,
+          label,
+          aligned,
+        });
+        this._bufferMeta.set(id, {
+          id,
+          requestedSize: aligned.requestedSize,
+          alignedSize: aligned.alignedSize,
+          usage: usageFlags,
+          isUniform: aligned.isUniform,
+          padded: aligned.padded,
+          label,
+          materialized: false,
+        });
+        this._deferredBufferBytes += aligned.alignedSize;
+        this._lazyBuffersCreated += 1;
+        this._advanceResourceGeneration('buffer', id, true);
+        this._invalidateBindGroupsForBucketHandle('buffer', id);
+        const bufResVer = this._bumpResourceVersion('buffer', id);
+        this._invalidateSlotsForResource('buffer', id, bufResVer);
+        this._buffersCreated += 1;
+        this._recordInsert(existed);
+        return deferredHandle;
       }
 
       let buffer;
@@ -1664,6 +758,7 @@
         isUniform: aligned.isUniform,
         padded: aligned.padded,
         label,
+        materialized: true,
       });
       this._liveBufferBytes += aligned.alignedSize;
       if (this._liveBufferBytes > this._peakBufferBytes) {
@@ -1695,78 +790,47 @@
       if (requiredBytes <= 0) {
         return null;
       }
-      if (this._writeScratch && this._writeScratch.byteLength >= requiredBytes) {
+      if (
+        this._writeScratch &&
+        this._writeScratch.byteLength >= requiredBytes &&
+        this._writeScratch.byteLength <= this._maxWriteChunkBytes
+      ) {
         return this._writeScratch;
       }
       if (requiredBytes > this._maxWriteChunkBytes) {
         return null;
       }
-      const allocBytes = this._writeScratch
-        ? Math.min(this._maxWriteChunkBytes, Math.max(requiredBytes, this._writeScratch.byteLength * 2))
-        : requiredBytes;
+      const allocBytes =
+        this._writeScratch && this._writeScratch.byteLength <= this._maxWriteChunkBytes
+          ? Math.min(this._maxWriteChunkBytes, Math.max(requiredBytes, this._writeScratch.byteLength * 2))
+          : requiredBytes;
       this._writeScratch = new Uint8Array(allocBytes);
       return this._writeScratch;
     }
 
-    /**
-     * Upload bytes to a tracked buffer (or direct GPUBuffer), automatically
-     * padding non-4-byte-aligned payloads into a zero-padded 4-byte-aligned copy
-     * and chunking large uploads (> `maxWriteChunkBytes`, default 4 MiB) so Dawn's
-     * internal upload ring never spikes to multi-GB.
-     *
-     * @param {number | object} idOrBuffer
-     * @param {number} bufferOffset
-     * @param {ArrayBufferView | ArrayBuffer | SharedArrayBuffer} data
-     * @param {number} [dataOffset]
-     * @param {number} [size]
-     * @returns {boolean}
-     */
     writeBuffer(idOrBuffer, bufferOffset, data, dataOffset, size) {
       let buffer = null;
       let resourceId = -1;
       if (typeof idOrBuffer === 'number') {
         resourceId = idOrBuffer;
-        buffer = this.buffers.get(idOrBuffer) || null;
+        buffer = this.buffers.get(idOrBuffer) || this.materializeBuffer(idOrBuffer) || null;
         if (!buffer) {
           this._missingLookups += 1;
         }
       } else if (idOrBuffer && typeof idOrBuffer === 'object') {
-        buffer = idOrBuffer;
+        if (idOrBuffer.__deferredBuffer === true && typeof idOrBuffer.id === 'number') {
+          resourceId = idOrBuffer.id;
+          buffer = this.materializeBuffer(idOrBuffer.id) || null;
+        } else {
+          buffer = idOrBuffer;
+        }
       }
       if (!buffer) {
         return false;
       }
 
       const dstOffset = Math.max(0, Math.floor(Number(bufferOffset) || 0));
-
-      let byteView;
-      if (data instanceof Uint8Array) {
-        const start = dataOffset !== undefined ? Math.max(0, Math.floor(dataOffset)) : 0;
-        const maxLen = Math.max(0, data.byteLength - start);
-        const len = size !== undefined ? Math.min(maxLen, Math.max(0, Math.floor(size))) : maxLen;
-        byteView = data.subarray(start, start + len);
-      } else if (ArrayBuffer.isView(data)) {
-        const elemSize = data.BYTES_PER_ELEMENT || 1;
-        const startBytes =
-          dataOffset !== undefined ? Math.max(0, Math.floor(dataOffset) * elemSize) : 0;
-        const maxBytes = Math.max(0, data.byteLength - startBytes);
-        const lenBytes =
-          size !== undefined
-            ? Math.min(maxBytes, Math.max(0, Math.floor(size) * elemSize))
-            : maxBytes;
-        byteView = new Uint8Array(data.buffer, data.byteOffset + startBytes, lenBytes);
-      } else if (
-        data instanceof ArrayBuffer ||
-        (typeof SharedArrayBuffer !== 'undefined' && data instanceof SharedArrayBuffer)
-      ) {
-        const startBytes = dataOffset !== undefined ? Math.max(0, Math.floor(dataOffset)) : 0;
-        const maxBytes = Math.max(0, data.byteLength - startBytes);
-        const lenBytes =
-          size !== undefined ? Math.min(maxBytes, Math.max(0, Math.floor(size))) : maxBytes;
-        byteView = new Uint8Array(data, startBytes, lenBytes);
-      } else {
-        throw new TypeError('writeBuffer data must be an ArrayBufferView or ArrayBuffer');
-      }
+      const byteView = normalizeBufferUploadView(data, dataOffset, size);
 
       const originalByteLength = byteView.byteLength;
       if (originalByteLength === 0) {
@@ -1807,6 +871,10 @@
           }
           this.device.queue.writeBuffer(buffer, dstOffset, dst);
         }
+        this._writeChunkCalls += 1;
+        if (alignedByteLength > this._peakWriteBufferCallBytes) {
+          this._peakWriteBufferCallBytes = alignedByteLength;
+        }
       } else {
         for (let off = 0; off < originalByteLength; off += chunkMax) {
           const rawLen = Math.min(chunkMax, originalByteLength - off);
@@ -1829,6 +897,10 @@
             }
             this.device.queue.writeBuffer(buffer, dstOffset + off, dst);
           }
+          this._writeChunkCalls += 1;
+          if (chunkAlignedLen > this._peakWriteBufferCallBytes) {
+            this._peakWriteBufferCallBytes = chunkAlignedLen;
+          }
         }
         this._chunkedWrites += 1;
       }
@@ -1837,285 +909,87 @@
       return true;
     }
 
-    /**
-     * Mark the start of a GPU frame. While a frame is active (or whenever the
-     * table was constructed with `{ deferDestroys: true }`), buffer/texture
-     * destroys and handle overwrites enqueue the old GPU resources into
-     * `this._deferredDestroys` instead of calling `.destroy()` synchronously.
-     *
-     * @returns {boolean}
-     */
+    // -------------------------------------------------------------------------
+    // Deferred GPU destruction & live/peak byte accounting (delegated)
+    // -------------------------------------------------------------------------
+
     beginFrame() {
-      this._inFrame = true;
-      return true;
+      return getLru().beginFrameOnTable(this);
     }
 
     _destroySingleResourceNow(resource, kind) {
-      if (!resource || typeof resource.destroy !== 'function') {
-        return false;
-      }
-      if (this._deferredDestroySet.delete(resource)) {
-        const queuedBytes =
-          this._deferredResourceBytes !== null ? this._deferredResourceBytes.get(resource) || 0 : 0;
-        if (queuedBytes > 0) {
-          this._pendingDeferredDestroyBytes = Math.max(
-            0,
-            this._pendingDeferredDestroyBytes - queuedBytes
-          );
-        }
-      }
-      if (this._destroyedObjects !== null && this._destroyedObjects.has(resource)) {
-        return false;
-      }
-      if (this._destroyedObjects !== null) {
-        this._destroyedObjects.add(resource);
-      }
-      try {
-        resource.destroy();
-      } catch (_err) {
-        // Ignore errors from already-destroyed or lost WebGPU resources.
-      }
-      if (kind === 'buffer') {
-        this._destroyedBuffers += 1;
-      } else if (kind === 'texture') {
-        this._destroyedTextures += 1;
-      }
-      return true;
+      return getLru().destroySingleResourceNowOnTable(this, resource, kind);
     }
 
     _destroyBatchNow(batch) {
-      if (!batch || !batch.items || batch.items.length === 0) {
-        return 0;
-      }
-      const items = batch.items.splice(0, batch.items.length);
-      const kinds = batch.kinds ? batch.kinds.splice(0, batch.kinds.length) : null;
-      let destroyed = 0;
-      for (let i = 0; i < items.length; i += 1) {
-        const res = items[i];
-        const kind = kinds ? kinds[i] : '';
-        if (this._destroySingleResourceNow(res, kind)) {
-          destroyed += 1;
-        }
-      }
-      return destroyed;
+      return getLru().destroyBatchNowOnTable(this, batch);
     }
 
     _destroyOrDefer(resource, kind = '') {
-      if (!resource || typeof resource.destroy !== 'function') {
-        return false;
-      }
-      if (this._destroyedObjects !== null && this._destroyedObjects.has(resource)) {
-        return false;
-      }
-      if (!this._suppressDeferDestroys && (this._inFrame || this._deferDestroys)) {
-        if (this._deferredDestroySet.has(resource)) {
-          return false;
-        }
-        this._deferredDestroySet.add(resource);
-        this._deferredDestroys.push(resource);
-        this._deferredDestroyKinds.push(kind);
-        this._deferredDestroyCount += 1;
-        const queuedBytes =
-          this._deferredResourceBytes !== null ? this._deferredResourceBytes.get(resource) || 0 : 0;
-        if (queuedBytes > 0) {
-          this._pendingDeferredDestroyBytes += queuedBytes;
-        }
-        return false;
-      }
-      return this._destroySingleResourceNow(resource, kind);
+      return getLru().destroyOrDeferOnTable(this, resource, kind);
     }
 
     _getPendingDeferredDestroyCount() {
-      let pending = this._deferredDestroys.length;
-      if (this._inFlightDeferredBatches.size > 0) {
-        for (const batch of this._inFlightDeferredBatches) {
-          pending += batch.items.length;
-        }
-      }
-      return pending;
+      return getLru().getPendingDeferredDestroyCountOnTable(this);
     }
 
-    /**
-     * End the active GPU frame and schedule destruction of resources deferred
-     * during the frame.
-     *
-     * Snapshots and clears the current frame's deferred-destroy list. When
-     * `queue && typeof queue.onSubmittedWorkDone === 'function'`, each queued
-     * resource is destroyed after `queue.onSubmittedWorkDone()` settles (with
-     * `.catch(() => {})` safety). Otherwise the snapshotted batch is destroyed
-     * synchronously.
-     *
-     * @param {object | null | undefined} [queue]
-     * @returns {number | Promise<number>}
-     */
     endFrame(queue) {
-      this._inFrame = false;
-      if (this._deferredDestroys.length === 0) {
-        return 0;
-      }
-      const batch = {
-        items: this._deferredDestroys,
-        kinds: this._deferredDestroyKinds,
-      };
-      this._deferredDestroys = [];
-      this._deferredDestroyKinds = [];
-
-      if (queue && typeof queue.onSubmittedWorkDone === 'function') {
-        let workPromise;
-        try {
-          workPromise = queue.onSubmittedWorkDone();
-        } catch (_err) {
-          return this._destroyBatchNow(batch);
-        }
-        if (workPromise && typeof workPromise.then === 'function') {
-          this._inFlightDeferredBatches.add(batch);
-          const finalize = () => {
-            this._inFlightDeferredBatches.delete(batch);
-            return this._destroyBatchNow(batch);
-          };
-          return workPromise.then(finalize, finalize).catch(() => 0);
-        }
-      }
-      return this._destroyBatchNow(batch);
+      return getLru().endFrameOnTable(this, queue);
     }
 
-    /**
-     * Synchronously drain and destroy every queued and in-flight deferred GPU
-     * resource. Safe to call multiple times or while `onSubmittedWorkDone()`
-     * promises are still pending (no resource is ever double-destroyed).
-     *
-     * @returns {number} Number of deferred GPU resources destroyed.
-     */
     flushDeferredDestroys() {
-      let destroyed = 0;
-      if (this._deferredDestroys.length > 0) {
-        const batch = {
-          items: this._deferredDestroys,
-          kinds: this._deferredDestroyKinds,
-        };
-        this._deferredDestroys = [];
-        this._deferredDestroyKinds = [];
-        destroyed += this._destroyBatchNow(batch);
-      }
-      if (this._inFlightDeferredBatches.size > 0) {
-        const batches = Array.from(this._inFlightDeferredBatches);
-        this._inFlightDeferredBatches.clear();
-        for (let i = 0; i < batches.length; i += 1) {
-          destroyed += this._destroyBatchNow(batches[i]);
-        }
-      }
-      this._deferredDestroySet.clear();
-      this._pendingDeferredDestroyBytes = 0;
-      return destroyed;
+      return getLru().flushDeferredDestroysOnTable(this);
     }
 
-    /**
-     * Release the reusable bounded `writeBuffer` scratch buffer (`_writeScratch`).
-     *
-     * @returns {number} Bytes released from CPU scratch.
-     */
     trimWriteScratch() {
-      const released =
-        this._writeScratch && typeof this._writeScratch.byteLength === 'number'
-          ? this._writeScratch.byteLength
-          : 0;
-      this._writeScratch = null;
-      return released;
+      return getLru().trimWriteScratchOnTable(this);
     }
 
-    /**
-     * Return accurate live/peak GPU buffer, texture, scratch, and deferred-destroy byte accounting (#1077).
-     */
     getMemoryStats() {
-      const writeScratchBytes =
-        this._writeScratch && typeof this._writeScratch.byteLength === 'number'
-          ? this._writeScratch.byteLength
-          : 0;
-      const pendingDeferredDestroys = this._getPendingDeferredDestroyCount();
+      const base = getLru().getMemoryStatsOnTable(this);
       return {
-        liveBufferBytes: this._liveBufferBytes,
-        peakBufferBytes: this._peakBufferBytes,
-        liveTextureBytes: this._liveTextureBytes,
-        peakTextureBytes: this._peakTextureBytes,
-        pendingDeferredDestroys,
-        pendingDeferredDestroyBytes: this._pendingDeferredDestroyBytes,
-        writeScratchBytes,
-        totalLiveBytes: this._liveBufferBytes + this._liveTextureBytes,
+        ...base,
+        deferredBuffersActive: this._deferredBuffers.size,
+        deferredBufferBytes: this._deferredBufferBytes,
+        deferredBufferBytesSaved: this._deferredBufferBytesSaved,
+        maxEagerBufferBytes: this._maxEagerBufferBytes,
+        maxWriteBufferChunkBytes: this._maxWriteChunkBytes,
+        memoryProfile: this._memoryProfile,
+        pressureLevel: this._pressureLevel,
       };
     }
 
-    /**
-     * Check whether `viewDimension` is valid for a texture of `textureDimension`.
-     *
-     * @param {string | number | null | undefined} textureDimension
-     * @param {string | null | undefined} viewDimension
-     * @returns {boolean}
-     */
+    // -------------------------------------------------------------------------
+    // Texture, texture view, sampler & shader module lifecycle
+    // -------------------------------------------------------------------------
+
     isViewDimensionCompatible(textureDimension, viewDimension) {
       return isViewDimensionCompatible(textureDimension, viewDimension);
     }
 
     _resolveActualTextureDimension(texture, textureId) {
-      if (texture && typeof texture.dimension === 'string') {
-        const d = texture.dimension.toLowerCase();
-        if (d === '1d' || d === '2d' || d === '3d') {
-          return d;
-        }
-      }
-      if (texture && texture.desc && typeof texture.desc.dimension === 'string') {
-        const d = texture.desc.dimension.toLowerCase();
-        if (d === '1d' || d === '2d' || d === '3d') {
-          return d;
-        }
-      }
-      if (textureId !== undefined && textureId !== null) {
-        const meta = this._textureMeta.get(textureId);
-        if (meta && typeof meta.dimension === 'string') {
-          return meta.dimension;
-        }
-      }
-      return '2d';
+      return resolveActualTextureDimension(texture, this._textureMeta, textureId);
     }
 
     _sanitizeViewDescriptorForTexture(texture, viewDesc, textureId) {
-      const textureDimension = this._resolveActualTextureDimension(texture, textureId);
-      if (viewDesc === undefined || viewDesc === null || typeof viewDesc !== 'object') {
-        return { viewDesc, adjusted: false, textureDimension };
-      }
-      const requestedDim = viewDesc.dimension;
-      if (requestedDim === undefined || requestedDim === null) {
-        return { viewDesc, adjusted: false, textureDimension };
-      }
-      if (isViewDimensionCompatible(textureDimension, requestedDim)) {
-        return { viewDesc, adjusted: false, textureDimension };
-      }
-      const safeDesc = { ...viewDesc, dimension: textureDimension };
-      if (textureDimension === '1d') {
-        if (safeDesc.baseArrayLayer !== undefined && safeDesc.baseArrayLayer > 0) {
-          safeDesc.baseArrayLayer = 0;
-        }
-        if (safeDesc.arrayLayerCount !== undefined && safeDesc.arrayLayerCount > 1) {
-          safeDesc.arrayLayerCount = 1;
-        }
-      }
-      this._viewDimensionGuardCount += 1;
-      this._warn(
-        'texture_view_dimension_guard',
-        typeof textureId === 'number' ? textureId : -1,
-        `adjusted incompatible view dimension ${String(requestedDim)} -> ${textureDimension} for ${textureDimension} texture`
+      const out = sanitizeViewDescriptorForTextureInto(
+        this._scratchSanitizedViewResult,
+        texture,
+        viewDesc,
+        this._textureMeta,
+        textureId
       );
-      return { viewDesc: safeDesc, adjusted: true, textureDimension };
+      if (out.adjusted) {
+        this._viewDimensionGuardCount += 1;
+        this._warn(
+          'texture_view_dimension_guard',
+          typeof textureId === 'number' ? textureId : -1,
+          `adjusted incompatible view dimension ${String(out.requestedDim)} -> ${out.textureDimension} for ${out.textureDimension} texture`
+        );
+      }
+      return out;
     }
 
-    /**
-     * Create and track a WebGPU texture with full mip/sample clamping and BC
-     * feature fallback or 4x4 dimension alignment.
-     *
-     * @param {number} id
-     * @param {object} descriptor
-     * @param {{ useV1FormatTable?: boolean, isTexture2?: boolean, promote1DTo2D?: boolean }} [options]
-     * @returns {object} GPUTexture
-     */
     createTexture(id, descriptor, options = {}) {
       const promote1DTo2D =
         options && options.promote1DTo2D !== undefined
@@ -2134,7 +1008,6 @@
           `promoted 1d texture to 2d (${sanitized.descriptor.size.width}x1)`
         );
       }
-
       if (sanitized.bcFormatFallback) {
         this._bcFormatFallbackCount += 1;
         this._warn(
@@ -2234,9 +1107,10 @@
         originalFormat: sanitized.originalFormat,
         usage: sanitized.descriptor.usage,
         byteSize: estimatedBytes,
-        viewFormats: sanitized.descriptor.viewFormats
-          ? sanitized.descriptor.viewFormats.slice()
-          : [],
+        viewFormats:
+          sanitized.descriptor.viewFormats && sanitized.descriptor.viewFormats.length > 0
+            ? sanitized.descriptor.viewFormats.slice()
+            : EMPTY_VIEW_FORMATS,
         bcFormatFallback: sanitized.bcFormatFallback,
         bcDimensionAligned: sanitized.bcDimensionAligned,
         mipClamped: sanitized.mipClamped,
@@ -2279,29 +1153,6 @@
       return texture;
     }
 
-    /**
-     * Register or overwrite a tracked handle with an externally created
-     * `GPUTexture`. If `id` already holds a different texture, the previous
-     * texture is retired/deferred via `_destroyTextureInternal(id, false)`.
-     *
-     * @param {number} id
-     * @param {object} texture
-     * @param {{
-     *   view?: object | null,
-     *   viewDescriptor?: object,
-     *   createView?: boolean,
-     *   dimension?: string | number,
-     *   width?: number,
-     *   height?: number,
-     *   depthOrArrayLayers?: number,
-     *   mipLevelCount?: number,
-     *   sampleCount?: number,
-     *   format?: string,
-     *   usage?: number,
-     *   label?: string,
-     * }} [options]
-     * @returns {object} GPUTexture
-     */
     setTexture(id, texture, options = {}) {
       if (!texture || typeof texture !== 'object') {
         throw new TypeError('ResourceTable setTexture requires a texture object');
@@ -2321,16 +1172,7 @@
       const texGen = this._advanceResourceGeneration('texture', id, true);
       this._trackObjectOrigin(texture, 'texture', id, texGen);
 
-      const rawDesc = texture.desc && typeof texture.desc === 'object' ? texture.desc : null;
-      const dimension = resolveTextureDimension(
-        opts.dimension !== undefined
-          ? opts.dimension
-          : texture.dimension !== undefined
-            ? texture.dimension
-            : rawDesc && rawDesc.dimension !== undefined
-              ? rawDesc.dimension
-              : '2d'
-      );
+      const { estimatedBytes, meta } = normalizeExternalTextureMeta(id, texture, opts);
 
       let textureView = null;
       if (opts.view && typeof opts.view === 'object') {
@@ -2357,129 +1199,7 @@
         this._liveResourceGenerations.textureView.delete(id);
       }
 
-      const rawSize = rawDesc && rawDesc.size && typeof rawDesc.size === 'object' ? rawDesc.size : null;
-      const width = Math.max(
-        1,
-        Math.floor(
-          Number(
-            opts.width !== undefined
-              ? opts.width
-              : texture.width !== undefined
-                ? texture.width
-                : rawSize && rawSize.width !== undefined
-                  ? rawSize.width
-                  : 1
-          ) || 1
-        )
-      );
-      const height =
-        dimension === '1d'
-          ? 1
-          : Math.max(
-              1,
-              Math.floor(
-                Number(
-                  opts.height !== undefined
-                    ? opts.height
-                    : texture.height !== undefined
-                      ? texture.height
-                      : rawSize && rawSize.height !== undefined
-                        ? rawSize.height
-                        : 1
-                ) || 1
-              )
-            );
-      const depthOrArrayLayers =
-        dimension === '1d'
-          ? 1
-          : Math.max(
-              1,
-              Math.floor(
-                Number(
-                  opts.depthOrArrayLayers !== undefined
-                    ? opts.depthOrArrayLayers
-                    : texture.depthOrArrayLayers !== undefined
-                      ? texture.depthOrArrayLayers
-                      : rawSize && rawSize.depthOrArrayLayers !== undefined
-                        ? rawSize.depthOrArrayLayers
-                        : 1
-                ) || 1
-              )
-            );
-      const format = resolveTextureFormat(
-        opts.format !== undefined
-          ? opts.format
-          : texture.format !== undefined
-            ? texture.format
-            : rawDesc && rawDesc.format !== undefined
-              ? rawDesc.format
-              : BC_FALLBACK_FORMAT
-      );
-      const usage =
-        opts.usage !== undefined
-          ? Number(opts.usage) >>> 0
-          : texture.usage !== undefined
-            ? Number(texture.usage) >>> 0
-            : rawDesc && rawDesc.usage !== undefined
-              ? Number(rawDesc.usage) >>> 0
-              : 0;
-
-      const resolvedMips = Math.max(
-        1,
-        Math.floor(
-          Number(
-            opts.mipLevelCount !== undefined
-              ? opts.mipLevelCount
-              : texture.mipLevelCount !== undefined
-                ? texture.mipLevelCount
-                : rawDesc && rawDesc.mipLevelCount !== undefined
-                  ? rawDesc.mipLevelCount
-                  : 1
-          ) || 1
-        )
-      );
-      const resolvedSamples = Math.max(
-        1,
-        Math.floor(
-          Number(
-            opts.sampleCount !== undefined
-              ? opts.sampleCount
-              : texture.sampleCount !== undefined
-                ? texture.sampleCount
-                : rawDesc && rawDesc.sampleCount !== undefined
-                  ? rawDesc.sampleCount
-                  : 1
-          ) || 1
-        )
-      );
-      const estimatedBytes = estimateTextureByteSize(
-        width,
-        height,
-        depthOrArrayLayers,
-        resolvedMips,
-        format,
-        dimension,
-        resolvedSamples
-      );
-      this._textureMeta.set(id, {
-        id,
-        width,
-        height,
-        depthOrArrayLayers,
-        mipLevelCount: resolvedMips,
-        sampleCount: resolvedSamples,
-        dimension,
-        format,
-        originalFormat: format,
-        usage,
-        byteSize: estimatedBytes,
-        viewFormats: [],
-        bcFormatFallback: false,
-        bcDimensionAligned: false,
-        mipClamped: false,
-        sampleClamped: false,
-        promoted1DTo2D: false,
-      });
+      this._textureMeta.set(id, meta);
       this._liveTextureBytes += estimatedBytes;
       if (this._liveTextureBytes > this._peakTextureBytes) {
         this._peakTextureBytes = this._liveTextureBytes;
@@ -2511,18 +1231,6 @@
       return texture;
     }
 
-    /**
-     * Create a texture using ABI v2 `CreateTexture2` metadata (opcode 35).
-     * Accepts either:
-     * - `createTexture2(id, descriptor, options)` (structured descriptor with v2 format code/name)
-     * - `createTexture2(dataView, payloadOffset, payloadBytes, options)` (raw 40-byte payload)
-     *
-     * @param {number | DataView} idOrView
-     * @param {object | number} [descriptorOrOffset]
-     * @param {number | object} [payloadBytes]
-     * @param {object} [options]
-     * @returns {object}
-     */
     createTexture2(idOrView, descriptorOrOffset, payloadBytes, options) {
       if (idOrView instanceof DataView) {
         return this.createTexture2FromPacket(
@@ -2545,16 +1253,6 @@
       });
     }
 
-    /**
-     * Decode and create a texture from a binary ABI v2 `CreateTexture2` payload
-     * (40 bytes, `GpuCreateTexture2Payload`).
-     *
-     * @param {DataView} view
-     * @param {number} [payloadOffset=0]
-     * @param {number} [payloadBytes]
-     * @param {{ promote1DTo2D?: boolean }} [options]
-     * @returns {{ id: number, texture?: object, view?: object | null, meta?: object, error?: string }}
-     */
     createTexture2FromPacket(view, payloadOffset = 0, payloadBytes, options = {}) {
       const decoded = decodeCreateTexture2(view, payloadOffset, payloadBytes);
       if (decoded.error) {
@@ -2582,19 +1280,6 @@
       }
     }
 
-    /**
-     * Create or overwrite a tracked `GPUTextureView` handle with monotonic
-     * generation stamping and automatic parent-texture lifetime tracking.
-     *
-     * Accepts either:
-     * - `createTextureView(viewId, textureId, viewDescriptor)`
-     * - `createTextureView(textureId, viewDescriptor)` (overwrites default view for `textureId`)
-     *
-     * @param {number} id
-     * @param {number | object} [textureIdOrDescriptor]
-     * @param {object} [viewDescriptorArg]
-     * @returns {object | undefined}
-     */
     createTextureView(id, textureIdOrDescriptor, viewDescriptorArg) {
       let textureId = id;
       let viewDesc;
@@ -2694,7 +1379,10 @@
     }
 
     getBuffer(id) {
-      const value = this.buffers.get(id);
+      let value = this.buffers.get(id);
+      if (value === undefined && this._deferredBuffers.has(id)) {
+        value = this.materializeBuffer(id);
+      }
       if (value === undefined) {
         this._missingLookups += 1;
       }
@@ -2707,11 +1395,20 @@
         this._missingLookups += 1;
         return undefined;
       }
-      return { ...meta };
+      return {
+        id: meta.id,
+        requestedSize: meta.requestedSize,
+        alignedSize: meta.alignedSize,
+        usage: meta.usage,
+        isUniform: meta.isUniform,
+        padded: meta.padded,
+        label: meta.label,
+        materialized: meta.materialized !== false,
+      };
     }
 
     hasBuffer(id) {
-      return this.buffers.has(id);
+      return this.buffers.has(id) || this._deferredBuffers.has(id);
     }
 
     getTexture(id) {
@@ -2736,7 +1433,25 @@
         this._missingLookups += 1;
         return undefined;
       }
-      return { ...meta, viewFormats: meta.viewFormats.slice() };
+      return {
+        id: meta.id,
+        width: meta.width,
+        height: meta.height,
+        depthOrArrayLayers: meta.depthOrArrayLayers,
+        mipLevelCount: meta.mipLevelCount,
+        sampleCount: meta.sampleCount,
+        dimension: meta.dimension,
+        format: meta.format,
+        originalFormat: meta.originalFormat,
+        usage: meta.usage,
+        byteSize: meta.byteSize,
+        viewFormats: meta.viewFormats.length > 0 ? meta.viewFormats.slice() : [],
+        bcFormatFallback: meta.bcFormatFallback,
+        bcDimensionAligned: meta.bcDimensionAligned,
+        mipClamped: meta.mipClamped,
+        sampleClamped: meta.sampleClamped,
+        promoted1DTo2D: meta.promoted1DTo2D,
+      };
     }
 
     hasTexture(id) {
@@ -2762,7 +1477,25 @@
     _destroyBufferInternal(id, countDelete) {
       const existing = this.buffers.get(id);
       if (!existing) {
-        return false;
+        const deferred = this._deferredBuffers.get(id);
+        if (!deferred) {
+          return false;
+        }
+        this._deferredBuffers.delete(id);
+        this._bufferMeta.delete(id);
+        const savedBytes = deferred.aligned ? deferred.aligned.alignedSize : 0;
+        this._deferredBufferBytes = Math.max(0, this._deferredBufferBytes - savedBytes);
+        this._deferredBufferBytesSaved += savedBytes;
+        this._lazyBuffersDestroyedUnmaterialized += 1;
+        this._destroyCount += 1;
+        this._advanceResourceGeneration('buffer', id, false);
+        this._invalidateBindGroupsForBucketHandle('buffer', id);
+        if (countDelete) {
+          this._totalDeletes += 1;
+          this._resourceVersions.buffer.delete(id);
+          this._invalidateSlotsForResource('buffer', id, 0);
+        }
+        return true;
       }
       if (this.resourceRegistry && typeof this.resourceRegistry.retire === 'function') {
         const retired = this.resourceRegistry.retire('buffer', id);
@@ -2777,6 +1510,7 @@
         this._liveBufferBytes = Math.max(0, this._liveBufferBytes - prevMeta.alignedSize);
       }
       this.buffers.delete(id);
+      this._deferredBuffers.delete(id);
       this._bufferMeta.delete(id);
       this._destroyCount += 1;
       this._advanceResourceGeneration('buffer', id, false);
@@ -2929,62 +1663,20 @@
         : this._overflowSlots.get(slotIndex);
     }
 
-    /**
-     * Fast O(1) monotonic version counter for a single descriptor slot.
-     * Returns `0` for slots that have never been written.
-     *
-     * @param {number} slotIndex
-     * @returns {number}
-     */
     getSlotVersion(slotIndex) {
       const entry = this._getSlotEntry(slotIndex);
       return entry !== undefined ? entry.version : 0;
     }
 
-    /**
-     * Fast O(1) existence check for a bound descriptor slot.
-     *
-     * @param {number} slotIndex
-     * @returns {boolean}
-     */
     hasSlot(slotIndex) {
       const entry = this._getSlotEntry(slotIndex);
       return Boolean(entry && entry.bound);
     }
 
     _buildSlotSnapshot(entry) {
-      let frozenExtra = null;
-      if (entry.extraViewParams !== null) {
-        frozenExtra = Object.freeze({ ...entry.extraViewParams });
-      }
-      return Object.freeze({
-        slot: entry.slot,
-        version: entry.version,
-        kind: entry.kind,
-        handle: entry.handle,
-        resource: entry.resource,
-        resourceVersion: entry.resourceVersion,
-        offset: entry.offset,
-        size: entry.size,
-        format: entry.format,
-        dimension: entry.dimension,
-        aspect: entry.aspect,
-        baseMipLevel: entry.baseMipLevel,
-        mipLevelCount: entry.mipLevelCount,
-        baseArrayLayer: entry.baseArrayLayer,
-        arrayLayerCount: entry.arrayLayerCount,
-        usage: entry.usage,
-        viewParams: frozenExtra,
-      });
+      return buildSlotSnapshot(entry);
     }
 
-    /**
-     * Fast O(1) lookup of a bound descriptor slot. Returns a cached frozen
-     * snapshot (zero-allocation on repeated reads) or `undefined` if unbound.
-     *
-     * @param {number} slotIndex
-     * @returns {Readonly<object> | undefined}
-     */
     getSlot(slotIndex) {
       this._slotLookups += 1;
       const entry = this._getSlotEntry(slotIndex);
@@ -2997,23 +1689,6 @@
       return entry.snapshot;
     }
 
-    /**
-     * Bind or update a descriptor slot with fast no-op write elision.
-     *
-     * Accepts:
-     * - `setSlot(slotIndex, { kind, handle, offset, size, format, dimension, aspect, baseMipLevel, mipLevelCount, baseArrayLayer, arrayLayerCount, usage, view, viewParams })`
-     * - `setSlot(slotIndex, handleOrGpuResource, viewParams)`
-     * - `setSlot(slotIndex, null | undefined)` (unbinds the slot)
-     *
-     * Increments the slot's monotonic `version` and `tableVersion` ONLY when
-     * the normalized bound handle/resource or view parameters actually change.
-     * Returns `true` if the slot changed, or `false` if the write was elided.
-     *
-     * @param {number} slotIndex
-     * @param {object | number | null | undefined} descriptorOrHandle
-     * @param {object} [viewParamsArg]
-     * @returns {boolean}
-     */
     setSlot(slotIndex, descriptorOrHandle, viewParamsArg) {
       if (!isValidSlotIndex(slotIndex)) {
         throw new RangeError(
@@ -3031,192 +1706,28 @@
         return false;
       }
 
-      let rawKind;
-      let rawHandle = null;
-      let directResource = null;
-      let primaryParams = null;
-      let nestedViewParams = null;
-
-      if (typeof descriptorOrHandle === 'number') {
-        rawHandle = descriptorOrHandle;
-        if (viewParamsArg && typeof viewParamsArg === 'object') {
-          primaryParams = viewParamsArg;
-          rawKind = viewParamsArg.kind;
-          nestedViewParams = viewParamsArg.view || viewParamsArg.viewParams || null;
-        }
-      } else if (typeof descriptorOrHandle === 'object') {
-        if (viewParamsArg !== undefined || isDirectGpuResource(descriptorOrHandle)) {
-          if (isDirectGpuResource(descriptorOrHandle)) {
-            directResource = descriptorOrHandle;
-            if (viewParamsArg && typeof viewParamsArg === 'object') {
-              primaryParams = viewParamsArg;
-              rawKind = viewParamsArg.kind;
-              nestedViewParams = viewParamsArg.view || viewParamsArg.viewParams || null;
-            }
-          } else {
-            primaryParams = descriptorOrHandle;
-            rawKind = descriptorOrHandle.kind;
-            if (descriptorOrHandle.resource && typeof descriptorOrHandle.resource === 'object') {
-              directResource = descriptorOrHandle.resource;
-            }
-            const candidateHandle =
-              descriptorOrHandle.handle !== undefined
-                ? descriptorOrHandle.handle
-                : descriptorOrHandle.id !== undefined
-                  ? descriptorOrHandle.id
-                  : descriptorOrHandle.resourceId;
-            if (typeof candidateHandle === 'number') {
-              rawHandle = candidateHandle;
-            } else if (candidateHandle && typeof candidateHandle === 'object') {
-              directResource = candidateHandle;
-            }
-            nestedViewParams =
-              (viewParamsArg && typeof viewParamsArg === 'object' ? viewParamsArg : null) ||
-              descriptorOrHandle.view ||
-              descriptorOrHandle.viewParams ||
-              null;
-          }
-        } else {
-          primaryParams = descriptorOrHandle;
-          rawKind = descriptorOrHandle.kind;
-          if (descriptorOrHandle.resource && typeof descriptorOrHandle.resource === 'object') {
-            directResource = descriptorOrHandle.resource;
-          }
-          const candidateHandle =
-            descriptorOrHandle.handle !== undefined
-              ? descriptorOrHandle.handle
-              : descriptorOrHandle.id !== undefined
-                ? descriptorOrHandle.id
-                : descriptorOrHandle.resourceId;
-          if (typeof candidateHandle === 'number') {
-            rawHandle = candidateHandle;
-          } else if (candidateHandle && typeof candidateHandle === 'object') {
-            directResource = candidateHandle;
-          }
-          nestedViewParams = descriptorOrHandle.view || descriptorOrHandle.viewParams || null;
-        }
-      } else {
-        throw new TypeError(
-          'ResourceTable setSlot expects a descriptor object, numeric handle, GPU resource, or null'
-        );
-      }
-
-      const kind = normalizeSlotKind(rawKind, directResource);
-      const handle =
-        rawHandle !== null && Number.isFinite(rawHandle) ? Math.floor(rawHandle) : null;
+      const parsed = parseSlotDescriptorInto(
+        this._scratchSlotDesc,
+        descriptorOrHandle,
+        viewParamsArg
+      );
+      const kind = parsed.kind;
+      const handle = parsed.handle;
+      const directResource = parsed.directResource;
+      const offset = parsed.offset;
+      const size = parsed.size;
+      const format = parsed.format;
+      const dimension = parsed.dimension;
+      const aspect = parsed.aspect;
+      const baseMipLevel = parsed.baseMipLevel;
+      const mipLevelCount = parsed.mipLevelCount;
+      const baseArrayLayer = parsed.baseArrayLayer;
+      const arrayLayerCount = parsed.arrayLayerCount;
+      const usage = parsed.usage;
+      const extraViewParams = parsed.extraViewParams;
+      const extraViewKey = parsed.extraViewKey;
       const resourceVersion =
         directResource !== null ? 0 : this._getResourceVersion(kind, handle);
-
-      const srcA = primaryParams;
-      const srcB = nestedViewParams;
-
-      const rawOffset =
-        srcB && srcB.offset !== undefined
-          ? srcB.offset
-          : srcA && srcA.offset !== undefined
-            ? srcA.offset
-            : undefined;
-      const rawSize =
-        srcB && srcB.size !== undefined
-          ? srcB.size
-          : srcA && srcA.size !== undefined
-            ? srcA.size
-            : undefined;
-      const rawFormat =
-        srcB && srcB.format !== undefined
-          ? srcB.format
-          : srcA && srcA.format !== undefined
-            ? srcA.format
-            : undefined;
-      const rawDimension =
-        srcB && srcB.dimension !== undefined
-          ? srcB.dimension
-          : srcA && srcA.dimension !== undefined
-            ? srcA.dimension
-            : undefined;
-      const rawAspect =
-        srcB && srcB.aspect !== undefined
-          ? srcB.aspect
-          : srcA && srcA.aspect !== undefined
-            ? srcA.aspect
-            : undefined;
-      const rawBaseMip =
-        srcB && srcB.baseMipLevel !== undefined
-          ? srcB.baseMipLevel
-          : srcA && srcA.baseMipLevel !== undefined
-            ? srcA.baseMipLevel
-            : undefined;
-      const rawMipCnt =
-        srcB && srcB.mipLevelCount !== undefined
-          ? srcB.mipLevelCount
-          : srcA && srcA.mipLevelCount !== undefined
-            ? srcA.mipLevelCount
-            : undefined;
-      const rawBaseLayer =
-        srcB && srcB.baseArrayLayer !== undefined
-          ? srcB.baseArrayLayer
-          : srcA && srcA.baseArrayLayer !== undefined
-            ? srcA.baseArrayLayer
-            : undefined;
-      const rawLayerCnt =
-        srcB && srcB.arrayLayerCount !== undefined
-          ? srcB.arrayLayerCount
-          : srcA && srcA.arrayLayerCount !== undefined
-            ? srcA.arrayLayerCount
-            : undefined;
-      const rawUsage =
-        srcB && srcB.usage !== undefined
-          ? srcB.usage
-          : srcA && srcA.usage !== undefined
-            ? srcA.usage
-            : undefined;
-
-      const offset =
-        rawOffset !== undefined && rawOffset !== null && Number.isFinite(Number(rawOffset))
-          ? Math.max(0, Math.floor(Number(rawOffset)))
-          : 0;
-      const size =
-        rawSize !== undefined && rawSize !== null && Number.isFinite(Number(rawSize))
-          ? Math.max(0, Math.floor(Number(rawSize)))
-          : undefined;
-      const format =
-        typeof rawFormat === 'string' && rawFormat.length > 0
-          ? rawFormat.toLowerCase()
-          : undefined;
-      const dimension =
-        typeof rawDimension === 'string' && rawDimension.length > 0
-          ? rawDimension.toLowerCase()
-          : undefined;
-      const aspect =
-        typeof rawAspect === 'string' && rawAspect.length > 0
-          ? rawAspect.toLowerCase()
-          : undefined;
-      const baseMipLevel =
-        rawBaseMip !== undefined && rawBaseMip !== null && Number.isFinite(Number(rawBaseMip))
-          ? Math.max(0, Math.floor(Number(rawBaseMip)))
-          : 0;
-      const mipLevelCount =
-        rawMipCnt !== undefined && rawMipCnt !== null && Number.isFinite(Number(rawMipCnt))
-          ? Math.max(0, Math.floor(Number(rawMipCnt)))
-          : undefined;
-      const baseArrayLayer =
-        rawBaseLayer !== undefined &&
-        rawBaseLayer !== null &&
-        Number.isFinite(Number(rawBaseLayer))
-          ? Math.max(0, Math.floor(Number(rawBaseLayer)))
-          : 0;
-      const arrayLayerCount =
-        rawLayerCnt !== undefined &&
-        rawLayerCnt !== null &&
-        Number.isFinite(Number(rawLayerCnt))
-          ? Math.max(0, Math.floor(Number(rawLayerCnt)))
-          : undefined;
-      const usage =
-        rawUsage !== undefined && rawUsage !== null && Number.isFinite(Number(rawUsage))
-          ? Number(rawUsage) >>> 0
-          : undefined;
-
-      const { extraViewParams, extraViewKey } = extractExtraViewParams(srcA, srcB);
 
       const useFastArray = slotIndex < this._fastSlotCapacity;
       let entry = useFastArray
@@ -3318,21 +1829,7 @@
       return true;
     }
 
-    /**
-     * Clear a single descriptor slot. Increments the slot's monotonic version
-     * and `tableVersion` if the slot was previously bound.
-     *
-     * @param {number} slotIndex
-     * @returns {boolean} `true` if a bound slot was cleared, `false` otherwise.
-     */
-    clearSlot(slotIndex) {
-      const entry = this._getSlotEntry(slotIndex);
-      if (!entry || !entry.bound) {
-        return false;
-      }
-      if (entry.handle !== null) {
-        this._removeSlotResourceRef(entry.kind, entry.handle, slotIndex);
-      }
+    _resetBoundSlotEntry(entry) {
       entry.bound = false;
       entry.handle = null;
       entry.resource = null;
@@ -3352,17 +1849,22 @@
       entry.cachedView = null;
       entry.snapshot = null;
       entry.version += 1;
+    }
+
+    clearSlot(slotIndex) {
+      const entry = this._getSlotEntry(slotIndex);
+      if (!entry || !entry.bound) {
+        return false;
+      }
+      if (entry.handle !== null) {
+        this._removeSlotResourceRef(entry.kind, entry.handle, slotIndex);
+      }
+      this._resetBoundSlotEntry(entry);
       this._activeSlots -= 1;
       this._tableVersion += 1;
       return true;
     }
 
-    /**
-     * Unbind all active descriptor slots while preserving strictly monotonic
-     * per-slot and per-table version counters for downstream bind-group caches.
-     *
-     * @returns {number} Number of previously active slots cleared.
-     */
     clearSlots() {
       if (this._activeSlots === 0) {
         return 0;
@@ -3371,50 +1873,14 @@
       for (let i = 0; i < this._fastSlots.length; i += 1) {
         const entry = this._fastSlots[i];
         if (entry && entry.bound) {
-          entry.bound = false;
-          entry.handle = null;
-          entry.resource = null;
-          entry.resourceVersion = 0;
-          entry.offset = 0;
-          entry.size = undefined;
-          entry.format = undefined;
-          entry.dimension = undefined;
-          entry.aspect = undefined;
-          entry.baseMipLevel = 0;
-          entry.mipLevelCount = undefined;
-          entry.baseArrayLayer = 0;
-          entry.arrayLayerCount = undefined;
-          entry.usage = undefined;
-          entry.extraViewParams = null;
-          entry.extraViewKey = '';
-          entry.cachedView = null;
-          entry.snapshot = null;
-          entry.version += 1;
+          this._resetBoundSlotEntry(entry);
           cleared += 1;
         }
       }
       if (this._overflowSlots.size > 0) {
         for (const entry of this._overflowSlots.values()) {
           if (entry && entry.bound) {
-            entry.bound = false;
-            entry.handle = null;
-            entry.resource = null;
-            entry.resourceVersion = 0;
-            entry.offset = 0;
-            entry.size = undefined;
-            entry.format = undefined;
-            entry.dimension = undefined;
-            entry.aspect = undefined;
-            entry.baseMipLevel = 0;
-            entry.mipLevelCount = undefined;
-            entry.baseArrayLayer = 0;
-            entry.arrayLayerCount = undefined;
-            entry.usage = undefined;
-            entry.extraViewParams = null;
-            entry.extraViewKey = '';
-            entry.cachedView = null;
-            entry.snapshot = null;
-            entry.version += 1;
+            this._resetBoundSlotEntry(entry);
             cleared += 1;
           }
         }
@@ -3431,13 +1897,6 @@
       return cleared;
     }
 
-    /**
-     * Resolve the live WebGPU resource bound at `slotIndex`, lazily caching
-     * custom `GPUTextureView` objects until the slot or underlying texture changes.
-     *
-     * @param {number} slotIndex
-     * @returns {object | undefined}
-     */
     resolveSlot(slotIndex) {
       this._slotLookups += 1;
       const entry = this._getSlotEntry(slotIndex);
@@ -3451,7 +1910,7 @@
         return undefined;
       }
       if (entry.kind === 'buffer') {
-        return this.buffers.get(entry.handle);
+        return this.buffers.get(entry.handle) || this.materializeBuffer(entry.handle);
       }
       if (entry.kind === 'texture' || entry.kind === 'textureView') {
         const hasCustomView =
@@ -3471,23 +1930,7 @@
           if (!tex || typeof tex.createView !== 'function') {
             return undefined;
           }
-          const viewDesc = {};
-          if (entry.format !== undefined) viewDesc.format = entry.format;
-          if (entry.dimension !== undefined) viewDesc.dimension = entry.dimension;
-          if (entry.aspect !== undefined) viewDesc.aspect = entry.aspect;
-          if (entry.baseMipLevel !== 0 || entry.mipLevelCount !== undefined) {
-            viewDesc.baseMipLevel = entry.baseMipLevel;
-          }
-          if (entry.mipLevelCount !== undefined) {
-            viewDesc.mipLevelCount = entry.mipLevelCount;
-          }
-          if (entry.baseArrayLayer !== 0 || entry.arrayLayerCount !== undefined) {
-            viewDesc.baseArrayLayer = entry.baseArrayLayer;
-          }
-          if (entry.arrayLayerCount !== undefined) {
-            viewDesc.arrayLayerCount = entry.arrayLayerCount;
-          }
-          if (entry.usage !== undefined) viewDesc.usage = entry.usage;
+          const viewDesc = buildCustomSlotViewDescriptor(entry);
           const guarded = this._sanitizeViewDescriptorForTexture(tex, viewDesc, entry.handle);
           entry.cachedView = tex.createView(guarded.viewDesc);
           const texGen = this._liveResourceGenerations.texture.get(entry.handle) || 0;
@@ -3504,6 +1947,7 @@
       }
       return (
         this.buffers.get(entry.handle) ||
+        this.materializeBuffer(entry.handle) ||
         this.textureViews.get(entry.handle) ||
         this.samplers.get(entry.handle) ||
         this.shaderModules.get(entry.handle)
@@ -3514,14 +1958,6 @@
       return this.resolveSlot(slotIndex);
     }
 
-    /**
-     * Build a WebGPU `GPUBindGroupEntry` (`{ binding, resource }`) for `slotIndex`.
-     * Returns `null` if the slot is unbound or its underlying resource is missing.
-     *
-     * @param {number} binding
-     * @param {number} slotIndex
-     * @returns {{ binding: number, resource: object } | null}
-     */
     getBindGroupEntry(binding, slotIndex) {
       const entry = this._getSlotEntry(slotIndex);
       if (!entry || !entry.bound) {
@@ -3542,13 +1978,6 @@
       return { binding, resource: res };
     }
 
-    /**
-     * Capture a compact version stamp for a list of descriptor slots so a
-     * downstream bind-group cache can validate in O(1) via `isBindGroupCacheValid`.
-     *
-     * @param {Array<number> | Uint32Array} slotIndices
-     * @returns {{ tableVersion: number, slots: number[], versions: number[] }}
-     */
     captureSlotVersions(slotIndices) {
       const len = slotIndices ? slotIndices.length : 0;
       const slots = new Array(len);
@@ -3565,15 +1994,6 @@
       };
     }
 
-    /**
-     * O(1) bind-group cache validation against a version stamp returned by
-     * `captureSlotVersions()`. Fast-paths on a single `tableVersion` equality
-     * check; if an unrelated slot moved `tableVersion`, checks only the stamped
-     * slots and fast-forwards `snapshot.tableVersion` on match.
-     *
-     * @param {{ tableVersion: number, slots: number[], versions: number[] } | null | undefined} snapshot
-     * @returns {boolean}
-     */
     isSlotSnapshotValid(snapshot) {
       if (!snapshot || typeof snapshot !== 'object') {
         return false;
@@ -3599,13 +2019,6 @@
       return this.isSlotSnapshotValid(snapshot);
     }
 
-    /**
-     * Build a compact deterministic version key string for a list of slots
-     * (useful as an LRU bind-group cache key).
-     *
-     * @param {Array<number> | Uint32Array} slotIndices
-     * @returns {string}
-     */
     getSlotVersionKey(slotIndices) {
       if (!slotIndices || slotIndices.length === 0) {
         return '';
@@ -3620,7 +2033,7 @@
     }
 
     // -------------------------------------------------------------------------
-    // Generation-stamped bounded LRU GPUBindGroup cache (W267 / #1129 / #1077)
+    // Generation-stamped bounded LRU GPUBindGroup cache (delegated to lruMod)
     // -------------------------------------------------------------------------
 
     get maxBindGroups() {
@@ -3628,451 +2041,70 @@
     }
 
     _getNumericLayoutId(layout) {
-      if (layout && typeof layout === 'object' && this._layoutIds !== null) {
-        let id = this._layoutIds.get(layout);
-        if (id === undefined) {
-          id = this._nextLayoutId;
-          this._nextLayoutId += 1;
-          this._layoutIds.set(layout, id);
-        }
-        return id;
-      }
-      if (typeof layout === 'string' || typeof layout === 'number') {
-        let id = this._primitiveLayoutIds.get(layout);
-        if (id === undefined) {
-          id = this._nextLayoutId;
-          this._nextLayoutId += 1;
-          this._primitiveLayoutIds.set(layout, id);
-        }
-        return id;
-      }
-      return 0;
+      return getLru().getNumericLayoutIdOnTable(this, layout);
     }
 
     _getLayoutId(layout) {
-      if (typeof layout === 'string' || typeof layout === 'number') {
-        return `p:${layout}`;
-      }
-      if (layout && typeof layout === 'object' && this._layoutIds !== null) {
-        let id = this._layoutIds.get(layout);
-        if (id === undefined) {
-          id = this._nextLayoutId;
-          this._nextLayoutId += 1;
-          this._layoutIds.set(layout, id);
-        }
-        return `o:${id}`;
-      }
-      return 'null';
-    }
-
-    _normalizeGenerationBucketFast(kind) {
-      if (
-        kind === 'buffer' ||
-        kind === 'texture' ||
-        kind === 'textureView' ||
-        kind === 'sampler' ||
-        kind === 'shaderModule'
-      ) {
-        return kind;
-      }
-      return this._normalizeGenerationBucket(kind);
+      return getLru().getLayoutIdOnTable(this, layout);
     }
 
     _detachFastBgSlot(entry) {
-      if (!entry) {
-        return;
-      }
-      entry.evicted = true;
-      const idx = entry.fastSlotIndex;
-      if (idx >= 0 && this._fastBgSlots !== null) {
-        const slot = this._fastBgSlots[idx];
-        if (slot !== null && slot.cacheEntry === entry) {
-          slot.occupied = false;
-          slot.cacheEntry = null;
-          slot.cacheKey = null;
-        }
-        entry.fastSlotIndex = -1;
-      }
+      return getLru().detachFastBgSlotOnTable(this, entry);
     }
 
     _getExternalObjectId(obj) {
-      if (obj && typeof obj === 'object' && this._externalObjectIds !== null) {
-        let id = this._externalObjectIds.get(obj);
-        if (id === undefined) {
-          id = this._nextExternalObjectId;
-          this._nextExternalObjectId += 1;
-          this._externalObjectIds.set(obj, id);
-        }
-        return id;
-      }
-      return 0;
+      return getLru().getExternalObjectIdOnTable(this, obj);
     }
 
     _addBindGroupResourceRefs(cacheKey, stamps) {
-      for (let i = 0; i < stamps.length; i += 1) {
-        const refKey = this._resourceRefKey(stamps[i].kind, stamps[i].handle);
-        let keySet = this._bindGroupResourceRefs.get(refKey);
-        if (keySet === undefined) {
-          keySet = new Set();
-          this._bindGroupResourceRefs.set(refKey, keySet);
-        }
-        keySet.add(cacheKey);
-      }
+      return getLru().addBindGroupResourceRefsOnTable(this, cacheKey, stamps);
     }
 
     _removeBindGroupResourceRefs(cacheKey, stamps) {
-      for (let i = 0; i < stamps.length; i += 1) {
-        const refKey = this._resourceRefKey(stamps[i].kind, stamps[i].handle);
-        const keySet = this._bindGroupResourceRefs.get(refKey);
-        if (keySet !== undefined) {
-          keySet.delete(cacheKey);
-          if (keySet.size === 0) {
-            this._bindGroupResourceRefs.delete(refKey);
-          }
-        }
-      }
+      return getLru().removeBindGroupResourceRefsOnTable(this, cacheKey, stamps);
     }
 
     _evictBindGroupEntry(cacheKey, entry, reason) {
-      if (!this._bindGroupCache.has(cacheKey)) {
-        return false;
-      }
-      this._bindGroupCache.delete(cacheKey);
-      this._detachFastBgSlot(entry);
-      if (entry && Array.isArray(entry.stamps)) {
-        this._removeBindGroupResourceRefs(cacheKey, entry.stamps);
-      }
-      if (reason === 'stale') {
-        this._staleBindGroupEvictions += 1;
-      } else if (reason === 'lru') {
-        this._lruBindGroupEvictions += 1;
-      }
-      return true;
+      return getLru().evictBindGroupEntryOnTable(this, cacheKey, entry, reason);
     }
 
     _invalidateBindGroupsForBucketHandle(bucket, handle) {
-      const refKey = this._resourceRefKey(bucket, handle);
-      const keySet = this._bindGroupResourceRefs.get(refKey);
-      if (keySet === undefined || keySet.size === 0) {
-        return 0;
-      }
-      const keysToEvict = Array.from(keySet);
-      let evicted = 0;
-      for (let i = 0; i < keysToEvict.length; i += 1) {
-        const cacheKey = keysToEvict[i];
-        const entry = this._bindGroupCache.get(cacheKey);
-        if (entry !== undefined && this._evictBindGroupEntry(cacheKey, entry, 'stale')) {
-          evicted += 1;
-        }
-      }
-      return evicted;
+      return getLru().invalidateBindGroupsForBucketHandleOnTable(this, bucket, handle);
     }
 
-    /**
-     * Proactively evict all cached `GPUBindGroup` entries referencing
-     * `(kind, handle)` (including child views when `kind` is `'texture'`).
-     *
-     * @param {string} kind
-     * @param {number} handle
-     * @returns {number} Number of stale bind groups evicted.
-     */
     invalidateBindGroupsForResource(kind, handle) {
-      if (handle === null || handle === undefined) {
-        return 0;
-      }
-      const bucket = this._normalizeGenerationBucket(kind);
-      if (bucket === null) {
-        return 0;
-      }
-      let evicted = this._invalidateBindGroupsForBucketHandle(bucket, handle);
-      if (bucket === 'texture') {
-        evicted += this._invalidateBindGroupsForBucketHandle('textureView', handle);
-        const childViews = this._textureChildViews.get(handle);
-        if (childViews !== undefined) {
-          for (const childViewId of Array.from(childViews)) {
-            if (childViewId !== handle) {
-              evicted += this._invalidateBindGroupsForBucketHandle('textureView', childViewId);
-            }
-          }
-        }
-      }
-      return evicted;
+      return getLru().invalidateBindGroupsForResourceOnTable(this, kind, handle);
     }
 
     _isBindGroupEntryValid(entry) {
-      if (!entry) {
-        return false;
-      }
-      const stamps = entry.stamps;
-      for (let i = 0; i < stamps.length; i += 1) {
-        const stamp = stamps[i];
-        const liveMap = this._liveResourceGenerations[stamp.kind];
-        if (!liveMap || liveMap.get(stamp.handle) !== stamp.generation) {
-          return false;
-        }
-      }
-      if (entry.directResources && entry.directResources.length > 0) {
-        for (let i = 0; i < entry.directResources.length; i += 1) {
-          const res = entry.directResources[i];
-          if (!res || res.destroyed === true) {
-            return false;
-          }
-          if (res.buffer && res.buffer.destroyed === true) {
-            return false;
-          }
-          if (this._objectOrigin !== null) {
-            const origin = this._objectOrigin.get(res);
-            if (origin !== undefined) {
-              const liveMap = this._liveResourceGenerations[origin.kind];
-              if (!liveMap || liveMap.get(origin.handle) !== origin.generation) {
-                return false;
-              }
-              if (origin.parentTextureHandle !== undefined) {
-                if (
-                  this._liveResourceGenerations.texture.get(origin.parentTextureHandle) !==
-                  origin.parentTextureGeneration
-                ) {
-                  return false;
-                }
-              }
-            }
-          }
-        }
-      }
-      if (entry.slotSnapshot && !this.isSlotSnapshotValid(entry.slotSnapshot)) {
-        return false;
-      }
-      return true;
+      return getLru().isBindGroupEntryValidOnTable(this, entry);
     }
 
     _appendStamp(stamps, seenKeys, kind, handle, generation, directResources) {
-      const bucket = this._normalizeGenerationBucket(kind);
-      if (bucket === null || handle === null || handle === undefined) {
-        return;
-      }
-      const refKey = this._resourceRefKey(bucket, handle);
-      if (!seenKeys.has(refKey)) {
-        seenKeys.add(refKey);
-        stamps.push({ kind: bucket, handle, generation });
-      }
-      if (directResources) {
-        const liveGen = this._liveResourceGenerations[bucket].get(handle);
-        if (liveGen !== undefined && liveGen === generation) {
-          if (bucket === 'buffer') {
-            const b = this.buffers.get(handle);
-            if (b) directResources.push(b);
-          } else if (bucket === 'texture') {
-            const t = this.textures.get(handle);
-            if (t) directResources.push(t);
-          } else if (bucket === 'textureView') {
-            const v = this.textureViews.get(handle);
-            if (v) directResources.push(v);
-          } else if (bucket === 'sampler') {
-            const s = this.samplers.get(handle);
-            if (s) directResources.push(s);
-          }
-        }
-      }
-      if (bucket === 'textureView') {
-        const parentTexId = this._textureViewParents.get(handle);
-        if (parentTexId !== undefined) {
-          const parentKey = this._resourceRefKey('texture', parentTexId);
-          if (!seenKeys.has(parentKey)) {
-            const parentGen = this._liveResourceGenerations.texture.get(parentTexId) || 0;
-            seenKeys.add(parentKey);
-            stamps.push({ kind: 'texture', handle: parentTexId, generation: parentGen });
-            if (directResources) {
-              const parentTex = this.textures.get(parentTexId);
-              if (parentTex) directResources.push(parentTex);
-            }
-          }
-        }
-      }
+      return getLru().appendStampOnTable(
+        this,
+        stamps,
+        seenKeys,
+        kind,
+        handle,
+        generation,
+        directResources
+      );
     }
 
     _normalizeBindGroupStamps(resourceRefs, requireLive) {
-      const stamps = [];
-      const seenKeys = new Set();
-      const directResources = [];
-      const slotIndices = [];
-
-      if (!Array.isArray(resourceRefs)) {
-        return { ok: true, stamps, directResources, slotSnapshot: null };
-      }
-
-      for (let i = 0; i < resourceRefs.length; i += 1) {
-        const ref = resourceRefs[i];
-        if (ref === null || ref === undefined) {
-          continue;
-        }
-        if (Array.isArray(ref)) {
-          const bucket = this._normalizeGenerationBucket(ref[0]);
-          const handle = ref[1];
-          if (bucket === null || typeof handle !== 'number') {
-            continue;
-          }
-          const explicitGen = ref.length >= 3 && typeof ref[2] === 'number' ? ref[2] : undefined;
-          const liveGen = this._liveResourceGenerations[bucket].get(handle);
-          if (requireLive && (liveGen === undefined || (explicitGen !== undefined && explicitGen !== liveGen))) {
-            this._missingLookups += 1;
-            return { ok: false, stamps: [], directResources: [], slotSnapshot: null };
-          }
-          const gen = explicitGen !== undefined ? explicitGen : liveGen !== undefined ? liveGen : 0;
-          this._appendStamp(stamps, seenKeys, bucket, handle, gen, directResources);
-          continue;
-        }
-        if (typeof ref === 'object') {
-          if (ref.slot !== undefined && isValidSlotIndex(ref.slot)) {
-            const slotEntry = this._getSlotEntry(ref.slot);
-            if (!slotEntry || !slotEntry.bound) {
-              if (requireLive) {
-                this._missingLookups += 1;
-                return { ok: false, stamps: [], directResources: [], slotSnapshot: null };
-              }
-              continue;
-            }
-            slotIndices.push(ref.slot);
-            if (slotEntry.resource !== null) {
-              if (requireLive && slotEntry.resource.destroyed === true) {
-                return { ok: false, stamps: [], directResources: [], slotSnapshot: null };
-              }
-              directResources.push(slotEntry.resource);
-              if (this._objectOrigin !== null) {
-                const origin = this._objectOrigin.get(slotEntry.resource);
-                if (origin !== undefined) {
-                  if (requireLive && !this.isResourceGenerationCurrent(origin.kind, origin.handle, origin.generation)) {
-                    return { ok: false, stamps: [], directResources: [], slotSnapshot: null };
-                  }
-                  this._appendStamp(stamps, seenKeys, origin.kind, origin.handle, origin.generation, null);
-                }
-              }
-            } else if (slotEntry.handle !== null) {
-              const bucket = this._normalizeGenerationBucket(slotEntry.kind);
-              if (bucket !== null) {
-                const liveGen = this._liveResourceGenerations[bucket].get(slotEntry.handle);
-                if (requireLive && liveGen === undefined) {
-                  this._missingLookups += 1;
-                  return { ok: false, stamps: [], directResources: [], slotSnapshot: null };
-                }
-                this._appendStamp(
-                  stamps,
-                  seenKeys,
-                  bucket,
-                  slotEntry.handle,
-                  liveGen !== undefined ? liveGen : 0,
-                  directResources
-                );
-                if (bucket === 'texture') {
-                  const viewGen = this._liveResourceGenerations.textureView.get(slotEntry.handle);
-                  if (viewGen !== undefined) {
-                    this._appendStamp(stamps, seenKeys, 'textureView', slotEntry.handle, viewGen, directResources);
-                  }
-                }
-              }
-            }
-            continue;
-          }
-
-          if (ref.handle !== undefined || ref.id !== undefined || ref.resourceId !== undefined) {
-            const handle =
-              ref.handle !== undefined
-                ? ref.handle
-                : ref.id !== undefined
-                  ? ref.id
-                  : ref.resourceId;
-            const bucket = this._normalizeGenerationBucket(ref.kind);
-            if (bucket !== null && typeof handle === 'number') {
-              const explicitGen = typeof ref.generation === 'number' ? ref.generation : undefined;
-              const liveGen = this._liveResourceGenerations[bucket].get(handle);
-              if (requireLive && (liveGen === undefined || (explicitGen !== undefined && explicitGen !== liveGen))) {
-                this._missingLookups += 1;
-                return { ok: false, stamps: [], directResources: [], slotSnapshot: null };
-              }
-              const gen = explicitGen !== undefined ? explicitGen : liveGen !== undefined ? liveGen : 0;
-              this._appendStamp(stamps, seenKeys, bucket, handle, gen, directResources);
-              if (bucket === 'texture') {
-                const viewGen = this._liveResourceGenerations.textureView.get(handle);
-                if (viewGen !== undefined) {
-                  this._appendStamp(stamps, seenKeys, 'textureView', handle, viewGen, directResources);
-                }
-              }
-              continue;
-            }
-          }
-
-          // Direct GPU resource object (or { buffer } binding wrapper).
-          const targetObj = ref.buffer && typeof ref.buffer === 'object' ? ref.buffer : ref;
-          if (requireLive && targetObj.destroyed === true) {
-            return { ok: false, stamps: [], directResources: [], slotSnapshot: null };
-          }
-          directResources.push(targetObj);
-          if (this._objectOrigin !== null) {
-            const origin = this._objectOrigin.get(targetObj);
-            if (origin !== undefined) {
-              if (requireLive && !this.isResourceGenerationCurrent(origin.kind, origin.handle, origin.generation)) {
-                return { ok: false, stamps: [], directResources: [], slotSnapshot: null };
-              }
-              if (
-                requireLive &&
-                origin.parentTextureHandle !== undefined &&
-                !this.isResourceGenerationCurrent(
-                  'texture',
-                  origin.parentTextureHandle,
-                  origin.parentTextureGeneration
-                )
-              ) {
-                return { ok: false, stamps: [], directResources: [], slotSnapshot: null };
-              }
-              this._appendStamp(stamps, seenKeys, origin.kind, origin.handle, origin.generation, null);
-              if (origin.parentTextureHandle !== undefined) {
-                this._appendStamp(
-                  stamps,
-                  seenKeys,
-                  'texture',
-                  origin.parentTextureHandle,
-                  origin.parentTextureGeneration,
-                  null
-                );
-              }
-            }
-          }
-        }
-      }
-
-      const slotSnapshot = slotIndices.length > 0 ? this.captureSlotVersions(slotIndices) : null;
-      return { ok: true, stamps, directResources, slotSnapshot };
+      return getLru().normalizeBindGroupStampsOnTable(this, resourceRefs, requireLive);
     }
 
     _storeBindGroupEntryRecord(cacheKey, bindGroup, stamps, directResources, slotSnapshot) {
-      if (this._maxBindGroups === 0) {
-        return null;
-      }
-
-      const existing = this._bindGroupCache.get(cacheKey);
-      if (existing !== undefined) {
-        this._detachFastBgSlot(existing);
-        this._removeBindGroupResourceRefs(cacheKey, existing.stamps);
-        this._bindGroupCache.delete(cacheKey);
-      } else {
-        while (this._bindGroupCache.size >= this._maxBindGroups) {
-          const oldestKey = this._bindGroupCache.keys().next().value;
-          const oldestEntry = this._bindGroupCache.get(oldestKey);
-          this._evictBindGroupEntry(oldestKey, oldestEntry, 'lru');
-        }
-      }
-
-      const entry = {
-        key: cacheKey,
+      return getLru().storeBindGroupEntryRecordOnTable(
+        this,
+        cacheKey,
         bindGroup,
         stamps,
         directResources,
-        slotSnapshot,
-        fastSlotIndex: -1,
-        evicted: false,
-      };
-      this._bindGroupCache.set(cacheKey, entry);
-      this._addBindGroupResourceRefs(cacheKey, stamps);
-      return entry;
+        slotSnapshot
+      );
     }
 
     _storeBindGroupEntry(cacheKey, bindGroup, stamps, directResources, slotSnapshot) {
@@ -4082,1215 +2114,69 @@
       );
     }
 
-    /**
-     * Store a `GPUBindGroup` in the bounded LRU cache stamped with the exact
-     * `(handle, generation)` tuples of its referenced resources.
-     *
-     * @param {string | number} key
-     * @param {object} bindGroup
-     * @param {Array<object | Array>} [resourceRefs]
-     * @returns {boolean}
-     */
     setBindGroup(key, bindGroup, resourceRefs = []) {
-      if (key === null || key === undefined) {
-        throw new TypeError('ResourceTable setBindGroup requires a non-null cache key');
-      }
-      if (!bindGroup || typeof bindGroup !== 'object') {
-        throw new TypeError('ResourceTable setBindGroup requires a bindGroup object');
-      }
-      const cacheKey = String(key);
-      const normalized = this._normalizeBindGroupStamps(resourceRefs, false);
-      return this._storeBindGroupEntry(
-        cacheKey,
-        bindGroup,
-        normalized.stamps,
-        normalized.directResources,
-        normalized.slotSnapshot
-      );
+      return getLru().setBindGroupOnTable(this, key, bindGroup, resourceRefs);
     }
 
-    /**
-     * Look up a cached `GPUBindGroup` by key. Automatically validates every
-     * stamped `(handle, generation)` tuple and direct resource state; stale
-     * entries are evicted immediately (`staleBindGroupEvictions += 1`).
-     * Valid hits refresh LRU recency.
-     *
-     * @param {string | number} key
-     * @returns {object | undefined}
-     */
     getBindGroup(key) {
-      if (key === null || key === undefined) {
-        this._bindGroupMisses += 1;
-        return undefined;
-      }
-      const cacheKey = String(key);
-      const entry = this._bindGroupCache.get(cacheKey);
-      if (entry === undefined) {
-        this._bindGroupMisses += 1;
-        return undefined;
-      }
-      if (!this._isBindGroupEntryValid(entry)) {
-        this._evictBindGroupEntry(cacheKey, entry, 'stale');
-        this._bindGroupMisses += 1;
-        return undefined;
-      }
-      if (this._bindGroupCache.size > 1) {
-        this._bindGroupCache.delete(cacheKey);
-        this._bindGroupCache.set(cacheKey, entry);
-      }
-      this._bindGroupHits += 1;
-      return entry.bindGroup;
+      return getLru().getBindGroupOnTable(this, key);
     }
 
-    /**
-     * Non-mutating predicate returning `true` iff `key` is cached and all its
-     * resource generation stamps are still live.
-     *
-     * @param {string | number} key
-     * @returns {boolean}
-     */
     hasBindGroup(key) {
-      if (key === null || key === undefined) {
-        return false;
-      }
-      const entry = this._bindGroupCache.get(String(key));
-      return entry !== undefined && this._isBindGroupEntryValid(entry);
+      return getLru().hasBindGroupOnTable(this, key);
     }
 
-    /**
-     * Non-mutating inspection helper returning the stamped `(kind, handle, generation)`
-     * tuples and current validity for a cached bind group entry.
-     *
-     * @param {string | number} key
-     * @returns {{ key: string, stamps: Array<{ kind: string, handle: number, generation: number }>, valid: boolean } | undefined}
-     */
     getBindGroupMeta(key) {
-      if (key === null || key === undefined) {
-        return undefined;
-      }
-      const cacheKey = String(key);
-      const entry = this._bindGroupCache.get(cacheKey);
-      if (entry === undefined) {
-        return undefined;
-      }
-      return {
-        key: cacheKey,
-        stamps: entry.stamps.map((s) => ({
-          kind: s.kind,
-          handle: s.handle,
-          generation: s.generation,
-        })),
-        valid: this._isBindGroupEntryValid(entry),
-      };
+      return getLru().getBindGroupMetaOnTable(this, key);
     }
 
     deleteBindGroup(key) {
-      if (key === null || key === undefined) {
-        return false;
-      }
-      const cacheKey = String(key);
-      const entry = this._bindGroupCache.get(cacheKey);
-      if (entry === undefined) {
-        return false;
-      }
-      return this._evictBindGroupEntry(cacheKey, entry, 'explicit');
+      return getLru().deleteBindGroupOnTable(this, key);
     }
 
     clearBindGroups() {
-      const count = this._bindGroupCache.size;
-      if (this._fastBgSlots !== null) {
-        for (let i = 0; i < this._fastBgSlots.length; i += 1) {
-          const slot = this._fastBgSlots[i];
-          if (slot !== null && slot.occupied) {
-            if (slot.cacheEntry !== null) {
-              slot.cacheEntry.evicted = true;
-              slot.cacheEntry.fastSlotIndex = -1;
-            }
-            slot.occupied = false;
-            slot.cacheEntry = null;
-            slot.cacheKey = null;
-          }
-        }
-      }
-      this._bindGroupCache.clear();
-      this._bindGroupResourceRefs.clear();
-      return count;
+      return getLru().clearBindGroupsOnTable(this);
     }
 
-    /**
-     * Sweep cached bind groups and evict any entries whose resource generations
-     * advanced or whose underlying GPU objects were destroyed externally.
-     *
-     * @returns {number} Number of stale entries evicted.
-     */
     evictStaleBindGroups() {
-      let evicted = 0;
-      for (const [cacheKey, entry] of Array.from(this._bindGroupCache.entries())) {
-        if (!this._isBindGroupEntryValid(entry)) {
-          if (this._evictBindGroupEntry(cacheKey, entry, 'stale')) {
-            evicted += 1;
-          }
-        }
-      }
-      return evicted;
+      return getLru().evictStaleBindGroupsOnTable(this);
     }
 
     _resolveBindGroupEntries(rawEntries, rawSlots) {
-      const normalizedItems = [];
-      if (Array.isArray(rawEntries)) {
-        for (let i = 0; i < rawEntries.length; i += 1) {
-          normalizedItems.push(rawEntries[i]);
-        }
-      } else if (Array.isArray(rawSlots)) {
-        for (let i = 0; i < rawSlots.length; i += 1) {
-          normalizedItems.push({ binding: i, slot: rawSlots[i] });
-        }
-      }
-
-      const sorted = normalizedItems.slice().sort((a, b) => (a.binding || 0) - (b.binding || 0));
-      const gpuEntries = [];
-      const stamps = [];
-      const seenKeys = new Set();
-      const directResources = [];
-      const slotIndices = [];
-      const keyParts = [];
-
-      for (let i = 0; i < sorted.length; i += 1) {
-        const item = sorted[i];
-        if (!item || typeof item !== 'object') {
-          return { ok: false, reason: 'invalid_entry' };
-        }
-        const binding = Number(item.binding) || 0;
-
-        // Mode 1: ResourceTable slot index.
-        if (item.slot !== undefined) {
-          const slotIdx = item.slot;
-          const slotEntry = this._getSlotEntry(slotIdx);
-          if (!slotEntry || !slotEntry.bound) {
-            this._missingLookups += 1;
-            return { ok: false, reason: 'missing_slot', id: slotIdx };
-          }
-          const bgEntry = this.getBindGroupEntry(binding, slotIdx);
-          if (!bgEntry) {
-            return { ok: false, reason: 'missing_slot_resource', id: slotIdx };
-          }
-          const resolvedObj =
-            bgEntry.resource && bgEntry.resource.buffer ? bgEntry.resource.buffer : bgEntry.resource;
-          if (!resolvedObj || resolvedObj.destroyed === true) {
-            return { ok: false, reason: 'destroyed_resource', id: slotIdx };
-          }
-          slotIndices.push(slotIdx);
-          directResources.push(resolvedObj);
-          if (slotEntry.handle !== null) {
-            const bucket = this._normalizeGenerationBucket(slotEntry.kind);
-            if (bucket !== null) {
-              const liveGen = this._liveResourceGenerations[bucket].get(slotEntry.handle);
-              if (liveGen === undefined) {
-                return { ok: false, reason: 'destroyed_resource', id: slotEntry.handle };
-              }
-              this._appendStamp(stamps, seenKeys, bucket, slotEntry.handle, liveGen, directResources);
-              if (bucket === 'texture') {
-                const viewGen = this._liveResourceGenerations.textureView.get(slotEntry.handle);
-                if (viewGen !== undefined) {
-                  this._appendStamp(stamps, seenKeys, 'textureView', slotEntry.handle, viewGen, directResources);
-                }
-              }
-            }
-          } else if (this._objectOrigin !== null) {
-            const origin = this._objectOrigin.get(resolvedObj);
-            if (origin !== undefined) {
-              if (!this.isResourceGenerationCurrent(origin.kind, origin.handle, origin.generation)) {
-                return { ok: false, reason: 'stale_resource', id: origin.handle };
-              }
-              this._appendStamp(stamps, seenKeys, origin.kind, origin.handle, origin.generation, null);
-            }
-          }
-          gpuEntries.push(bgEntry);
-          keyParts.push(
-            `${binding}:slot:${slotIdx}:${slotEntry.kind}:${slotEntry.handle !== null ? slotEntry.handle : this._getExternalObjectId(resolvedObj)}:${slotEntry.offset}:${slotEntry.size !== undefined ? slotEntry.size : -1}`
-          );
-          continue;
-        }
-
-        // Mode 2: ResourceTable handle descriptor ({ binding, kind, handle, offset?, size? }).
-        if (item.handle !== undefined || item.id !== undefined || item.resourceId !== undefined) {
-          const handle =
-            item.handle !== undefined
-              ? item.handle
-              : item.id !== undefined
-                ? item.id
-                : item.resourceId;
-          const bucket = this._normalizeGenerationBucket(item.kind);
-          if (bucket === null || typeof handle !== 'number') {
-            return { ok: false, reason: 'invalid_handle_entry', id: handle };
-          }
-          const liveGen = this._liveResourceGenerations[bucket].get(handle);
-          if (liveGen === undefined) {
-            this._missingLookups += 1;
-            return { ok: false, reason: 'missing_resource', id: handle };
-          }
-
-          if (bucket === 'buffer') {
-            const buf = this.buffers.get(handle);
-            if (!buf || buf.destroyed === true) {
-              this.invalidateBindGroupsForResource('buffer', handle);
-              this._missingLookups += 1;
-              return { ok: false, reason: 'destroyed_buffer', id: handle };
-            }
-            const offset =
-              item.offset !== undefined && Number.isFinite(Number(item.offset))
-                ? Math.max(0, Math.floor(Number(item.offset)))
-                : 0;
-            const size =
-              item.size !== undefined && Number.isFinite(Number(item.size))
-                ? Math.max(0, Math.floor(Number(item.size)))
-                : undefined;
-            const bufBinding = { buffer: buf, offset };
-            if (size !== undefined) {
-              bufBinding.size = size;
-            }
-            gpuEntries.push({ binding, resource: bufBinding });
-            this._appendStamp(stamps, seenKeys, 'buffer', handle, liveGen, directResources);
-            keyParts.push(`${binding}:buffer:${handle}:${offset}:${size !== undefined ? size : -1}`);
-            continue;
-          }
-
-          if (bucket === 'texture' || bucket === 'textureView') {
-            const view = this.textureViews.get(handle);
-            const parentTexId =
-              bucket === 'texture' ? handle : this._textureViewParents.get(handle);
-            const parentTex = parentTexId !== undefined ? this.textures.get(parentTexId) : undefined;
-            if (!view || view.destroyed === true || (parentTex && parentTex.destroyed === true)) {
-              if (parentTexId !== undefined) {
-                this.invalidateBindGroupsForResource('texture', parentTexId);
-              } else {
-                this.invalidateBindGroupsForResource(bucket, handle);
-              }
-              this._missingLookups += 1;
-              return { ok: false, reason: 'destroyed_texture', id: handle };
-            }
-            if (parentTexId !== undefined && !this._liveResourceGenerations.texture.has(parentTexId)) {
-              this.invalidateBindGroupsForResource('texture', parentTexId);
-              this._missingLookups += 1;
-              return { ok: false, reason: 'destroyed_texture', id: parentTexId };
-            }
-            gpuEntries.push({ binding, resource: view });
-            this._appendStamp(stamps, seenKeys, bucket, handle, liveGen, directResources);
-            if (bucket === 'texture') {
-              const viewGen = this._liveResourceGenerations.textureView.get(handle);
-              if (viewGen !== undefined) {
-                this._appendStamp(stamps, seenKeys, 'textureView', handle, viewGen, directResources);
-              }
-            }
-            keyParts.push(`${binding}:${bucket}:${handle}`);
-            continue;
-          }
-
-          if (bucket === 'sampler') {
-            const sampler = this.samplers.get(handle);
-            if (!sampler || sampler.destroyed === true) {
-              this.invalidateBindGroupsForResource('sampler', handle);
-              this._missingLookups += 1;
-              return { ok: false, reason: 'destroyed_sampler', id: handle };
-            }
-            gpuEntries.push({ binding, resource: sampler });
-            this._appendStamp(stamps, seenKeys, 'sampler', handle, liveGen, directResources);
-            keyParts.push(`${binding}:sampler:${handle}`);
-            continue;
-          }
-        }
-
-        // Mode 3: Direct WebGPU GPUBindGroupEntry ({ binding, resource }).
-        const resource = item.resource;
-        if (!resource || typeof resource !== 'object') {
-          return { ok: false, reason: 'missing_direct_resource' };
-        }
-        const isBufferBinding = Boolean(resource.buffer && typeof resource.buffer === 'object');
-        const targetObj = isBufferBinding ? resource.buffer : resource;
-        let origin = this._objectOrigin !== null ? this._objectOrigin.get(targetObj) : undefined;
-        if (targetObj.destroyed === true || resource.destroyed === true) {
-          if (origin !== undefined) {
-            this.invalidateBindGroupsForResource(origin.kind, origin.handle);
-          } else {
-            this.evictStaleBindGroups();
-          }
-          return { ok: false, reason: 'destroyed_direct_resource' };
-        }
-
-        if (origin !== undefined) {
-          if (!this.isResourceGenerationCurrent(origin.kind, origin.handle, origin.generation)) {
-            this.invalidateBindGroupsForResource(origin.kind, origin.handle);
-            return { ok: false, reason: 'stale_direct_resource', id: origin.handle };
-          }
-          if (origin.parentTextureHandle !== undefined) {
-            if (
-              !this.isResourceGenerationCurrent(
-                'texture',
-                origin.parentTextureHandle,
-                origin.parentTextureGeneration
-              )
-            ) {
-              this.invalidateBindGroupsForResource('texture', origin.parentTextureHandle);
-              return { ok: false, reason: 'stale_direct_texture', id: origin.parentTextureHandle };
-            }
-            const parentTex = this.textures.get(origin.parentTextureHandle);
-            if (parentTex && parentTex.destroyed === true) {
-              this.invalidateBindGroupsForResource('texture', origin.parentTextureHandle);
-              return { ok: false, reason: 'destroyed_direct_texture', id: origin.parentTextureHandle };
-            }
-            if (parentTex) {
-              directResources.push(parentTex);
-            }
-          }
-          this._appendStamp(stamps, seenKeys, origin.kind, origin.handle, origin.generation, null);
-          if (origin.parentTextureHandle !== undefined) {
-            this._appendStamp(
-              stamps,
-              seenKeys,
-              'texture',
-              origin.parentTextureHandle,
-              origin.parentTextureGeneration,
-              null
-            );
-          }
-          directResources.push(targetObj);
-          if (isBufferBinding) {
-            const offset = resource.offset !== undefined ? Math.max(0, Math.floor(Number(resource.offset))) : 0;
-            const size = resource.size !== undefined ? Math.max(0, Math.floor(Number(resource.size))) : -1;
-            keyParts.push(`${binding}:${origin.kind}:${origin.handle}:${offset}:${size}`);
-          } else {
-            keyParts.push(`${binding}:${origin.kind}:${origin.handle}`);
-          }
-        } else {
-          directResources.push(targetObj);
-          const extId = this._getExternalObjectId(targetObj);
-          if (isBufferBinding) {
-            const offset = resource.offset !== undefined ? Math.max(0, Math.floor(Number(resource.offset))) : 0;
-            const size = resource.size !== undefined ? Math.max(0, Math.floor(Number(resource.size))) : -1;
-            keyParts.push(`${binding}:ext:${extId}:${offset}:${size}`);
-          } else {
-            keyParts.push(`${binding}:ext:${extId}`);
-          }
-        }
-        gpuEntries.push({ binding, resource });
-      }
-
-      const slotSnapshot = slotIndices.length > 0 ? this.captureSlotVersions(slotIndices) : null;
-      return {
-        ok: true,
-        gpuEntries,
-        stamps,
-        directResources,
-        slotSnapshot,
-        entriesKey: keyParts.join('|'),
-      };
+      return getLru().resolveBindGroupEntriesOnTable(this, rawEntries, rawSlots);
     }
 
     _extractFastBindGroupProbe(entries, slots) {
-      const isSlotsOnly = entries === null && Array.isArray(slots);
-      const list = isSlotsOnly ? slots : Array.isArray(entries) ? entries : null;
-      if (list === null) {
-        return -1;
-      }
-      const count = list.length;
-      if (count > this._probeMaxEntries) {
-        return -1;
-      }
-
-      const bindings = this._probeBindings;
-      const kinds = this._probeKinds;
-      const handles = this._probeHandles;
-      const generations = this._probeGenerations;
-      const offsets = this._probeOffsets;
-      const sizes = this._probeSizes;
-
-      let needsSort = false;
-      let prevBinding = -1;
-
-      for (let i = 0; i < count; i += 1) {
-        let binding;
-        if (isSlotsOnly) {
-          binding = i;
-          const slotIdx = list[i];
-          if (!isValidSlotIndex(slotIdx) || slotIdx > 0xffffffff) {
-            return -1;
-          }
-          const slotEntry = this._getSlotEntry(slotIdx);
-          if (!slotEntry || !slotEntry.bound || slotEntry.version > 0xffffffff) {
-            return -1;
-          }
-          if (!this._isSlotEntryLiveForFastProbe(slotEntry)) {
-            return -1;
-          }
-          bindings[i] = binding;
-          kinds[i] = BG_KIND_SLOT;
-          handles[i] = slotIdx;
-          generations[i] = slotEntry.version;
-          offsets[i] = slotEntry.offset;
-          sizes[i] = slotEntry.size !== undefined ? slotEntry.size : -1;
-        } else {
-          const item = list[i];
-          if (!item || typeof item !== 'object') {
-            return -1;
-          }
-          const rawBinding = item.binding;
-          binding = rawBinding === undefined ? 0 : Number(rawBinding) || 0;
-          if (!Number.isInteger(binding) || binding < 0 || binding > 0xffffffff) {
-            return -1;
-          }
-
-          if (item.slot !== undefined) {
-            const slotIdx = item.slot;
-            if (!isValidSlotIndex(slotIdx) || slotIdx > 0xffffffff) {
-              return -1;
-            }
-            const slotEntry = this._getSlotEntry(slotIdx);
-            if (!slotEntry || !slotEntry.bound || slotEntry.version > 0xffffffff) {
-              return -1;
-            }
-            if (!this._isSlotEntryLiveForFastProbe(slotEntry)) {
-              return -1;
-            }
-            bindings[i] = binding;
-            kinds[i] = BG_KIND_SLOT;
-            handles[i] = slotIdx;
-            generations[i] = slotEntry.version;
-            offsets[i] = slotEntry.offset;
-            sizes[i] = slotEntry.size !== undefined ? slotEntry.size : -1;
-          } else if (
-            item.handle !== undefined ||
-            item.id !== undefined ||
-            item.resourceId !== undefined
-          ) {
-            const handle =
-              item.handle !== undefined
-                ? item.handle
-                : item.id !== undefined
-                  ? item.id
-                  : item.resourceId;
-            const bucket = this._normalizeGenerationBucketFast(item.kind);
-            if (
-              bucket === null ||
-              typeof handle !== 'number' ||
-              !Number.isInteger(handle) ||
-              handle < 0 ||
-              handle > 0xffffffff
-            ) {
-              return -1;
-            }
-            const liveGen = this._liveResourceGenerations[bucket].get(handle);
-            if (liveGen === undefined || liveGen > 0xffffffff) {
-              return -1;
-            }
-
-            if (bucket === 'buffer') {
-              const buf = this.buffers.get(handle);
-              if (!buf || buf.destroyed === true) {
-                return -1;
-              }
-              const rawOff = item.offset;
-              const offset =
-                rawOff !== undefined && Number.isFinite(Number(rawOff))
-                  ? Math.max(0, Math.floor(Number(rawOff)))
-                  : 0;
-              const rawSz = item.size;
-              const size =
-                rawSz !== undefined && Number.isFinite(Number(rawSz))
-                  ? Math.max(0, Math.floor(Number(rawSz)))
-                  : -1;
-              bindings[i] = binding;
-              kinds[i] = BG_KIND_BUFFER;
-              handles[i] = handle;
-              generations[i] = liveGen;
-              offsets[i] = offset;
-              sizes[i] = size;
-            } else if (bucket === 'texture') {
-              const view = this.textureViews.get(handle);
-              const tex = this.textures.get(handle);
-              if (!view || view.destroyed === true || (tex && tex.destroyed === true)) {
-                return -1;
-              }
-              const viewGen = this._liveResourceGenerations.textureView.get(handle);
-              const effGen = viewGen !== undefined ? viewGen : liveGen;
-              if (effGen > 0xffffffff) {
-                return -1;
-              }
-              bindings[i] = binding;
-              kinds[i] = BG_KIND_TEXTURE;
-              handles[i] = handle;
-              generations[i] = effGen;
-              offsets[i] = 0;
-              sizes[i] = -1;
-            } else if (bucket === 'textureView') {
-              const view = this.textureViews.get(handle);
-              const parentTexId = this._textureViewParents.get(handle);
-              const parentTex =
-                parentTexId !== undefined ? this.textures.get(parentTexId) : undefined;
-              if (!view || view.destroyed === true || (parentTex && parentTex.destroyed === true)) {
-                return -1;
-              }
-              if (parentTexId !== undefined && !this._liveResourceGenerations.texture.has(parentTexId)) {
-                return -1;
-              }
-              bindings[i] = binding;
-              kinds[i] = BG_KIND_TEXTURE_VIEW;
-              handles[i] = handle;
-              generations[i] = liveGen;
-              offsets[i] = 0;
-              sizes[i] = -1;
-            } else if (bucket === 'sampler') {
-              const sampler = this.samplers.get(handle);
-              if (!sampler || sampler.destroyed === true) {
-                return -1;
-              }
-              bindings[i] = binding;
-              kinds[i] = BG_KIND_SAMPLER;
-              handles[i] = handle;
-              generations[i] = liveGen;
-              offsets[i] = 0;
-              sizes[i] = -1;
-            } else {
-              return -1;
-            }
-          } else {
-            const resource = item.resource;
-            if (!resource || typeof resource !== 'object') {
-              return -1;
-            }
-            const isBufferBinding = Boolean(resource.buffer && typeof resource.buffer === 'object');
-            const targetObj = isBufferBinding ? resource.buffer : resource;
-            if (targetObj.destroyed === true || resource.destroyed === true) {
-              return -1;
-            }
-            const origin = this._objectOrigin !== null ? this._objectOrigin.get(targetObj) : undefined;
-            if (origin !== undefined) {
-              const liveMap = this._liveResourceGenerations[origin.kind];
-              if (!liveMap || liveMap.get(origin.handle) !== origin.generation) {
-                return -1;
-              }
-              if (
-                origin.handle < 0 ||
-                origin.handle > 0xffffffff ||
-                origin.generation > 0xffffffff
-              ) {
-                return -1;
-              }
-              if (origin.parentTextureHandle !== undefined) {
-                if (
-                  this._liveResourceGenerations.texture.get(origin.parentTextureHandle) !==
-                  origin.parentTextureGeneration
-                ) {
-                  return -1;
-                }
-                const parentTex = this.textures.get(origin.parentTextureHandle);
-                if (parentTex && parentTex.destroyed === true) {
-                  return -1;
-                }
-              }
-              let kindCode = 0;
-              if (origin.kind === 'buffer') kindCode = BG_KIND_BUFFER;
-              else if (origin.kind === 'texture') kindCode = BG_KIND_TEXTURE;
-              else if (origin.kind === 'textureView') kindCode = BG_KIND_TEXTURE_VIEW;
-              else if (origin.kind === 'sampler') kindCode = BG_KIND_SAMPLER;
-              else return -1;
-
-              bindings[i] = binding;
-              kinds[i] = kindCode;
-              handles[i] = origin.handle;
-              generations[i] = origin.generation;
-              if (isBufferBinding) {
-                const rawOff = resource.offset;
-                offsets[i] =
-                  rawOff !== undefined && Number.isFinite(Number(rawOff))
-                    ? Math.max(0, Math.floor(Number(rawOff)))
-                    : 0;
-                const rawSz = resource.size;
-                sizes[i] =
-                  rawSz !== undefined && Number.isFinite(Number(rawSz))
-                    ? Math.max(0, Math.floor(Number(rawSz)))
-                    : -1;
-              } else {
-                offsets[i] = 0;
-                sizes[i] = -1;
-              }
-            } else {
-              const extId = this._getExternalObjectId(targetObj);
-              if (extId <= 0 || extId > 0xffffffff) {
-                return -1;
-              }
-              bindings[i] = binding;
-              kinds[i] = isBufferBinding ? BG_KIND_EXT_BUFFER : BG_KIND_EXT_OBJECT;
-              handles[i] = extId;
-              generations[i] = 0;
-              if (isBufferBinding) {
-                const rawOff = resource.offset;
-                offsets[i] =
-                  rawOff !== undefined && Number.isFinite(Number(rawOff))
-                    ? Math.max(0, Math.floor(Number(rawOff)))
-                    : 0;
-                const rawSz = resource.size;
-                sizes[i] =
-                  rawSz !== undefined && Number.isFinite(Number(rawSz))
-                    ? Math.max(0, Math.floor(Number(rawSz)))
-                    : -1;
-              } else {
-                offsets[i] = 0;
-                sizes[i] = -1;
-              }
-            }
-          }
-        }
-
-        if (binding < prevBinding) {
-          needsSort = true;
-        }
-        prevBinding = binding;
-      }
-
-      if (needsSort) {
-        for (let i = 1; i < count; i += 1) {
-          const b = bindings[i];
-          const k = kinds[i];
-          const h = handles[i];
-          const g = generations[i];
-          const off = offsets[i];
-          const sz = sizes[i];
-          let j = i - 1;
-          while (j >= 0 && bindings[j] > b) {
-            bindings[j + 1] = bindings[j];
-            kinds[j + 1] = kinds[j];
-            handles[j + 1] = handles[j];
-            generations[j + 1] = generations[j];
-            offsets[j + 1] = offsets[j];
-            sizes[j + 1] = sizes[j];
-            j -= 1;
-          }
-          bindings[j + 1] = b;
-          kinds[j + 1] = k;
-          handles[j + 1] = h;
-          generations[j + 1] = g;
-          offsets[j + 1] = off;
-          sizes[j + 1] = sz;
-        }
-      }
-
-      return count;
+      return getLru().extractFastBindGroupProbeOnTable(this, entries, slots);
     }
 
     _isSlotEntryLiveForFastProbe(slotEntry) {
-      if (slotEntry.resource !== null) {
-        if (slotEntry.resource.destroyed === true) {
-          return false;
-        }
-        if (this._objectOrigin !== null) {
-          const origin = this._objectOrigin.get(slotEntry.resource);
-          if (origin !== undefined) {
-            const liveMap = this._liveResourceGenerations[origin.kind];
-            if (!liveMap || liveMap.get(origin.handle) !== origin.generation) {
-              return false;
-            }
-            if (origin.parentTextureHandle !== undefined) {
-              if (
-                this._liveResourceGenerations.texture.get(origin.parentTextureHandle) !==
-                origin.parentTextureGeneration
-              ) {
-                return false;
-              }
-              const parentTex = this.textures.get(origin.parentTextureHandle);
-              if (parentTex && parentTex.destroyed === true) {
-                return false;
-              }
-            }
-          }
-        }
-        return true;
-      }
-      if (slotEntry.handle === null) {
-        return false;
-      }
-      const bucket = this._normalizeGenerationBucketFast(slotEntry.kind);
-      if (bucket === null) {
-        return false;
-      }
-      if (!this._liveResourceGenerations[bucket].has(slotEntry.handle)) {
-        return false;
-      }
-      if (bucket === 'buffer') {
-        const buf = this.buffers.get(slotEntry.handle);
-        return Boolean(buf && buf.destroyed !== true);
-      }
-      if (bucket === 'texture' || bucket === 'textureView') {
-        const tex = this.textures.get(slotEntry.handle);
-        const view = this.textureViews.get(slotEntry.handle);
-        if ((tex && tex.destroyed === true) || (view && view.destroyed === true)) {
-          return false;
-        }
-        if (slotEntry.cachedView && slotEntry.cachedView.destroyed === true) {
-          return false;
-        }
-        return Boolean(view || tex);
-      }
-      if (bucket === 'sampler') {
-        const sampler = this.samplers.get(slotEntry.handle);
-        return Boolean(sampler && sampler.destroyed !== true);
-      }
-      return false;
+      return getLru().isSlotEntryLiveForFastProbeOnTable(this, slotEntry);
     }
 
     _hashFastProbe(layoutId, entryCount) {
-      const pair = this._probeHashPair;
-      if (this._bindGroupHashFn !== null) {
-        pair[0] = 0;
-        pair[1] = 0;
-        const customHash = this._bindGroupHashFn(
-          layoutId,
-          entryCount,
-          this._probeBindings,
-          this._probeHandles,
-          this._probeGenerations,
-          pair,
-          this._probeKinds,
-          this._probeOffsets,
-          this._probeSizes
-        );
-        if (
-          pair[0] === 0 &&
-          pair[1] === 0 &&
-          typeof customHash === 'number' &&
-          Number.isFinite(customHash)
-        ) {
-          pair[0] = customHash >>> 0;
-          pair[1] = customHash > 0xffffffff ? Math.floor(customHash / TWO_POW_32) >>> 0 : 0;
-        }
-        return;
-      }
-      computeBindGroupHashFast(
-        layoutId,
-        entryCount,
-        this._probeBindings,
-        this._probeHandles,
-        this._probeGenerations,
-        pair,
-        this._probeKinds,
-        this._probeOffsets,
-        this._probeSizes
-      );
+      return getLru().hashFastProbeOnTable(this, layoutId, entryCount);
     }
 
     _fastSlotMatchesProbe(slot, layoutId, entryCount) {
-      if (slot.layoutId !== layoutId || slot.entryCount !== entryCount) {
-        return false;
-      }
-      const bA = slot.bindings;
-      const kA = slot.kinds;
-      const hA = slot.handles;
-      const gA = slot.generations;
-      const oA = slot.offsets;
-      const sA = slot.sizes;
-      const bB = this._probeBindings;
-      const kB = this._probeKinds;
-      const hB = this._probeHandles;
-      const gB = this._probeGenerations;
-      const oB = this._probeOffsets;
-      const sB = this._probeSizes;
-      for (let i = 0; i < entryCount; i += 1) {
-        if (
-          bA[i] !== bB[i] ||
-          hA[i] !== hB[i] ||
-          gA[i] !== gB[i] ||
-          kA[i] !== kB[i] ||
-          oA[i] !== oB[i] ||
-          sA[i] !== sB[i]
-        ) {
-          return false;
-        }
-      }
-      return true;
+      return getLru().fastSlotMatchesProbeOnTable(this, slot, layoutId, entryCount);
     }
 
     _probeFastBindGroupCache(layoutId, entryCount) {
-      if (this._fastBgSlots === null) {
-        return null;
-      }
-      this._probeEpoch = (this._probeEpoch + 1) >>> 0;
-      this._hashFastProbe(layoutId, entryCount);
-      this._zeroAllocKeyProbes += 1;
-
-      const hashLo = this._probeHashPair[0];
-      const hashHi = this._probeHashPair[1];
-      const mask = this._fastBgMask;
-      const start = hashLo & mask;
-      const slots = this._fastBgSlots;
-      const probeLimit = Math.min(FAST_BIND_GROUP_PROBE_WINDOW, this._fastBgBucketCount);
-
-      for (let p = 0; p < probeLimit; p += 1) {
-        const idx = (start + p) & mask;
-        const slot = slots[idx];
-        if (slot === null || !slot.occupied) {
-          continue;
-        }
-        if (slot.hashLo !== hashLo || slot.hashHi !== hashHi) {
-          continue;
-        }
-        if (!this._fastSlotMatchesProbe(slot, layoutId, entryCount)) {
-          this._hashCollisions += 1;
-          continue;
-        }
-        const entry = slot.cacheEntry;
-        if (entry === null || entry.evicted) {
-          slot.occupied = false;
-          slot.cacheEntry = null;
-          slot.cacheKey = null;
-          continue;
-        }
-        if (!this._isBindGroupEntryValid(entry)) {
-          this._evictBindGroupEntry(slot.cacheKey, entry, 'stale');
-          return null;
-        }
-        if (this._bindGroupCache.size > 1) {
-          this._bindGroupCache.delete(entry.key);
-          this._bindGroupCache.set(entry.key, entry);
-        }
-        this._zeroAllocKeyHits += 1;
-        this._bindGroupHits += 1;
-        return entry.bindGroup;
-      }
-      return null;
+      return getLru().probeFastBindGroupCacheOnTable(this, layoutId, entryCount);
     }
 
     _insertFastBindGroupEntry(entry, layoutId, entryCount) {
-      if (this._fastBgSlots === null || !entry || entry.evicted || entry.fastSlotIndex >= 0) {
-        return;
-      }
-      const hashLo = this._probeHashPair[0];
-      const hashHi = this._probeHashPair[1];
-      const mask = this._fastBgMask;
-      const start = hashLo & mask;
-      const slots = this._fastBgSlots;
-      const probeLimit = Math.min(FAST_BIND_GROUP_PROBE_WINDOW, this._fastBgBucketCount);
-
-      let targetIdx = -1;
-      for (let p = 0; p < probeLimit; p += 1) {
-        const idx = (start + p) & mask;
-        const slot = slots[idx];
-        if (
-          slot === null ||
-          !slot.occupied ||
-          slot.cacheEntry === null ||
-          slot.cacheEntry.evicted
-        ) {
-          targetIdx = idx;
-          break;
-        }
-      }
-
-      if (targetIdx === -1) {
-        const victimOffset = this._fastBgReplaceCursor % probeLimit;
-        this._fastBgReplaceCursor = (this._fastBgReplaceCursor + 1) >>> 0;
-        targetIdx = (start + victimOffset) & mask;
-        const victimSlot = slots[targetIdx];
-        if (victimSlot !== null && victimSlot.cacheEntry !== null) {
-          victimSlot.cacheEntry.fastSlotIndex = -1;
-        }
-      }
-
-      let slot = slots[targetIdx];
-      const minCap = entryCount > 8 ? entryCount : 8;
-      if (slot === null) {
-        slot = {
-          occupied: true,
-          hashLo,
-          hashHi,
-          layoutId,
-          entryCount,
-          capacity: minCap,
-          bindings: new Uint32Array(minCap),
-          kinds: new Uint8Array(minCap),
-          handles: new Uint32Array(minCap),
-          generations: new Uint32Array(minCap),
-          offsets: new Float64Array(minCap),
-          sizes: new Float64Array(minCap),
-          cacheKey: entry.key,
-          cacheEntry: entry,
-        };
-        slots[targetIdx] = slot;
-      } else {
-        if (slot.capacity < entryCount) {
-          slot.capacity = entryCount;
-          slot.bindings = new Uint32Array(entryCount);
-          slot.kinds = new Uint8Array(entryCount);
-          slot.handles = new Uint32Array(entryCount);
-          slot.generations = new Uint32Array(entryCount);
-          slot.offsets = new Float64Array(entryCount);
-          slot.sizes = new Float64Array(entryCount);
-        }
-        slot.occupied = true;
-        slot.hashLo = hashLo;
-        slot.hashHi = hashHi;
-        slot.layoutId = layoutId;
-        slot.entryCount = entryCount;
-        slot.cacheKey = entry.key;
-        slot.cacheEntry = entry;
-      }
-
-      const bSrc = this._probeBindings;
-      const kSrc = this._probeKinds;
-      const hSrc = this._probeHandles;
-      const gSrc = this._probeGenerations;
-      const oSrc = this._probeOffsets;
-      const sSrc = this._probeSizes;
-      for (let i = 0; i < entryCount; i += 1) {
-        slot.bindings[i] = bSrc[i];
-        slot.kinds[i] = kSrc[i];
-        slot.handles[i] = hSrc[i];
-        slot.generations[i] = gSrc[i];
-        slot.offsets[i] = oSrc[i];
-        slot.sizes[i] = sSrc[i];
-      }
-      entry.fastSlotIndex = targetIdx;
+      return getLru().insertFastBindGroupEntryOnTable(this, entry, layoutId, entryCount);
     }
 
-    /**
-     * Get a cached `GPUBindGroup` or create, stamp, and cache a new one under
-     * the bounded LRU policy (`maxBindGroups`).
-     *
-     * Supports:
-     * - `getOrCreateBindGroup(key, descriptor)` (`{ layout, entries?, slots?, label?, resources?, factory? }`)
-     * - `getOrCreateBindGroup(key, factory, resourceRefs)`
-     * - `getOrCreateBindGroup(key, layout, entries, options)`
-     * - `getOrCreateBindGroup(layout, entries, options)`
-     * - `getOrCreateBindGroup(descriptor)` (auto-derives deterministic key if `descriptor.key` is omitted)
-     *
-     * Returns `null` (without calling `device.createBindGroup`) if any referenced
-     * handle is missing or destroyed.
-     *
-     * @returns {object | null}
-     */
     getOrCreateBindGroup(arg0, arg1, arg2, arg3) {
-      let explicitKey = null;
-      let layout = null;
-      let entries = null;
-      let slots = null;
-      let label;
-      let factory = null;
-      let explicitResourceRefs = null;
-
-      if (typeof arg0 === 'string' || typeof arg0 === 'number') {
-        explicitKey = String(arg0);
-        if (typeof arg1 === 'function') {
-          factory = arg1;
-          explicitResourceRefs = Array.isArray(arg2)
-            ? arg2
-            : arg2 && Array.isArray(arg2.resources)
-              ? arg2.resources
-              : [];
-        } else if (arg1 && typeof arg1 === 'object' && Array.isArray(arg2)) {
-          layout = arg1;
-          entries = arg2;
-          if (arg3 && typeof arg3 === 'object') {
-            label = arg3.label;
-            explicitResourceRefs = arg3.resources || null;
-            if (typeof arg3.factory === 'function') factory = arg3.factory;
-          }
-        } else if (arg1 && typeof arg1 === 'object') {
-          layout = arg1.layout || null;
-          entries = arg1.entries || null;
-          slots = arg1.slots || null;
-          label = arg1.label;
-          explicitResourceRefs = arg1.resources || null;
-          factory =
-            typeof arg1.factory === 'function'
-              ? arg1.factory
-              : typeof arg1.create === 'function'
-                ? arg1.create
-                : null;
-        }
-      } else if (arg0 && typeof arg0 === 'object') {
-        if (Array.isArray(arg1)) {
-          layout = arg0;
-          entries = arg1;
-          const opts = arg2 && typeof arg2 === 'object' ? arg2 : null;
-          if (opts) {
-            if (opts.key !== undefined && opts.key !== null) {
-              explicitKey = String(opts.key);
-            }
-            label = opts.label;
-            explicitResourceRefs = opts.resources || null;
-            if (typeof opts.factory === 'function') factory = opts.factory;
-          }
-        } else {
-          if (arg0.key !== undefined && arg0.key !== null) {
-            explicitKey = String(arg0.key);
-          }
-          layout = arg0.layout || null;
-          entries = arg0.entries || null;
-          slots = arg0.slots || null;
-          label = arg0.label;
-          explicitResourceRefs = arg0.resources || null;
-          factory =
-            typeof arg0.factory === 'function'
-              ? arg0.factory
-              : typeof arg0.create === 'function'
-                ? arg0.create
-                : null;
-        }
-      } else {
-        throw new TypeError('ResourceTable getOrCreateBindGroup requires a key, layout, or descriptor');
-      }
-
-      // Fast-path lookup when an explicit cache key was provided.
-      if (explicitKey !== null) {
-        const existing = this._bindGroupCache.get(explicitKey);
-        if (existing !== undefined) {
-          if (this._isBindGroupEntryValid(existing)) {
-            if (this._bindGroupCache.size > 1) {
-              this._bindGroupCache.delete(explicitKey);
-              this._bindGroupCache.set(explicitKey, existing);
-            }
-            this._bindGroupHits += 1;
-            return existing.bindGroup;
-          }
-          this._evictBindGroupEntry(explicitKey, existing, 'stale');
-        }
-      }
-
-      // Zero-alloc numeric 64-bit fast-path probe when auto-keying entries/slots (W320).
-      let fastProbeCount = -1;
-      let fastProbeLayoutId = 0;
-      let fastProbeEpoch = 0;
-      if (
-        explicitKey === null &&
-        this._fastBgSlots !== null &&
-        (entries !== null || slots !== null) &&
-        (!Array.isArray(explicitResourceRefs) || explicitResourceRefs.length === 0)
-      ) {
-        fastProbeCount = this._extractFastBindGroupProbe(entries, slots);
-        if (fastProbeCount >= 0) {
-          fastProbeLayoutId = this._getNumericLayoutId(layout);
-          const fastHit = this._probeFastBindGroupCache(fastProbeLayoutId, fastProbeCount);
-          if (fastHit !== null) {
-            return fastHit;
-          }
-          fastProbeEpoch = this._probeEpoch;
-        }
-      }
-
-      let resolved = null;
-      let cacheKey = explicitKey;
-
-      if (entries !== null || slots !== null) {
-        resolved = this._resolveBindGroupEntries(entries, slots);
-        if (!resolved.ok) {
-          this._bindGroupMisses += 1;
-          this._warn(
-            'bind_group_invalid_resource',
-            typeof resolved.id === 'number' ? resolved.id : -1,
-            `skipped bind group creation: ${resolved.reason}`
-          );
-          return null;
-        }
-        if (cacheKey === null) {
-          cacheKey = `L:${this._getLayoutId(layout)}|${resolved.entriesKey}`;
-          const existing = this._bindGroupCache.get(cacheKey);
-          if (existing !== undefined) {
-            if (this._isBindGroupEntryValid(existing)) {
-              if (this._bindGroupCache.size > 1) {
-                this._bindGroupCache.delete(cacheKey);
-                this._bindGroupCache.set(cacheKey, existing);
-              }
-              if (fastProbeCount >= 0 && this._probeEpoch === fastProbeEpoch) {
-                this._insertFastBindGroupEntry(existing, fastProbeLayoutId, fastProbeCount);
-              }
-              this._bindGroupHits += 1;
-              return existing.bindGroup;
-            }
-            this._evictBindGroupEntry(cacheKey, existing, 'stale');
-          }
-        }
-      }
-
-      if (cacheKey === null) {
-        throw new TypeError(
-          'ResourceTable getOrCreateBindGroup requires an explicit key or layout + entries/slots'
-        );
-      }
-
-      this._bindGroupMisses += 1;
-
-      const stamps = resolved ? resolved.stamps : [];
-      const seenKeys = new Set();
-      for (let i = 0; i < stamps.length; i += 1) {
-        seenKeys.add(this._resourceRefKey(stamps[i].kind, stamps[i].handle));
-      }
-      const directResources = resolved ? resolved.directResources : [];
-      let slotSnapshot = resolved ? resolved.slotSnapshot : null;
-
-      if (Array.isArray(explicitResourceRefs) && explicitResourceRefs.length > 0) {
-        const extra = this._normalizeBindGroupStamps(explicitResourceRefs, true);
-        if (!extra.ok) {
-          this._warn(
-            'bind_group_invalid_resource',
-            -1,
-            'skipped bind group creation: referenced resource handle is missing or stale'
-          );
-          return null;
-        }
-        for (let i = 0; i < extra.stamps.length; i += 1) {
-          const s = extra.stamps[i];
-          const rk = this._resourceRefKey(s.kind, s.handle);
-          if (!seenKeys.has(rk)) {
-            seenKeys.add(rk);
-            stamps.push(s);
-          }
-        }
-        for (let i = 0; i < extra.directResources.length; i += 1) {
-          directResources.push(extra.directResources[i]);
-        }
-        if (slotSnapshot === null && extra.slotSnapshot !== null) {
-          slotSnapshot = extra.slotSnapshot;
-        }
-      }
-
-      let bindGroup;
-      if (factory !== null) {
-        bindGroup = factory(resolved ? resolved.gpuEntries : undefined);
-      } else {
-        if (!layout) {
-          throw new TypeError(
-            'ResourceTable getOrCreateBindGroup requires a layout or factory function'
-          );
-        }
-        if (typeof this.device.createBindGroup !== 'function') {
-          throw new TypeError(
-            'ResourceTable device does not implement createBindGroup()'
-          );
-        }
-        const bgDesc = {
-          layout,
-          entries: resolved ? resolved.gpuEntries : [],
-        };
-        if (typeof label === 'string' && label.length > 0) {
-          bgDesc.label = label;
-        }
-        bindGroup = this.device.createBindGroup(bgDesc);
-      }
-
-      if (!bindGroup || typeof bindGroup !== 'object') {
-        return null;
-      }
-
-      const storedEntry = this._storeBindGroupEntryRecord(
-        cacheKey,
-        bindGroup,
-        stamps,
-        directResources,
-        slotSnapshot
-      );
-      if (storedEntry !== null && fastProbeCount >= 0 && this._probeEpoch === fastProbeEpoch) {
-        this._insertFastBindGroupEntry(storedEntry, fastProbeLayoutId, fastProbeCount);
-      }
-      return bindGroup;
+      return getLru().getOrCreateBindGroupOnTable(this, arg0, arg1, arg2, arg3);
     }
+
+    // -------------------------------------------------------------------------
+    // Full teardown & sanitized telemetry
+    // -------------------------------------------------------------------------
 
     destroyAll() {
       const prevSuppressDefer = this._suppressDeferDestroys;
@@ -5298,6 +2184,9 @@
       this._inFrame = false;
       try {
         for (const id of Array.from(this.buffers.keys())) {
+          this.destroyBuffer(id);
+        }
+        for (const id of Array.from(this._deferredBuffers.keys())) {
           this.destroyBuffer(id);
         }
         for (const id of Array.from(this.textures.keys())) {
@@ -5315,21 +2204,13 @@
         this.flushDeferredDestroys();
         this._writeScratch = null;
         this._liveBufferBytes = 0;
+        this._deferredBufferBytes = 0;
         this._liveTextureBytes = 0;
       } finally {
         this._suppressDeferDestroys = prevSuppressDefer;
       }
     }
 
-    /**
-     * Destroy all tracked GPU resources, clear bound descriptor slots, clear
-     * cached bind groups, and clear internal handle/metadata maps. Monotonic
-     * slot/table versions and resource generation counters are preserved so
-     * downstream bind-group caches never observe stale version reuse.
-     * Pass `{ resetStats: true }` to also reset telemetry counters.
-     *
-     * @param {{ resetStats?: boolean }} [options]
-     */
     clear(options = {}) {
       this.clearSlots();
       this.destroyAll();
@@ -5344,9 +2225,6 @@
       }
     }
 
-    /**
-     * Return sanitized diagnostic counters (no host paths or raw payload data).
-     */
     getStats() {
       const totalBindGroupLookups = this._bindGroupHits + this._bindGroupMisses;
       const rawHitRate =
@@ -5372,12 +2250,19 @@
         shaderModulesCreated: this._shaderModulesCreated,
         bufferWrites: this._bufferWrites,
         buffersActive: this.buffers.size,
+        deferredBuffersActive: this._deferredBuffers.size,
         texturesActive: this.textures.size,
         textureViewsActive: this.textureViews.size,
         samplersActive: this.samplers.size,
         shaderModulesActive: this.shaderModules.size,
         liveBufferBytes: this._liveBufferBytes,
         peakBufferBytes: this._peakBufferBytes,
+        deferredBufferBytes: this._deferredBufferBytes,
+        deferredBufferBytesSaved: this._deferredBufferBytesSaved,
+        maxEagerBufferBytes: this._maxEagerBufferBytes,
+        lazyBuffersCreated: this._lazyBuffersCreated,
+        lazyBuffersMaterialized: this._lazyBuffersMaterialized,
+        lazyBuffersDestroyedUnmaterialized: this._lazyBuffersDestroyedUnmaterialized,
         liveTextureBytes: this._liveTextureBytes,
         peakTextureBytes: this._peakTextureBytes,
         writeScratchBytes,
@@ -5385,7 +2270,10 @@
         destroyedBuffers: this._destroyedBuffers,
         destroyedTextures: this._destroyedTextures,
         chunkedWrites: this._chunkedWrites,
+        writeChunkCalls: this._writeChunkCalls,
+        peakWriteBufferCallBytes: this._peakWriteBufferCallBytes,
         maxWriteChunkBytes: this._maxWriteChunkBytes,
+        maxWriteBufferChunkBytes: this._maxWriteChunkBytes,
         deferredDestroyCount: this._deferredDestroyCount,
         pendingDeferredDestroyCount: pendingDeferredDestroys,
         pendingDeferredDestroys,
@@ -5433,6 +2321,12 @@
       this._destroyedBuffers = 0;
       this._destroyedTextures = 0;
       this._chunkedWrites = 0;
+      this._writeChunkCalls = 0;
+      this._peakWriteBufferCallBytes = 0;
+      this._lazyBuffersCreated = 0;
+      this._lazyBuffersMaterialized = 0;
+      this._lazyBuffersDestroyedUnmaterialized = 0;
+      this._deferredBufferBytesSaved = 0;
       this._deferredDestroyCount = 0;
       this._viewDimensionGuardCount = 0;
       this._promoted1DTo2DCount = 0;
@@ -5459,48 +2353,10 @@
   }
 
   ResourceTable.isViewDimensionCompatible = isViewDimensionCompatible;
+  ResourceTable.canonicalizeTextureViewDescriptorKey = canonicalizeTextureViewDescriptorKey;
+  ResourceTable.canonicalizeSlotDescriptorKey = canonicalizeSlotDescriptorKey;
 
-  const exportsObj = Object.freeze({
-    CREATE_TEXTURE2_OPCODE,
-    CREATE_TEXTURE2_PAYLOAD_BYTES,
-    MAX_TEXTURE_VIEW_FORMATS,
-    GPU_BUFFER_USAGE,
-    GPU_TEXTURE_USAGE,
-    V1_TEXTURE_FORMAT_NAMES,
-    TEXTURE_FORMAT_NAMES,
-    TEXTURE_DIMENSION_NAMES,
-    BC_TEXTURE_FORMATS,
-    BC_FALLBACK_FORMAT,
-    TEXTURE_COMPRESSION_BC_FEATURE,
-    BUFFER_ALIGNMENT_BYTES,
-    UNIFORM_BUFFER_MIN_BYTES,
-    DEFAULT_MAX_WRITE_CHUNK_BYTES,
-    DEFAULT_FAST_SLOT_CAPACITY,
-    DEFAULT_MAX_BIND_GROUPS,
-    DEFAULT_FAST_BIND_GROUP_BUCKETS,
-    isBcFormat,
-    estimateTextureByteSize,
-    isViewDimensionCompatible,
-    deviceSupportsBc,
-    computeMaxMipLevels,
-    clampMipLevelCount,
-    clampSampleCount,
-    alignBcDimension,
-    alignBufferSize,
-    padBufferUploadData,
-    decodeCreateTexture2,
-    sanitizeTextureDescriptor,
-    computeBindGroupHashFast,
-    ResourceTable,
-    GpuResourceTable: ResourceTable,
-  });
-
-  if (typeof globalThis !== 'undefined') {
-    globalThis.PlayGta6ResourceTable = exportsObj;
-  } else if (globalScope) {
-    globalScope.PlayGta6ResourceTable = exportsObj;
-  }
-
+  let exportsObj;
   if (typeof module !== 'undefined' && module.exports) {
     module.exports = {
       CREATE_TEXTURE2_OPCODE,
@@ -5517,6 +2373,8 @@
       BUFFER_ALIGNMENT_BYTES,
       UNIFORM_BUFFER_MIN_BYTES,
       DEFAULT_MAX_WRITE_CHUNK_BYTES,
+      MODERATE_PRESSURE_MAX_WRITE_CHUNK_BYTES,
+      LOW_RAM_MAX_WRITE_CHUNK_BYTES,
       DEFAULT_FAST_SLOT_CAPACITY,
       DEFAULT_MAX_BIND_GROUPS,
       DEFAULT_FAST_BIND_GROUP_BUCKETS,
@@ -5533,8 +2391,56 @@
       decodeCreateTexture2,
       sanitizeTextureDescriptor,
       computeBindGroupHashFast,
+      canonicalizeTextureViewDescriptorKey,
+      canonicalizeSlotDescriptorKey,
       ResourceTable,
       GpuResourceTable: ResourceTable,
     };
+    exportsObj = Object.freeze(module.exports);
+  } else {
+    exportsObj = Object.freeze({
+      CREATE_TEXTURE2_OPCODE,
+      CREATE_TEXTURE2_PAYLOAD_BYTES,
+      MAX_TEXTURE_VIEW_FORMATS,
+      GPU_BUFFER_USAGE,
+      GPU_TEXTURE_USAGE,
+      V1_TEXTURE_FORMAT_NAMES,
+      TEXTURE_FORMAT_NAMES,
+      TEXTURE_DIMENSION_NAMES,
+      BC_TEXTURE_FORMATS,
+      BC_FALLBACK_FORMAT,
+      TEXTURE_COMPRESSION_BC_FEATURE,
+      BUFFER_ALIGNMENT_BYTES,
+      UNIFORM_BUFFER_MIN_BYTES,
+      DEFAULT_MAX_WRITE_CHUNK_BYTES,
+      MODERATE_PRESSURE_MAX_WRITE_CHUNK_BYTES,
+      LOW_RAM_MAX_WRITE_CHUNK_BYTES,
+      DEFAULT_FAST_SLOT_CAPACITY,
+      DEFAULT_MAX_BIND_GROUPS,
+      DEFAULT_FAST_BIND_GROUP_BUCKETS,
+      isBcFormat,
+      estimateTextureByteSize,
+      isViewDimensionCompatible,
+      deviceSupportsBc,
+      computeMaxMipLevels,
+      clampMipLevelCount,
+      clampSampleCount,
+      alignBcDimension,
+      alignBufferSize,
+      padBufferUploadData,
+      decodeCreateTexture2,
+      sanitizeTextureDescriptor,
+      computeBindGroupHashFast,
+      canonicalizeTextureViewDescriptorKey,
+      canonicalizeSlotDescriptorKey,
+      ResourceTable,
+      GpuResourceTable: ResourceTable,
+    });
+  }
+
+  if (typeof globalThis !== 'undefined') {
+    globalThis.PlayGta6ResourceTable = exportsObj;
+  } else if (globalScope) {
+    globalScope.PlayGta6ResourceTable = exportsObj;
   }
 })(typeof globalThis !== 'undefined' ? globalThis : typeof self !== 'undefined' ? self : this);

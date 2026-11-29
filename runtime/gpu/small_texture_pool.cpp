@@ -261,7 +261,34 @@ SmallTexturePool& large_texture_pool() noexcept {
 
 namespace {
 std::atomic<bool> g_gpu_texture_clear{false};
+std::atomic<bool> g_gpu_texture_copy{false};
+std::atomic<bool> g_gpu_texture_copy_transcode{false};
+std::atomic<bool> g_gpu_queries{false};
 }  // namespace
+
+void set_gpu_queries(bool on) noexcept {
+    g_gpu_queries.store(on, std::memory_order_relaxed);
+}
+
+bool gpu_queries() noexcept {
+    return g_gpu_queries.load(std::memory_order_relaxed);
+}
+
+void set_gpu_texture_copy(bool on) noexcept {
+    g_gpu_texture_copy.store(on, std::memory_order_relaxed);
+}
+
+void set_gpu_texture_copy_transcode(bool on) noexcept {
+    g_gpu_texture_copy_transcode.store(on, std::memory_order_relaxed);
+}
+
+bool gpu_texture_copy_transcode() noexcept {
+    return g_gpu_texture_copy_transcode.load(std::memory_order_relaxed);
+}
+
+bool gpu_texture_copy() noexcept {
+    return g_gpu_texture_copy.load(std::memory_order_relaxed);
+}
 
 void set_gpu_texture_clear(bool on) noexcept {
     g_gpu_texture_clear.store(on, std::memory_order_relaxed);

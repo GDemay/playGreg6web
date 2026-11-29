@@ -959,8 +959,15 @@ public:
 
     const std::vector<PlanEntry>& entries() const noexcept { return entries_; }
     const std::vector<TableWindow>& table_windows() const noexcept { return windows_; }
-    // Bit i = root parameter i feeds this bind group.
+    // Minimal contiguous descriptor-table slot runs actually read by this plan (no unused gap
+    // slots between sparse table offsets). Sorted by (parameter_index, first_offset).
+    const std::vector<TableWindow>& table_runs() const noexcept { return table_runs_; }
+    // Bit i = root parameter i feeds this bind group (including CB-indexed heap indirection).
     uint64_t parameter_mask() const noexcept { return parameter_mask_; }
+    // Bit i = root parameter i is bound directly by this plan (DescriptorTable, RootDescriptor,
+    // or RootConstants — excludes parameters used solely to read a HeapIndexed CB index dword,
+    // whose resolved heap slot is already keyed separately).
+    uint64_t bound_parameter_mask() const noexcept { return bound_parameter_mask_; }
     bool has_heap_indexed() const noexcept { return has_heap_indexed_; }
     uint32_t unresolved_count() const noexcept { return unresolved_; }
     uint64_t signature_hash() const noexcept { return signature_hash_; }
@@ -970,7 +977,9 @@ public:
 private:
     std::vector<PlanEntry> entries_;
     std::vector<TableWindow> windows_;
+    std::vector<TableWindow> table_runs_;
     uint64_t parameter_mask_ = 0;
+    uint64_t bound_parameter_mask_ = 0;
     uint32_t unresolved_ = 0;
     uint64_t signature_hash_ = 0;
     uint64_t hash_ = 0;
@@ -1013,9 +1022,32 @@ inline constexpr uint64_t kMaxUniformBindingSize = 65536;
 // between slots). A slot source reads table slots from that memory instead of the registry
 // records: a heap it `reads` is decoded slot by slot, and a cached bind group over it is
 // revalidated by comparing the words of the windows it read.
+// #663: slot windows read together (DescriptorSlotSource::snapshot_batch) ahead of the
+// refresh_table_entries calls that use them, so a submission reads every executed list's memory
+// tables in one go instead of one guest read (one wait for the guest memory lock) per window.
+struct SlotWindowBatch {
+    struct Read {
+        const DescriptorHeap* heap = nullptr;
+        uint32_t first = 0;
+        uint32_t count = 0;
+        size_t offset = 0;  // into bytes
+        size_t size = 0;
+        bool ok = false;  // snapshot()'s result
+    };
+    std::vector<Read> reads;
+    std::vector<uint8_t> bytes;
+    void clear() {
+        reads.clear();
+        bytes.clear();
+    }
+};
+
 class DescriptorSlotSource {
 public:
     virtual ~DescriptorSlotSource() = default;
+    // Fills every read of `batch` (its bytes sized already) as snapshot() would. Default: one
+    // snapshot() each.
+    virtual void snapshot_batch(SlotWindowBatch* batch) const;
     virtual bool reads(const DescriptorHeap& heap) const = 0;
     // Bytes of slots [first, first + count); false (and *out empty) when unreadable.
     virtual bool snapshot(const DescriptorHeap& heap, uint32_t first, uint32_t count, std::vector<uint8_t>* out) const = 0;
@@ -1043,6 +1075,7 @@ struct CachedBindGroup {
     // bridge bound null: a dispatch through them is dropped (guard rail, backlog 39).
     uint32_t null_write_entries = 0;
     uint64_t last_used_epoch = 0;  // BindGroupCache epoch of the last lookup that returned it
+    uint64_t last_used_seq = 0;    // Monotonic per-cache lookup tick for LRU trimming in end_epoch
     // G66 (#691): entries the bridge bound as a relocated copy (relocate_uniform / relocate_storage)
     // and the home it got, with the relocation epoch at that time. A cache hit does not relocate
     // again, so a home the device has since handed to another range must be noticed here.
@@ -1097,7 +1130,19 @@ bool refresh_table_entries(const DescriptorHeapRegistry& heaps,
                            GpuVaResolver resolver,
                            void* resolver_user,
                            CachedBindGroup* group,
-                           bool force_rebuild = false);
+                           bool force_rebuild = false,
+                           const SlotWindowBatch* batch = nullptr,
+                           size_t batch_begin = 0,
+                           size_t batch_end = 0);
+// Appends to `batch` the slot windows refresh_table_entries(heaps, source, plan, ..., group) reads,
+// in its order (sized in batch->bytes, unread); returns how many. refresh_table_entries given the
+// batch takes a window from [batch_begin, batch_end) when its heap, first slot and count match the
+// next one there, and reads any other itself (a heap looked up differently meanwhile costs a read).
+size_t list_table_reads(const DescriptorHeapRegistry& heaps,
+                        const DescriptorSlotSource& source,
+                        const BindGroupPlan& plan,
+                        const CachedBindGroup& group,
+                        SlotWindowBatch* batch);
 
 struct BindGroupLookup {
     Status status = Status::Ok;
@@ -1145,14 +1190,20 @@ public:
     // filter. Call it after anything that adds ids to a group the cache holds (the cache does it
     // for its own builds; the bridge after it fills in relocations and view ids). Ids are only
     // ever added between rebuilds, so the filter may over-report but never miss a referenced id.
-    void note_group_ids(const CachedBindGroup& group) noexcept;
+    void note_group_ids(const CachedBindGroup& group);
+    // Records only the bridge-populated ids (`relocations` and `view_ids`) of `group` after
+    // `get_or_build` has already recorded `group.entries`.
+    void note_group_bridge_ids(const CachedBindGroup& group);
     // Bounds the cache between recordings (O36). Keys carry root-view GPU addresses and table base
     // indices, which ring allocators change per draw, so without a bound the cache (and the WebGPU
     // bind groups behind it) grows for the whole run. When more than `max_entries` are cached, drops
     // the entries the current epoch did not use, then everything if still above the bound; the gpu
     // ids of dropped entries go to `retired`. Then starts a new epoch. Only call it when no open
     // recording references the entries (command-list Reset). Returns the number dropped.
-    size_t end_epoch(size_t max_entries, std::vector<uint32_t>* retired);
+    // `trim_over` (default: max_entries) is the size above which the entries the epoch did not use are
+    // dropped; the clear-everything fallback still only triggers above `max_entries`. A lower trim_over
+    // under process-wide pressure shrinks idle caches without thrashing the ones in use.
+    size_t end_epoch(size_t max_entries, std::vector<uint32_t>* retired, size_t trim_over = SIZE_MAX);
     uint64_t epoch() const noexcept { return epoch_; }
     // Tables in heaps the source reads come from descriptor memory (nullptr: registry only).
     void set_slot_source(const DescriptorSlotSource* source) noexcept { slot_source_ = source; }
@@ -1166,8 +1217,28 @@ public:
     // CB-indexed bindings (HeapIndexSource) whose index could not be read: no constant buffer, an
     // unreadable one, or byte offset outside it (also counted in heap_index_misses).
     uint64_t cb_index_misses() const noexcept { return cb_index_misses_; }
+    // #663: why lookups missed. A miss under a new key is compared with the key of the previous
+    // lookup of the same layout_key: which root arguments it read moved (a table's heap / base index,
+    // a root view's GPU address, a heap-indexed binding's heap / offset). A miss whose key hit but
+    // whose descriptors changed (heap generations, descriptor-memory words) is `content`.
+    struct MissReasons {
+        uint64_t first = 0;        // no previous lookup of this layout_key (or it was dropped)
+        uint64_t plan = 0;         // the previous lookup used another plan
+        uint64_t table = 0;        // a descriptor table argument moved (maybe with others)
+        uint64_t root_view = 0;    // a root CBV / SRV / UAV address moved (maybe with others)
+        uint64_t heap_index = 0;   // a heap-indexed binding's heap or offset moved (maybe with others)
+        uint64_t only_table = 0;      // ... the table arguments alone
+        uint64_t only_root_view = 0;  // ... the root view addresses alone
+        uint64_t content = 0;
+    };
+    const MissReasons& miss_reasons() const noexcept { return miss_reasons_; }
 
 private:
+    // Counts a miss under a new key (scratch_key_) against the key hashed `prev_hash` (has_prev false: none).
+    void classify_new_key_miss(const RootSignature& signature, const BindGroupPlan& plan, bool has_prev,
+                               uint64_t prev_hash);
+    MissReasons miss_reasons_;
+    std::unordered_map<uint64_t, uint64_t> last_hash_by_layout_;  // layout_key -> key hash of its last lookup
     struct Slot {
         uint64_t hash = 0;
         std::unique_ptr<CachedBindGroup> entry;
@@ -1182,6 +1253,33 @@ private:
     void track_size() noexcept;
     size_t tracked_size_ = 0;
 
+    static constexpr size_t kMaxRecycledBindGroups = 512;
+    std::unique_ptr<CachedBindGroup> acquire_entry();
+    void recycle_entry(std::unique_ptr<CachedBindGroup> entry);
+
+    struct ResolvedBuild {
+        std::vector<BindGroupEntry> entries;
+        std::vector<uint64_t> built_generation;
+        std::vector<uint8_t> built_words;
+        std::vector<std::pair<uint32_t, uint64_t>> table_bases;
+        std::vector<CachedBindGroup::HeapSlot> heap_slots;
+        uint32_t null_entries = 0;
+        uint64_t heap_index_misses = 0;
+        uint64_t cb_index_misses = 0;
+        bool from_memory = false;
+    };
+
+    void resolve_entries(
+        const RootArgumentState& state,
+        BindPoint bind_point,
+        const RootSignature& signature,
+        const BindGroupPlan& plan,
+        GpuVaResolver resolver,
+        void* resolver_user,
+        const std::vector<uint8_t>* precomputed_words,
+        bool precomputed_from_memory,
+        ResolvedBuild* out) const;
+
     void build_entries(
         const RootArgumentState& state,
         BindPoint bind_point,
@@ -1191,7 +1289,7 @@ private:
         void* resolver_user,
         CachedBindGroup* out);
 
-    // Words of the plan's memory-backed windows under the current arguments (false: none).
+    // Words of the plan's memory-backed runs under the current arguments (false: none).
     bool memory_words(const RootArgumentState& state, BindPoint bind_point, const BindGroupPlan& plan,
                       std::vector<uint8_t>* out) const;
 
@@ -1206,9 +1304,20 @@ private:
         const size_t b = id_filter_bit(id, view);
         return ((id_filter_[b >> 6] >> (b & 63)) & 1u) != 0;
     }
-    void rebuild_id_filter() noexcept;
+    void rebuild_id_filter();
     std::vector<uint64_t> id_filter_ = std::vector<uint64_t>(kIdFilterBits / 64, 0);
     size_t filter_notes_ = 0;  // note_group_ids calls since the filter was last rebuilt
+    // Exact eviction index next to the filter: (view flag << 32 | id) -> key hashes of the groups
+    // noted with that id. Same invariant as the filter (every id a cached group references was noted
+    // with its hash), so an eviction visits only these candidates instead of scanning the table once
+    // the filter saturates (a large cache sets most of its bits). Entries of dropped or rebuilt groups
+    // go stale and are verified against the group (references_any) before an evict; the index is
+    // rebuilt with the filter. Keys retired by an evict are erased (no cached group references them
+    // afterwards).
+    static uint64_t id_index_key(uint32_t id, bool view) noexcept {
+        return (view ? uint64_t{1} << 32 : 0u) | id;
+    }
+    std::unordered_map<uint64_t, std::vector<uint64_t>> id_index_;
 
     struct ResolvedHeapSlot {
         DescriptorHeap* heap = nullptr;
@@ -1221,13 +1330,19 @@ private:
     size_t size_ = 0;
     size_t tombstones_ = 0;
     uint64_t last_hash_ = 0;
+    uint64_t last_layout_key_ = 0;
     CachedBindGroup* last_entry_ = nullptr;
+    uint64_t lookup_seq_ = 0;
     std::vector<uint64_t> scratch_key_;
     std::vector<uint8_t> scratch_words_;
     mutable std::vector<uint8_t> scratch_window_;
+    mutable SlotWindowBatch scratch_batch_;
     std::vector<ResolvedHeapSlot> scratch_heap_slots_;
+    ResolvedBuild scratch_build_;
     std::vector<uint32_t> scratch_evict_res_;
     std::vector<uint32_t> scratch_evict_views_;
+    std::vector<Slot*> scratch_evict_slots_;
+    std::vector<std::unique_ptr<CachedBindGroup>> free_entries_;
     const DescriptorSlotSource* slot_source_ = nullptr;
     uint64_t epoch_ = 1;
     size_t peak_epoch_entries_ = 0;  // largest size_ in the open epoch

@@ -271,6 +271,9 @@ struct BridgeOptions {
     std::function<uint32_t()> id_allocator;
     // Drop dispatches that have a null writable storage binding (counted, never faked as done).
     bool drop_null_storage_dispatch = true;
+    // #663: cache entries whose bind group would have the same GPU content as a live one of the same
+    // list bind that group instead of creating another (CommandListBridge::emit_bind_group).
+    bool share_bind_groups = true;
     uint32_t features = 0;  // pso::WgpuFeature bits enabled on the WebGPU device
     // Ray tracing (docs/RAYTRACING_DESIGN.md section 5): RT-class dispatches (layouts with the arena
     // group) run only when rt_enabled (off by default); otherwise they are skipped and counted
@@ -308,6 +311,12 @@ struct BridgeOptions {
     // memory binds these homes directly (no recorded relocation), so a memory-backed bind group
     // that binds one is rebuilt from its slots when relocation_epoch changed.
     std::function<bool(uint32_t buffer_id)> relocation_home;
+    // Optional: true when each of `count` storage homes (buffer id, offset) a memory-backed bind
+    // group binds is still the home it was at relocation epoch `since_epoch` (marking them used);
+    // the group then skips that rebuild (its slot words are still compared). Unset: every epoch
+    // change rebuilds the group.
+    std::function<bool(const std::pair<uint32_t, uint64_t>* homes, size_t count, uint64_t since_epoch)>
+        storage_homes_unmoved;
     // Root tables in heaps this source reads are built from descriptor memory (G48): at recording,
     // and again at ExecuteCommandLists (CommandListBridge::refresh_memory_bind_groups). Not owned.
     const d3d::DescriptorSlotSource* slot_source = nullptr;
@@ -337,6 +346,17 @@ inline constexpr uint64_t kUniformOffsetAlignment = 256;
 inline constexpr uint64_t kMaxUniformBindingSize = 65536;
 // Bind groups one command list keeps cached across Resets (O36); see CommandListBridge::Reset.
 inline constexpr size_t kMaxCachedBindGroups = 4096;
+// Process-wide bound on cached bind groups over every command list (#2203): each list is bounded to
+// kMaxCachedBindGroups on its own, but a title with many lists multiplied that into ~100k live Dawn
+// bind groups. Above this total a list's Reset also drops the entries its last epoch did not use
+// once the list holds more than kPressureCachedBindGroups.
+inline constexpr uint64_t kGlobalCachedBindGroups = 24576;
+inline constexpr size_t kPressureCachedBindGroups = 256;
+// Bounded device-wide LRU warm pool of unreferenced immutable shared bind groups (active when
+// BridgeOptions::share_bind_groups && BridgeOptions::defer_device_object). Allows subsequent
+// frames / command lists whose descriptor table ring bases moved to reuse identical GPU bind
+// groups without re-emitting CreateBindGroup2; entries are evicted immediately on resource retire.
+inline constexpr size_t kMaxWarmSharedBindGroups = 4096;
 
 // O36 / backlog 28: process-wide gauges of live bridge-side objects (every StateBridgeDevice and
 // command list), for the boot report and the plateau check of a long run.
@@ -506,6 +526,10 @@ public:
     // Bytes the WebGPU buffer has (>= the guest size; 0 for an unknown buffer).
     uint64_t buffer_allocated_size(uint32_t resource_id) const;
     void unregister_resource(uint32_t resource_id);
+    // unregister_resource for many ids with ONE bind-group invalidation pass over every command list
+    // (each pass scans a list's whole bind-group cache; an LRU dropping textures one by one paid it
+    // per texture).
+    void unregister_resources(std::span<const uint32_t> resource_ids);
     // Shader identity (D3D12GraphicsPsoDesc::vs/ps/cs) -> CreateShaderModule id.
     void register_shader_module(uint64_t shader_identity, uint32_t module_id);
     // Layout for a shader combination: (vs, ps) for graphics, (cs, 0) for compute.
@@ -574,6 +598,8 @@ public:
     // such a resource lived still names it: a cached hit must not bind it again, as WebGPU then
     // rejects the whole submit ("Destroyed texture used in a submit"). The epoch bumps on every one.
     bool retired(uint32_t resource_id) const;
+    // Fast batched retired check: lock-free false when retire_epoch() == 0, else one shared_lock.
+    bool any_retired_resources(std::span<const uint32_t> resource_ids) const;
     uint64_t retire_epoch() const noexcept { return retire_epoch_.load(std::memory_order_acquire); }
 
     // ---- Native pipeline prewarm (pipeline_prewarm.h) ----
@@ -596,6 +622,8 @@ public:
     // Records that GPU resource `resource_id` (texture, buffer, intermediate, or bind group) is
     // referenced by commands in the current frame (since the last Present) and updates its LRU tick.
     void note_resource_used(uint32_t resource_id);
+    // note_resource_used for each id in order (zeros skipped), under one lock (#663).
+    void note_resources_used(std::span<const uint32_t> resource_ids);
     // Pins `resource_id` on the CommandListBridge owning `encoder` (if any) so an unexecuted list
     // protects it across advance_present_frame; falls back to note_resource_used otherwise.
     void note_encoder_resource_used(const CommandEncoder& encoder, uint32_t resource_id);
@@ -803,14 +831,34 @@ private:
     void attach_bridge(CommandListBridge* bridge);
     void detach_bridge(CommandListBridge* bridge);
     void notify_bridges_invalidated(std::span<const uint32_t> resource_ids, std::span<const uint32_t> view_ids);
+    // unregister_resource without the invalidation pass: appends what the pass must drop.
+    void unregister_resource_quiet(uint32_t resource_id, std::vector<uint32_t>* invalidated_resources,
+                                   std::vector<uint32_t>* invalidated_views);
     size_t flush_deferred_destroys_impl(CommandEncoder& encoder, bool respect_unexecuted);
 
 public:
-    // O36 (tests): live interned views and sampler count.
+    // O36 (tests): live interned views, sampler count, and device-shared bind group pool counts.
     size_t live_view_count() const;
     uint32_t test_intern_view(const ViewRecord& record) const { return intern_view(record); }
+    size_t device_shared_bind_group_count() const;
+    size_t warm_shared_bind_group_count() const;
 
 private:
+    // Device-wide immutable shared bind group pool (active when share_bind_groups and
+    // defer_device_object are both set). Creation packets go through defer_device_object so any
+    // command list can safely bind a shared group in any execution order.
+    bool is_device_shared_mode() const noexcept {
+        return options_.share_bind_groups && static_cast<bool>(options_.defer_device_object);
+    }
+    uint32_t create_or_acquire_shared_bind_group(uint64_t content_hash, uint32_t layout_id, uint32_t flags,
+                                                 std::span<const GpuBindGroupEntry2> entries, bool allow_warm,
+                                                 bool* out_shared, CommandEncoder& fallback);
+    bool release_shared_bind_group(uint32_t id, bool allow_warm_park, std::vector<uint32_t>* evicted_warm_ids);
+    void invalidate_shared_bind_groups_for_resources(std::span<const uint32_t> resource_ids,
+                                                     std::vector<uint32_t>* to_destroy);
+    void erase_device_shared_group_locked(uint32_t id);
+    void compact_device_shared_links_locked();
+    void compact_warm_shared_lru_locked();
     bool resolve_view_descriptor(uint64_t cpu_handle, d3d::DescriptorKind kind, d3d::ViewDescriptor* out) const;
     PipelineLayoutRecord* find_layout(uint64_t first_shader, uint64_t second_shader);
     uint32_t module_id(uint64_t shader_identity, bool* known) const;
@@ -997,6 +1045,7 @@ private:
     std::mutex prewarm_mutex_;
     std::unordered_map<uint32_t, uint32_t> prewarm_pipelines_;  // pipeline id -> prewarm task id, until the title reaches it
     uint32_t ring_buffer_id_ = 0;
+    std::atomic<uint32_t> ring_buffer_id_cached_{0};
     uint32_t default_vertex_buffer_id_ = 0;
     uint32_t ring_cursor_ = 0;
     std::unordered_map<IntermediateKey, uint32_t, IntermediateKeyHash> intermediates_;  // (texture, format) -> texture
@@ -1036,6 +1085,29 @@ private:
 
     mutable std::mutex bridges_mutex_;
     std::vector<CommandListBridge*> bridges_;
+
+    // Device-wide shared bind group registry + bounded warm LRU (leaf lock: never acquires
+    // bridges_mutex_, cache_mutex_, objects_mutex_, or retire_mutex_).
+    struct DeviceSharedBindGroup {
+        uint64_t hash = 0;
+        uint32_t refs = 0;
+        uint32_t layout_id = 0;
+        uint32_t flags = 0;
+        bool allow_warm = true;
+        bool retired = false;
+        bool in_warm = false;
+        uint64_t warm_tick = 0;
+        std::vector<GpuBindGroupEntry2> entries;
+        std::vector<uint32_t> resource_ids;
+    };
+    mutable std::mutex shared_bg_mutex_;
+    std::unordered_map<uint32_t, DeviceSharedBindGroup> device_shared_groups_;
+    std::unordered_map<uint64_t, uint32_t> device_shared_by_content_;
+    std::unordered_map<uint32_t, std::vector<uint32_t>> device_shared_by_resource_;
+    std::deque<std::pair<uint64_t, uint32_t>> warm_shared_lru_;
+    size_t warm_shared_count_ = 0;
+    uint64_t warm_shared_tick_ = 0;
+    size_t stale_shared_resource_links_ = 0;
 
     mutable std::mutex retire_mutex_;
     std::unordered_set<uint32_t> frame_used_resources_;
@@ -1127,6 +1199,32 @@ struct BridgeStats {
     uint64_t bind_group_cache_misses = 0;  // ... rebuilt (first use or changed descriptors)
     uint64_t memory_bind_groups = 0;            // bind groups over descriptor memory (recorded)
     uint64_t memory_bind_groups_refreshed = 0;  // ... rebuilt at ExecuteCommandLists (words changed)
+    // #663: why bind groups are created. Cache misses by what moved since the previous lookup of the
+    // same group layout (d3d::BindGroupCache::MissReasons, in the same order), empty groups, and the
+    // CreateBindGroup2 packets refresh_memory_bind_groups emits for groups an earlier recording made.
+    uint64_t bg_miss_first = 0;
+    uint64_t bg_miss_plan = 0;
+    uint64_t bg_miss_table = 0;
+    uint64_t bg_miss_root_view = 0;
+    uint64_t bg_miss_heap_index = 0;
+    uint64_t bg_miss_only_table = 0;
+    uint64_t bg_miss_only_root_view = 0;
+    uint64_t bg_miss_content = 0;
+    uint64_t bind_groups_empty_created = 0;
+    uint64_t bind_groups_refresh_created = 0;
+    // Created groups whose entries equal the previous group created for the same layout by this
+    // list, and those that differ from it only in buffer offsets (all of them root-view entries:
+    // `_root`).
+    uint64_t bind_groups_same_as_prev = 0;
+    uint64_t bind_groups_offsets_only = 0;
+    uint64_t bind_groups_offsets_only_root = 0;
+    uint64_t bind_groups_memory_created = 0;  // created groups over descriptor memory (refreshed at execution)
+    // Cache misses bound to a live group with the same GPU content instead of a new one (not counted
+    // in bind_groups_created; BridgeOptions::share_bind_groups).
+    uint64_t bind_groups_shared = 0;
+    // ... of them over descriptor memory whose words changed for one entry by execution: re-created
+    // for that entry under a new id (also counted in bind_groups_refresh_created).
+    uint64_t bind_groups_refresh_split = 0;
     uint64_t root_constant_uploads = 0;
     uint64_t clear_fallbacks_dropped = 0;
     uint64_t usage_conflicts = 0;
@@ -1311,6 +1409,11 @@ public:
     // is not writable.
     size_t Readback(GpuOpcode opcode, const void* payload, uint32_t payload_bytes, uint32_t resource_id);
 
+    // Query packets (kGpuOpcodeQuery / kGpuOpcodeResolveQuery). A begin / end goes into the stream where
+    // the recording is (inside an open render pass: the consumer counts the pass's draws); a resolve
+    // (`ends_pass`) ends the pass first like a copy and names its destination buffer `resource_id`.
+    void QueryPacket(GpuOpcode opcode, const void* payload, uint32_t payload_bytes, uint32_t resource_id, bool ends_pass);
+
     // Emits a WriteTexture packet into this command list's encoder stream (G49b).
     void WriteTexture(uint32_t texture_id, uint32_t mip_level, uint32_t origin_x, uint32_t origin_y,
                       uint32_t origin_z, uint32_t width, uint32_t height, uint32_t depth_or_layers,
@@ -1341,6 +1444,10 @@ private:
         std::vector<uint32_t> dynamic_offsets;
         uint32_t null_write_entries = 0;  // writable storage bindings of the group bound null
         std::vector<WrittenTexture> written;  // textures a writable storage view of the group names
+        // #663: the cache entry bound (its key hash; 0 for an empty group). A group shared by several
+        // entries is bound again when the entry changes, so each entry's draws follow a SetBindGroup2
+        // of its own (MemoryBindGroup::set_offsets).
+        uint64_t member = 0;
     };
     struct VertexBinding {
         uint32_t buffer_id = 0;
@@ -1366,7 +1473,9 @@ private:
                      CommandEncoder& side, std::vector<GpuBindGroupEntry2>* out);
     // G66 (#691): true when a relocation `cached` was emitted with now resolves to another home.
     bool relocations_moved(d3d::CachedBindGroup* cached);
-    bool binds_relocation_home(const d3d::CachedBindGroup& cached) const;
+    // Also lists the (buffer id, offset) of every bound home in `homes` when given.
+    bool binds_relocation_home(const d3d::CachedBindGroup& cached,
+                               std::vector<std::pair<uint32_t, uint64_t>>* homes = nullptr) const;
     // G66 (#691): true when `cached` binds a texture or buffer the device destroyed since it was built.
     bool binds_retired(d3d::CachedBindGroup* cached) const;
     // G66 partly-held mip chains: hash of (texture, clamped base mip) over a group's texture entries,
@@ -1377,6 +1486,35 @@ private:
     std::vector<d3d::CachedBindGroup::Relocation> pending_relocations_;
     std::vector<uint32_t> pending_view_ids_;
     std::vector<GpuBindGroupEntry2> scratch_gpu_entries_;
+    std::vector<uint32_t> gpu_entry_pin_scratch_;
+    std::vector<uint32_t> warm_evict_scratch_;
+    // #663 accounting (BridgeStats::bind_groups_same_as_prev / _offsets_only): the entries of the last
+    // group created per group layout id.
+    void note_created_entries(const StateBridgeDevice::GroupLayoutRecord& group,
+                              const std::vector<GpuBindGroupEntry2>& entries, const d3d::BindGroupPlan* plan);
+    std::unordered_map<uint32_t, std::vector<GpuBindGroupEntry2>> last_created_entries_;
+    // #663 (BridgeOptions::share_bind_groups): bind groups named by several cache entries. Keys carry
+    // descriptor table bases and root view addresses, which ring allocators move per draw, so different
+    // keys often build the same entries. Such a miss binds the live group with the same layout, flags
+    // and entries instead of creating one; each group counts the cache entries naming it, and a retire
+    // destroys it only with the last (release_bind_group_locked). A shared group's content never
+    // changes: refresh_memory_bind_groups gives an entry whose descriptor words changed a group of its
+    // own (MemoryBindGroup::set_offsets), and drops an unshared group it rewrites from the registry.
+    // Groups with storage redirects are never shared. cache_mutex_.
+    struct SharedBindGroup {
+        uint64_t hash = 0;
+        uint32_t refs = 0;
+        uint32_t layout_id = 0;
+        uint32_t flags = 0;
+        std::vector<GpuBindGroupEntry2> entries;
+    };
+    std::unordered_map<uint32_t, SharedBindGroup> shared_groups_;  // gpu id -> group
+    std::unordered_map<uint64_t, uint32_t> shared_by_content_;     // content hash -> gpu id
+    // Drops one reference to bind group `id`: true when it may be destroyed now (not shared, or the
+    // last reference and not parked in the device warm pool). Any warm-pool victims evicted to make
+    // room are appended to `warm_evicted` (when non-null).
+    bool release_bind_group_locked(uint32_t id, bool allow_warm_park = true,
+                                   std::vector<uint32_t>* warm_evicted = nullptr);
     void invalidate_resources_locked(std::span<const uint32_t> resource_ids,
                                      std::span<const uint32_t> view_ids,
                                      std::vector<uint32_t>* retired_bgs);
@@ -1386,6 +1524,8 @@ private:
     void queue_invalidation(std::span<const uint32_t> resource_ids, std::span<const uint32_t> view_ids);
     void drain_invalidations_locked();
     void note_recorded_resource(uint32_t resource_id);
+    // note_recorded_resource for each id in order (zeros skipped), each lock taken once (#663).
+    void note_recorded_resources(std::span<const uint32_t> resource_ids);
     bool has_recorded_resource(uint32_t resource_id) const;
     const CommandEncoder& encoder() const noexcept { return encoder_; }
     void clear_recorded_resources(bool executed);
@@ -1495,8 +1635,24 @@ private:
         // epoch its entries were resolved at.
         bool binds_home = false;
         uint64_t relocation_epoch = 0;
+        std::vector<std::pair<uint32_t, uint64_t>> homes;  // the bound homes (buffer id, offset)
+        // #663: one per cache entry (key hash, gpu id): the encoder offsets of the bind_group_id field
+        // of every SetBindGroup2 that bound this entry. A shared group whose words changed for this
+        // entry only is re-created under a new id at execution and these packets are pointed at it.
+        uint64_t key_hash = 0;
+        std::vector<size_t> set_offsets;
     };
     std::vector<MemoryBindGroup> memory_groups_;
+    std::unordered_map<uint64_t, size_t> memory_group_index_;  // (key hash, gpu id) -> memory_groups_ index
+    size_t last_memory_group_ = ~size_t{0};  // memory_groups_ index the last note_memory_group returned
+    // Bind groups refresh_memory_bind_groups created for one entry of a shared group: destroyed at Reset.
+    std::vector<uint32_t> refresh_owned_ids_;
+    std::vector<uint32_t> refresh_member_ids_;  // refresh_memory_bind_groups scratch
+    std::vector<uint32_t> used_ids_scratch_;  // note_bind_group_used_locked (cache_mutex_)
+    // refresh_memory_bind_groups (cache_mutex_): every group's slot windows, read in one batch, and
+    // each group's [begin, end) in it.
+    d3d::SlotWindowBatch slot_batch_;
+    std::vector<std::pair<size_t, size_t>> slot_batch_spans_;
     mutable std::mutex cache_mutex_;
     mutable std::mutex pending_mutex_;
     mutable std::mutex recorded_mutex_;
@@ -1516,9 +1672,50 @@ private:
     bool drop_null_storage_dispatch(uint32_t pipeline_id);
     std::array<uint32_t, pso::kMaxColorTargets + 1> om_attachments_{};  // texture ids of the bound RTVs + DSV
     std::unordered_map<uint32_t, std::vector<StorageRedirect>> redirects_;
+    // Superset filters of the ids memory_groups_ (entry resources, view resources, counters, view ids)
+    // and redirects_ (textures, intermediates) reference, kept next to the containers they shadow.
+    // invalidate_resources_locked runs for every bridge on every resource retire (an address-texture
+    // LRU churns thousands per second in game); a retire whose ids are all unset cannot match, so the
+    // scans are skipped. Bits are only added between scans; a full scan rebuilds them.
+    struct InvalidationIdFilter {
+        static constexpr size_t kBits = size_t{1} << 14;
+        std::array<uint64_t, kBits / 64> bits{};
+        static size_t bit(uint32_t id, bool view) noexcept {
+            return static_cast<size_t>(((id + (view ? 0x5bd1e995u : 0u)) * 0x9E3779B1u) >> 12) & (kBits - 1);
+        }
+        void clear() noexcept { bits.fill(0); }
+        void set(uint32_t id, bool view) noexcept {
+            if (id != 0) {
+                const size_t b = bit(id, view);
+                bits[b >> 6] |= uint64_t{1} << (b & 63);
+            }
+        }
+        bool may_hold(uint32_t id, bool view) const noexcept {
+            const size_t b = bit(id, view);
+            return id != 0 && ((bits[b >> 6] >> (b & 63)) & 1u) != 0;
+        }
+        bool may_hold_any(std::span<const uint32_t> resource_ids, std::span<const uint32_t> view_ids) const noexcept {
+            for (const uint32_t id : resource_ids) {
+                if (may_hold(id, false)) {
+                    return true;
+                }
+            }
+            for (const uint32_t id : view_ids) {
+                if (may_hold(id, true)) {
+                    return true;
+                }
+            }
+            return false;
+        }
+    };
+    InvalidationIdFilter memory_filter_;
+    InvalidationIdFilter redirect_filter_;
+    void note_memory_group_ids(const d3d::CachedBindGroup& built) noexcept;
+    void note_redirect_ids(const std::vector<StorageRedirect>& redirects) noexcept;
     static constexpr size_t kNoPacket = ~size_t{0};  // created by an earlier recording
-    void note_memory_group(const StateBridgeDevice::GroupLayoutRecord& group, const d3d::BindGroupPlan& plan,
-                           const d3d::CachedBindGroup& cached, size_t entries_offset);
+    // Returns the group's memory_groups_ index (also in last_memory_group_).
+    size_t note_memory_group(const StateBridgeDevice::GroupLayoutRecord& group, const d3d::BindGroupPlan& plan,
+                             const d3d::CachedBindGroup& cached, size_t entries_offset);
 
     // Input assembler state.
     std::array<VertexBinding, pso::kMaxVertexBuffers> vertex_buffers_{};

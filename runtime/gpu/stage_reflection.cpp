@@ -305,6 +305,41 @@ bool parse_cb_dword(const Json& body, uint32_t version, ReflectedBinding* r) {
     return ok && r->cb_bit_offset < 32 && r->cb_mask != 0 && r->cb_byte_offset % 4 == 0;
 }
 
+bool parse_stage_params(const Json& arr, const char* field_name, std::vector<ReflectedStageParam>* out,
+                        std::string* error) {
+    if (arr.type != Json::Type::Array) {
+        *error = std::string(field_name) + " must be an array";
+        return false;
+    }
+    for (const Json& item : arr.array) {
+        if (item.type != Json::Type::Object) {
+            *error = std::string(field_name) + " entries must be objects";
+            return false;
+        }
+        uint32_t semantic_reg = 0;
+        uint32_t location = 0;
+        if (!get_u32(item, "semantic_reg", &semantic_reg) || semantic_reg > 255u ||
+            !get_u32(item, "location", &location)) {
+            *error = std::string(field_name) + " entries need semantic_reg (0..255) and location";
+            return false;
+        }
+        ReflectedStageParam p;
+        p.semantic_reg = static_cast<uint8_t>(semantic_reg);
+        p.location = location;
+        if (const Json* mask_v = item.get("mask"); mask_v != nullptr && mask_v->type != Json::Type::Null) {
+            uint32_t mask = 0;
+            if (!get_u32(item, "mask", &mask) || mask > 15u) {
+                *error = std::string(field_name) + " mask must be in 0..15";
+                return false;
+            }
+            p.mask = static_cast<uint8_t>(mask);
+            p.has_mask = true;
+        }
+        out->push_back(p);
+    }
+    return true;
+}
+
 bool parse_stage(const Json& s, uint32_t version, StageReflection* out, std::string* error) {
     const std::string stage = get_string(s, "stage");
     if (stage == "vertex") {
@@ -376,6 +411,24 @@ bool parse_stage(const Json& s, uint32_t version, StageReflection* out, std::str
                 return false;
             }
             out->vertex_inputs.push_back(v);
+        }
+    }
+    if (const Json* vs_outputs = s.get("vs_outputs"); vs_outputs != nullptr && vs_outputs->type != Json::Type::Null) {
+        if (!parse_stage_params(*vs_outputs, "vs_outputs", &out->vs_outputs, error)) {
+            return false;
+        }
+        if (!out->vs_outputs.empty() && out->stage != ReflectedStage::Vertex) {
+            *error = "vs_outputs is only valid on vertex stages";
+            return false;
+        }
+    }
+    if (const Json* ps_inputs = s.get("ps_inputs"); ps_inputs != nullptr && ps_inputs->type != Json::Type::Null) {
+        if (!parse_stage_params(*ps_inputs, "ps_inputs", &out->ps_inputs, error)) {
+            return false;
+        }
+        if (!out->ps_inputs.empty() && out->stage != ReflectedStage::Fragment) {
+            *error = "ps_inputs is only valid on fragment stages";
+            return false;
         }
     }
     if (const Json* bindings = s.get("bindings"); bindings != nullptr && bindings->type == Json::Type::Array) {
@@ -1358,37 +1411,51 @@ bool resolve_stage_bindings(const d3d::RootSignatureDesc& rs, bool compute, cons
                 }
                 const bool sampler_kind =
                     b.kind == ReflectedBindingKind::Sampler || b.kind == ReflectedBindingKind::ComparisonSampler;
-                if (sampler_kind != is_sampler_heap) {
-                    *had_uncovered_user_sgpr = true;
-                    fail(b, std::string("a ") + kind_name(b.kind) + " binding cannot come from the implicit " +
-                                (is_sampler_heap ? "sampler" : "resource") + " heap at s" +
-                                std::to_string(b.user_sgpr));
-                    continue;
+                if (is_sampler_heap && b.kind == ReflectedBindingKind::Uniform &&
+                    b.source == ReflectedSource::RootDescriptor) {
+                    // The stage reads raw dwords of the sampler heap (s_load of S# words through the
+                    // SamplerDescriptorHeap pointer, e.g. to pick a sampler by a branch), which the
+                    // translator declares as a uniform buffer over that SGPR. Our heap holds no console
+                    // S# words to expose, and the samplers the stage samples with join on their own; bind
+                    // the worker's default buffer (an unresolved register, as for #482) so the pipeline
+                    // still joins instead of skipping every draw (mesh scene passes, #2214).
+                    cls = d3d::DescriptorRangeType::Cbv;
+                    reg = space = d3d::kNoIndex;
+                    is_unresolved = true;
+                } else {
+                    if (sampler_kind != is_sampler_heap) {
+                        *had_uncovered_user_sgpr = true;
+                        fail(b, std::string("a ") + kind_name(b.kind) + " binding cannot come from the implicit " +
+                                    (is_sampler_heap ? "sampler" : "resource") + " heap at s" +
+                                    std::to_string(b.user_sgpr));
+                        continue;
+                    }
+                    const uint32_t table_byte_offset =
+                        (b.source == ReflectedSource::RootDescriptor && !b.root_table_offset_given)
+                            ? 0u
+                            : b.table_byte_offset;
+                    const uint32_t slot_bytes = is_sampler_heap ? bridge::kSamplerSlotBytes : kTableSlotBytes;
+                    if (table_byte_offset % slot_bytes != 0) {
+                        *had_uncovered_user_sgpr = true;
+                        fail(b, std::string("implicit ") + (is_sampler_heap ? "sampler" : "resource") + " heap at s" +
+                                    std::to_string(b.user_sgpr) + ": byte offset " + std::to_string(table_byte_offset) +
+                                    " is not a descriptor boundary");
+                        continue;
+                    }
+                    const uint32_t slot_index = table_byte_offset / slot_bytes;
+                    cls = b.kind == ReflectedBindingKind::Uniform ? d3d::DescriptorRangeType::Cbv
+                          : sampler_kind                          ? d3d::DescriptorRangeType::Sampler
+                          : (b.kind == ReflectedBindingKind::Storage || b.kind == ReflectedBindingKind::StorageTexture)
+                              ? d3d::DescriptorRangeType::Uav
+                              : d3d::DescriptorRangeType::Srv;
+                    reg = space = 0;
+                    lb.join.heap = is_sampler_heap ? d3d::HeapAccess::Sampler : d3d::HeapAccess::Resource;
+                    lb.join.heap_index_source = d3d::HeapIndexSource::Constant;
+                    lb.join.heap_index_parameter = d3d::kNoIndex;
+                    lb.join.heap_index_dword = slot_index;
+                    lb.join.heap_shift = is_sampler_heap ? 4u : 5u;
+                    is_implicit_heap = true;
                 }
-                const uint32_t table_byte_offset =
-                    (b.source == ReflectedSource::RootDescriptor && !b.root_table_offset_given) ? 0u
-                                                                                                : b.table_byte_offset;
-                const uint32_t slot_bytes = is_sampler_heap ? bridge::kSamplerSlotBytes : kTableSlotBytes;
-                if (table_byte_offset % slot_bytes != 0) {
-                    *had_uncovered_user_sgpr = true;
-                    fail(b, std::string("implicit ") + (is_sampler_heap ? "sampler" : "resource") + " heap at s" +
-                                std::to_string(b.user_sgpr) + ": byte offset " + std::to_string(table_byte_offset) +
-                                " is not a descriptor boundary");
-                    continue;
-                }
-                const uint32_t slot_index = table_byte_offset / slot_bytes;
-                cls = b.kind == ReflectedBindingKind::Uniform ? d3d::DescriptorRangeType::Cbv
-                      : sampler_kind                          ? d3d::DescriptorRangeType::Sampler
-                      : (b.kind == ReflectedBindingKind::Storage || b.kind == ReflectedBindingKind::StorageTexture)
-                          ? d3d::DescriptorRangeType::Uav
-                          : d3d::DescriptorRangeType::Srv;
-                reg = space = 0;
-                lb.join.heap = is_sampler_heap ? d3d::HeapAccess::Sampler : d3d::HeapAccess::Resource;
-                lb.join.heap_index_source = d3d::HeapIndexSource::Constant;
-                lb.join.heap_index_parameter = d3d::kNoIndex;
-                lb.join.heap_index_dword = slot_index;
-                lb.join.heap_shift = is_sampler_heap ? 4u : 5u;
-                is_implicit_heap = true;
             } else {
             if (into != 0 && (b.source == ReflectedSource::Table || b.source == ReflectedSource::RootDescriptor) &&
                 rs.parameters[static_cast<size_t>(pi)].parameter_type != d3d::RootParameterType::DescriptorTable) {
@@ -1577,6 +1644,42 @@ bool resolve_stage_bindings(const d3d::RootSignatureDesc& rs, bool compute, cons
 }
 
 }  // namespace
+
+size_t shift_legacy_fragment_bindings(StageReflectionIndex* index, uint32_t shift, const ShaderPackIndex* pack) {
+    if (index == nullptr || shift == 0 || shift >= kMaxGroup0Binding) {
+        return 0;
+    }
+    size_t shifted = 0;
+    for (auto& [key, r] : *index) {
+        bool fragment = r.stage == ReflectedStage::Fragment;
+        if (pack != nullptr) {
+            const auto it = pack->find(key);
+            fragment = it != pack->end() && it->second == PackStage::Fragment;
+        }
+        if (!fragment || r.group0_binding_shift != 0) {
+            continue;
+        }
+        uint32_t lo = UINT32_MAX;
+        uint32_t hi = 0;
+        for (const ReflectedBinding& b : r.bindings) {
+            if (b.group == 0) {
+                lo = std::min(lo, b.binding);
+                hi = std::max(hi, b.binding);
+            }
+        }
+        if (lo == UINT32_MAX || hi >= shift || hi + shift >= kMaxGroup0Binding) {
+            continue;  // no group 0, already numbered from `shift`, or no room
+        }
+        for (ReflectedBinding& b : r.bindings) {
+            if (b.group == 0) {
+                b.binding += shift;
+            }
+        }
+        r.group0_binding_shift = shift;
+        ++shifted;
+    }
+    return shifted;
+}
 
 bool join_pipeline_layout(const d3d::RootSignatureDesc& rs, bool compute, const std::vector<ReflectedStageRef>& stages,
                           bridge::PipelineLayoutDesc* out, std::string* report, JoinStats* stats,
@@ -2051,6 +2154,47 @@ bool join_vertex_inputs(const StageReflection& vs, const pso::D3D12InputElementD
         stats->vertex_inputs_defaulted += defaulted;
     }
     return true;
+}
+
+std::vector<InterstageLocationRemap> compute_interstage_location_remaps(const StageReflection& vs,
+                                                                        const StageReflection& ps) {
+    std::vector<InterstageLocationRemap> remaps;
+    if (vs.vs_outputs.empty() || ps.ps_inputs.empty()) {
+        return remaps;
+    }
+    int64_t vs_loc_by_semantic[256];
+    std::fill_n(vs_loc_by_semantic, 256, int64_t{-1});
+    for (const ReflectedStageParam& o : vs.vs_outputs) {
+        if (vs_loc_by_semantic[o.semantic_reg] < 0) {
+            vs_loc_by_semantic[o.semantic_reg] = static_cast<int64_t>(o.location);
+        }
+    }
+    std::unordered_map<uint32_t, bool> seen_ps_loc;
+    seen_ps_loc.reserve(ps.ps_inputs.size());
+    for (const ReflectedStageParam& in : ps.ps_inputs) {
+        if (in.has_mask && in.mask == 0) {
+            continue;
+        }
+        if (!seen_ps_loc.emplace(in.location, true).second) {
+            continue;
+        }
+        const int64_t vs_loc = vs_loc_by_semantic[in.semantic_reg];
+        if (vs_loc < 0) {
+            continue;
+        }
+        const uint32_t target = static_cast<uint32_t>(vs_loc);
+        if (target != in.location) {
+            InterstageLocationRemap r;
+            r.semantic_reg = in.semantic_reg;
+            r.ps_location = in.location;
+            r.vs_location = target;
+            remaps.push_back(r);
+        }
+    }
+    std::sort(remaps.begin(), remaps.end(), [](const InterstageLocationRemap& a, const InterstageLocationRemap& b) {
+        return a.ps_location < b.ps_location;
+    });
+    return remaps;
 }
 
 }  // namespace playgta6::gpu

@@ -459,6 +459,15 @@ uint64_t tiled_surface_bytes(uint32_t d3d12_layout, uint32_t dxgi_format, uint32
     return gfx10::surface_bytes(desc);
 }
 
+// #663: whether read_guest_best_effort(cpu_va, ...) can read anything: false exactly when it would
+// fail (a range whose first byte is unreadable fails the whole read and the probe alike). Callers ask
+// first, so a range nothing of which is mapped (re-visited at every flush) does not size and zero-fill
+// a scratch buffer, up to MiBs, only to drop it.
+bool guest_byte_readable(uint64_t cpu_va) {
+    uint8_t probe = 0;
+    return cpu_va != 0 && com::read_guest(cpu_va, &probe, 1);
+}
+
 bool read_guest_best_effort(uint64_t cpu_va, uint8_t* dst, size_t size) {
     if (size == 0) {
         return false;
@@ -951,11 +960,13 @@ uint64_t Device::allocate_gpu_va(uint64_t size) {
 void Device::track_cpu_buffer(Resource* resource) {
     std::lock_guard<std::mutex> lock(tracked_mutex_);
     tracked_.push_back(resource);
+    tracked_unprimed_.insert(resource);
 }
 
 void Device::untrack_cpu_buffer(Resource* resource) {
     std::lock_guard<std::mutex> lock(tracked_mutex_);
     tracked_.erase(std::remove(tracked_.begin(), tracked_.end(), resource), tracked_.end());
+    tracked_unprimed_.erase(resource);
     slot_index_.remove(resource);
     buffer_page_index_.remove(resource);
     crosscheck_buffers_.erase(resource);
@@ -996,9 +1007,12 @@ void Device::track_guest_texture(const TrackedTexture& tex) {
     }
     std::lock_guard<std::mutex> lock(tracked_textures_mutex_);
     texture_slot_index_.remove(texture_slot_key(tex.resource_id));
+    texture_watch_index_.remove(texture_slot_key(tex.resource_id));
     TrackedTexture& slot = tracked_textures_[tex.resource_id];
     const TrackedTexture prev = slot;
     slot = tex;
+    slot.inflight_writers = prev.inflight_writers;  // still counted down by their submissions
+    slot.recreate_submission = prev.recreate_submission;
     if (prev.resource_id != 0 && prev.host_floor != 0 && prev.width == tex.width && prev.height == tex.height &&
         prev.mip_levels == tex.mip_levels && prev.dxgi_format == tex.dxgi_format && prev.has_create) {
         // Tracked again after a cap shrink: the host texture is still the shrunk one.
@@ -1013,6 +1027,7 @@ void Device::untrack_guest_texture(uint32_t resource_id) {
     texture_budget().unregister_texture(resource_id);
     std::lock_guard<std::mutex> lock(tracked_textures_mutex_);
     texture_slot_index_.remove(texture_slot_key(resource_id));
+    texture_watch_index_.remove(texture_slot_key(resource_id));
     if (const auto it = tracked_textures_.find(resource_id); it != tracked_textures_.end()) {
         // A shrunk host texture is counted at its capped size; its owner note_destroyed()s the full size.
         texture_budget().note_shrunk_released(it->second.host_saved_bytes);
@@ -1035,6 +1050,13 @@ void Device::note_texture_readback_retiled(uint32_t resource_id, uint64_t cpu_va
     if (resource_id == 0 || host == nullptr) {
         return;
     }
+    // The take goes first (it also consumes the re-tile's own writes), so a guest write racing the
+    // hash is reported by the next bind's take.
+    os::WriteCursor cursor{};
+    cursor.peek_watch = true;
+    thread_local std::vector<uint64_t> pages;
+    pages.clear();
+    const bool primed = os::take_written_pages(host, bytes, &cursor, &pages);
     const uint64_t hash = content_hash(host, bytes);
     std::lock_guard<std::mutex> lock(tracked_textures_mutex_);
     ReadbackOwned& o = readback_owned_[resource_id];
@@ -1042,6 +1064,8 @@ void Device::note_texture_readback_retiled(uint32_t resource_id, uint64_t cpu_va
     o.va = cpu_va;
     o.bytes = bytes;
     o.hash = hash;
+    o.cursor = cursor;
+    o.cursor_primed = primed;
 }
 
 void Device::note_texture_copy_destination(uint32_t resource_id) {
@@ -1074,6 +1098,8 @@ void Device::set_detile_fn(DetileFn fn) {
 namespace {
 std::atomic<uint64_t> g_submissions{0};
 thread_local uint64_t t_submission = 0;  // 0 = outside ExecuteCommandLists
+// Host-reallocatable textures this thread's submission holds packets for (TrackedTexture::inflight_writers).
+thread_local std::vector<uint32_t> t_inflight_textures;
 }  // namespace
 
 void Device::begin_submission() {
@@ -1081,6 +1107,19 @@ void Device::begin_submission() {
 }
 
 void Device::end_submission() {
+    if (!t_inflight_textures.empty()) {
+        std::lock_guard<std::mutex> lock(tracked_textures_mutex_);
+        for (const uint32_t id : t_inflight_textures) {
+            if (const auto it = tracked_textures_.find(id); it != tracked_textures_.end()) {
+                TrackedTexture& cur = it->second;
+                cur.inflight_writers -= std::min(cur.inflight_writers, 1u);
+                if (cur.recreate_submission == t_submission) {
+                    cur.recreate_submission = 0;
+                }
+            }
+        }
+        t_inflight_textures.clear();
+    }
     t_submission = 0;
 }
 
@@ -1092,6 +1131,14 @@ bool Device::sync_bound_texture_memory(uint32_t resource_id, CommandEncoder& enc
     // their contents are unchanged or skipped by write-mark tracking.
     texture_budget().touch_texture(resource_id, present_epoch());
     TrackedTexture tt{};
+    // Fast path for the common case, a bound texture whose last full check is still current: its watched
+    // host range and cursor are kept in the entry, so a repeat bind only asks the write tracking whether a
+    // page was written since (no copy of the entry, no format / layout / host-range work). Taken with a
+    // copy of the cursor, which is kept only when nothing was written; otherwise the full path below runs
+    // from the old position and sees the same pages.
+    const uint8_t* fast_host = nullptr;
+    uint64_t fast_size = 0;
+    os::WriteCursor fast_cursor{};
     {
         ReadbackOwned owned{};
         bool is_owned = false;
@@ -1107,9 +1154,31 @@ bool Device::sync_bound_texture_memory(uint32_t resource_id, CommandEncoder& enc
             if (!owned.valid) {
                 return false;  // the first read-back is still in flight
             }
+            count_work(Work::TextureSyncOwnedChecks);
             const void* host = com::guest_to_host(owned.va, owned.bytes);
-            if (host != nullptr && content_hash(host, owned.bytes) == owned.hash) {
-                return false;  // still the bytes our own re-tile wrote: the GPU copy is current
+            if (host != nullptr) {
+                // No page written since the last take before a matching hash: still the same bytes, no
+                // hash. Otherwise hash; on a match the cursor of this take (made before the hash) is kept.
+                os::WriteCursor cursor = owned.cursor;
+                cursor.peek_watch = true;
+                thread_local std::vector<uint64_t> owned_pages;
+                owned_pages.clear();
+                const bool tracked = os::take_written_pages(host, owned.bytes, &cursor, &owned_pages);
+                const bool unwritten = tracked && owned.cursor_primed && owned_pages.empty();
+                if (unwritten || content_hash(host, owned.bytes) == owned.hash) {
+                    if (unwritten) {
+                        count_work(Work::TextureSyncOwnedHashSkips);
+                    }
+                    std::lock_guard<std::mutex> lock(tracked_textures_mutex_);
+                    const auto ro = readback_owned_.find(resource_id);
+                    // Only onto the same re-tile's entry (an older cursor would only report more).
+                    if (ro != readback_owned_.end() && ro->second.valid && ro->second.hash == owned.hash &&
+                        ro->second.va == owned.va && ro->second.bytes == owned.bytes) {
+                        ro->second.cursor = cursor;
+                        ro->second.cursor_primed = tracked;
+                    }
+                    return false;  // still the bytes our own re-tile wrote: the GPU copy is current
+                }
             }
             // A genuine guest write since the re-tile: the guest owns the texels again.
             std::lock_guard<std::mutex> lock(tracked_textures_mutex_);
@@ -1131,7 +1200,19 @@ bool Device::sync_bound_texture_memory(uint32_t resource_id, CommandEncoder& enc
                 return false;  // already synced into an earlier part of this submission
             }
             it->second.synced_submission = t_submission;
-            tt = it->second;
+            const TrackedTexture& cur = it->second;
+            const uint32_t cap_now = texture_budget().current_cap();
+            const bool unsettled =
+                cur.has_create && cur.layout >= gfx10::kConsoleLinearLayout &&
+                cap_floor_for(cur.width, cur.height, std::max(cur.mip_levels, 1u), cap_now) != cur.host_floor;
+            if (cur.view_checked && cur.view_host != nullptr && cur.view_size != 0 && cur.view_checked_cap == cap_now &&
+                !unsettled && !va_watch::active()) {
+                fast_host = cur.view_host;
+                fast_size = cur.view_size;
+                fast_cursor = cur.view_cursor;
+            } else {
+                tt = it->second;
+            }
         } else {
             bridge::TextureInfo info{};
             if (!bridge_->texture_info(resource_id, &info) || info.swapchain || info.gpu_va == 0 ||
@@ -1154,6 +1235,28 @@ bool Device::sync_bound_texture_memory(uint32_t resource_id, CommandEncoder& enc
             tt.synced_submission = t_submission;
             tracked_textures_[resource_id] = tt;
         }
+    }
+    if (fast_host != nullptr) {
+        thread_local std::vector<uint64_t> fast_pages;
+        fast_pages.clear();
+        fast_cursor.peek_watch = true;  // as the full path's take
+        const bool tracked = os::take_written_pages(fast_host, fast_size, &fast_cursor, &fast_pages);
+        std::lock_guard<std::mutex> lock(tracked_textures_mutex_);
+        const auto it = tracked_textures_.find(resource_id);
+        if (it == tracked_textures_.end()) {
+            return false;
+        }
+        TrackedTexture& cur = it->second;
+        // Still the range and check the cursor was copied from (another thread's full check may have
+        // cleared it meanwhile: then it is not skipped on this cursor).
+        if (tracked && fast_pages.empty() && cur.view_checked && cur.view_host == fast_host && cur.view_size == fast_size &&
+            cur.view_checked_cap == texture_budget().current_cap()) {
+            cur.view_cursor = fast_cursor;
+            count_work(Work::TextureSyncViewTracked);
+            count_work(Work::TextureSyncViewSkips);
+            return false;
+        }
+        tt = cur;  // written (or could not tell): the full path, from the entry's own cursor
     }
     if (tt.gpu_va == 0 || tt.width == 0 || tt.height == 0 || tt.sample_count > 1) {
         return false;
@@ -1231,8 +1334,10 @@ bool Device::sync_bound_texture_memory(uint32_t resource_id, CommandEncoder& enc
     const uint32_t blocks_y = (h + l.block_height - 1u) / l.block_height;
     const uint64_t tight_row_bytes = uint64_t{blocks_x} * l.block_bytes;
     const uint64_t tight_mip0_bytes = tight_row_bytes * blocks_y * d;
-    va_watch::touch("upload (bound texture memory)", tt.gpu_va, tight_mip0_bytes * layers,
-                    "texture id " + std::to_string(resource_id) + ", DXGI format " + std::to_string(tt.dxgi_format));
+    if (va_watch::active()) {  // (the detail string is built on every bind otherwise)
+        va_watch::touch("upload (bound texture memory)", tt.gpu_va, tight_mip0_bytes * layers,
+                        "texture id " + std::to_string(resource_id) + ", DXGI format " + std::to_string(tt.dxgi_format));
+    }
     constexpr uint64_t kMaxSyncTextureBytes = 64u << 20;
     if (tight_mip0_bytes == 0 || align_up(tight_row_bytes, 256u) * blocks_y * d > kMaxSyncTextureBytes) {
         return false;
@@ -1384,6 +1489,10 @@ bool Device::sync_bound_texture_memory(uint32_t resource_id, CommandEncoder& enc
                 if (!skip) {
                     cur.view_checked = false;  // set again once a full check of this call completes
                 }
+                if (!same_range || !texture_watch_index_.contains(texture_slot_key(resource_id))) {
+                    texture_watch_index_.add(texture_slot_key(resource_id), reinterpret_cast<uintptr_t>(host),
+                                             reinterpret_cast<uintptr_t>(host) + static_cast<uintptr_t>(primary_size));
+                }
                 cur.view_host = host;
                 cur.view_size = primary_size;
                 cur.view_cursor = cursor;  // also after a refusal: its commit position is current, never stale
@@ -1438,6 +1547,12 @@ bool Device::sync_bound_texture_memory(uint32_t resource_id, CommandEncoder& enc
             return true;
         }
         view.reset();
+        // Outside the translated window the view and read_guest make the same page check
+        // (VirtualMemoryArena::pages_allow_locked): a range the view refused cannot be read either, so
+        // no buffer of `size` bytes (up to 64 MiB) is allocated and zero-filled for it (#663).
+        if (!os::guest_window::translated(cpu_va)) {
+            return false;
+        }
         raw.resize(static_cast<size_t>(size));
         if (com::read_guest(cpu_va, raw.data(), raw.size())) {
             src_data = raw.data();
@@ -1753,15 +1868,25 @@ bool Device::sync_bound_texture_memory(uint32_t resource_id, CommandEncoder& enc
             return false;
         }
         TrackedTexture& cur = it->second;
+        if (cur.recreate_submission != 0 && t_submission != 0) {
+            // Another submission re-created the host texture and is not submitted yet: writes made for
+            // the new allocation could reach the executor first and name levels the old one lacks
+            // (WriteTexture mipLevel out of bounds), or land shifted. A pass after it uploads them.
+            cur.window_dirty = true;
+            cur.view_checked = false;
+            cur.last_upload_hash = 0;
+            return false;
+        }
         if (cur.has_create && cur.host_floor != 0 && !cap_eligible) {
             cap_floor = cur.host_floor;  // a partial pass cannot refill a shrunk host texture: keep it
         }
         if (cur.has_create && cap_eligible && cap_floor != cur.host_floor) {
-            bool change = true;
+            // Not while another submission in flight holds writes made for the current allocation.
+            bool change = cur.inflight_writers == 0;
             const auto chain = [&](uint32_t floor) {
                 return texture_chain_bytes(w, h, 1u, mips, l.block_width, l.block_height, l.block_bytes, floor, layers);
             };
-            if (cap_floor < cur.host_floor) {
+            if (change && cap_floor < cur.host_floor) {
                 // Hysteresis: grow back only while the larger texture still fits the tier its cap came from.
                 const uint64_t extra = chain(cap_floor) - chain(cur.host_floor);
                 change = texture_budget().restore_fits(w, h, mips, cap_floor, extra);
@@ -1896,6 +2021,13 @@ bool Device::sync_bound_texture_memory(uint32_t resource_id, CommandEncoder& enc
             ++out;
         }
         staged.erase(out, staged.end());
+        if (cur.has_create && t_submission != 0 && (host_recreate || !staged.empty())) {
+            ++cur.inflight_writers;  // one pass per submission (synced_submission)
+            if (host_recreate) {
+                cur.recreate_submission = t_submission;
+            }
+            t_inflight_textures.push_back(resource_id);
+        }
         held_floor = bridge::held_mip_floor(cur.subresource_hashes, mips, layers, cur.streamable);
         if (cap_floor != 0) {
             held_floor = std::max(held_floor, cap_floor);
@@ -2081,7 +2213,7 @@ uint32_t Device::ensure_address_texture(uint64_t gpu_va, uint32_t dxgi_format, u
     // then enforce the entry count ceiling. Prefer evicting textures not used in the current frame,
     // and defer DestroyResource until after Present for any in-frame victim.
     CommandEncoder drop;
-    bridge_->advance_present_frame(stats().presents, drop);
+    bridge_->advance_present_frame(presents(), drop);
     // Parked large textures stay counted in the budget: give them back before the use nears the
     // size-cap tiers or LRU reclamation, so they never cost a live texture its top levels.
     if (const uint64_t parked_large = large_texture_pool().stats().parked_bytes; parked_large != 0) {
@@ -2094,96 +2226,128 @@ uint32_t Device::ensure_address_texture(uint64_t gpu_va, uint32_t dxgi_format, u
             large_texture_pool().trim(UINT32_MAX, parked_large - std::min(parked_large, over), &ids, &bytes);
             for (size_t i = 0; i < ids.size(); ++i) {
                 texture_budget().note_destroyed(bytes[i]);
-                bridge_->unregister_resource(ids[i]);
-                bridge_->destroy_or_defer_resource(ids[i], drop);
+            }
+            bridge_->unregister_resources(ids);
+            for (const uint32_t id : ids) {
+                bridge_->destroy_or_defer_resource(id, drop);
             }
         }
     }
     if (const uint64_t reclaim_goal = texture_budget().bytes_to_reclaim(chain_bytes); reclaim_goal != 0u) {
         const std::vector<LruEvictCandidate> candidates =
             texture_budget().select_eviction_candidates(cur_frame, reclaim_goal);
+        // One bind-group invalidation pass for all victims (unregister_resources), not one per victim.
+        std::vector<uint32_t> victim_ids;
+        victim_ids.reserve(candidates.size());
         for (const LruEvictCandidate& cand : candidates) {
             if (bridge_->is_resource_used_in_frame(cand.resource_id)) {
                 continue;
             }
-            auto victim_it = address_textures_.end();
-            for (auto i = address_textures_.begin(); i != address_textures_.end(); ++i) {
-                if (i->second.id == cand.resource_id) {
-                    victim_it = i;
-                    break;
-                }
-            }
-            if (victim_it == address_textures_.end()) {
+            const auto key_it = address_texture_keys_.find(cand.resource_id);
+            const auto victim_it =
+                key_it != address_texture_keys_.end() ? address_textures_.find(key_it->second) : address_textures_.end();
+            if (victim_it == address_textures_.end() || victim_it->second.id != cand.resource_id) {
                 continue;
             }
             const uint32_t victim = victim_it->second.id;
             const uint64_t victim_bytes = victim_it->second.budget_bytes;
             note_address_texture_evicted(victim_it->first);
+            address_texture_keys_.erase(victim);
             address_textures_.erase(victim_it);
             untrack_guest_texture(victim);
-            bridge_->unregister_resource(victim);
             if (victim_bytes != 0) {
                 texture_budget().note_destroyed(victim_bytes);
             }
             texture_budget().note_lru_evicted(victim, victim_bytes != 0 ? victim_bytes : cand.bytes);
-            bridge_->destroy_or_defer_resource(victim, drop);
+            victim_ids.push_back(victim);
+        }
+        if (!victim_ids.empty()) {
+            bridge_->unregister_resources(victim_ids);
+            for (const uint32_t victim : victim_ids) {
+                bridge_->destroy_or_defer_resource(victim, drop);
+            }
         }
     }
-    while (address_textures_.size() >= kMaxAddressTextures) {
-        auto oldest = address_textures_.end();
-        bool oldest_in_frame = true;
-        uint64_t oldest_use = UINT64_MAX;
+    if (address_textures_.size() >= kMaxAddressTextures) {
+        // Drop the least recently used down to kMaxAddressTextures - kAddressTextureEvictBatch in one
+        // pass, preferring textures the frame being recorded does not reference.
+        struct Candidate {
+            decltype(address_textures_)::iterator it;
+            bool in_frame;
+            uint64_t use;
+        };
+        std::vector<Candidate> candidates;
+        candidates.reserve(address_textures_.size());
         {
             const bridge::StateBridgeDevice::ResourceUseScan use_scan(*bridge_);
             for (auto i = address_textures_.begin(); i != address_textures_.end(); ++i) {
-                const bool in_frame = use_scan.in_frame(i->second.id);
-                const uint64_t use = std::max(i->second.last_use, use_scan.last_use_tick(i->second.id));
-                if (oldest == address_textures_.end() ||
-                    (oldest_in_frame && !in_frame) ||
-                    (in_frame == oldest_in_frame && use < oldest_use)) {
-                    oldest = i;
-                    oldest_in_frame = in_frame;
-                    oldest_use = use;
-                }
+                candidates.push_back(Candidate{i, use_scan.in_frame(i->second.id),
+                                               std::max(i->second.last_use, use_scan.last_use_tick(i->second.id))});
             }
         }
-        const uint32_t victim = oldest->second.id;
-        const AddressTextureEntry victim_entry = oldest->second;
-        const bool victim_in_frame = oldest_in_frame;
-        bool victim_shrunk = false;  // host texture re-created at a capped size: not the shape it is keyed by
-        {
-            std::lock_guard<std::mutex> tracked_lock(tracked_textures_mutex_);
-            const auto t = tracked_textures_.find(victim);
-            victim_shrunk = t != tracked_textures_.end() && (t->second.host_floor != 0 || t->second.host_saved_bytes != 0);
+        const size_t keep = kMaxAddressTextures - std::min(kAddressTextureEvictBatch, kMaxAddressTextures);
+        const size_t n_evict = std::min(candidates.size(), candidates.size() - std::min(candidates.size(), keep) + 1u);
+        const auto older = [](const Candidate& a, const Candidate& b) {
+            return a.in_frame != b.in_frame ? !a.in_frame : a.use < b.use;
+        };
+        std::partial_sort(candidates.begin(), candidates.begin() + static_cast<std::ptrdiff_t>(n_evict),
+                          candidates.end(), older);
+        struct Victim {
+            uint32_t id;
+            AddressTextureEntry entry;
+            bool in_frame;
+            bool shrunk;  // host texture re-created at a capped size: not the shape it is keyed by
+        };
+        std::vector<Victim> victims;
+        std::vector<uint32_t> victim_ids;
+        victims.reserve(n_evict);
+        victim_ids.reserve(n_evict);
+        for (size_t v = 0; v < n_evict; ++v) {
+            const auto oldest = candidates[v].it;
+            Victim victim{oldest->second.id, oldest->second, candidates[v].in_frame, false};
+            {
+                std::lock_guard<std::mutex> tracked_lock(tracked_textures_mutex_);
+                const auto t = tracked_textures_.find(victim.id);
+                victim.shrunk =
+                    t != tracked_textures_.end() && (t->second.host_floor != 0 || t->second.host_saved_bytes != 0 ||
+                                                     t->second.recreate_submission != 0);
+            }
+            note_address_texture_evicted(oldest->first);
+            address_texture_keys_.erase(victim.id);
+            address_textures_.erase(oldest);
+            untrack_guest_texture(victim.id);
+            victims.push_back(victim);
+            victim_ids.push_back(victim.id);
         }
-        note_address_texture_evicted(oldest->first);
-        address_textures_.erase(oldest);
-        untrack_guest_texture(victim);
-        bridge_->unregister_resource(victim);
-        // Backlog 38: a texture not referenced by the frame being recorded is parked for reuse instead
-        // of destroyed (it stays counted in the texture budget while parked). Chains over 64 KiB go to
-        // the large pool, only when the consumer zeroes reused textures on the GPU.
+        bridge_->unregister_resources(victim_ids);
         std::vector<uint32_t> pool_evicted;
         std::vector<uint64_t> pool_evicted_bytes;
-        if (!victim_in_frame && victim_entry.budget_bytes != 0 && !victim_shrunk &&
-            texture_pool_for(victim_entry.budget_bytes)
-                .release(victim_entry.shape, victim, victim_entry.budget_bytes, &pool_evicted, &pool_evicted_bytes)) {
+        for (const Victim& victim : victims) {
+            // Backlog 38: a texture not referenced by the frame being recorded is parked for reuse
+            // instead of destroyed (it stays counted in the texture budget while parked). Chains over
+            // 64 KiB go to the large pool, only when the consumer zeroes reused textures on the GPU.
+            if (!victim.in_frame && victim.entry.budget_bytes != 0 && !victim.shrunk &&
+                texture_pool_for(victim.entry.budget_bytes)
+                    .release(victim.entry.shape, victim.id, victim.entry.budget_bytes, &pool_evicted,
+                             &pool_evicted_bytes)) {
+                continue;
+            }
+            if (victim.entry.budget_bytes != 0) {
+                texture_budget().note_destroyed(victim.entry.budget_bytes);
+                texture_budget().note_lru_evicted(victim.id, victim.entry.budget_bytes);
+            }
+            bridge_->destroy_or_defer_resource(victim.id, drop);
+        }
+        if (!pool_evicted.empty()) {
             for (size_t i = 0; i < pool_evicted.size(); ++i) {
                 texture_budget().note_destroyed(pool_evicted_bytes[i]);
                 untrack_guest_texture(pool_evicted[i]);
-                bridge_->unregister_resource(pool_evicted[i]);
-                bridge_->destroy_or_defer_resource(pool_evicted[i], drop);
             }
-            continue;
+            bridge_->unregister_resources(pool_evicted);
+            for (const uint32_t id : pool_evicted) {
+                bridge_->destroy_or_defer_resource(id, drop);
+            }
         }
-        if (victim_entry.budget_bytes != 0) {
-            texture_budget().note_destroyed(victim_entry.budget_bytes);
-            texture_budget().note_lru_evicted(victim, victim_entry.budget_bytes);
-        }
-        bridge_->destroy_or_defer_resource(victim, drop);
-    }
-    if (drop.size() != 0) {
-        submit(drop);
     }
     small_texture_pool().note_address_miss(evicted_address_keys_.erase(AddressTextureKeyHash{}(key)) != 0);
 
@@ -2253,7 +2417,18 @@ uint32_t Device::ensure_address_texture(uint64_t gpu_va, uint32_t dxgi_format, u
             texture_budget().note_created(chain_bytes);
         }
     }
-    submit(enc);
+    // Not submit(): the sink can block (live pump backpressure), and this runs with
+    // address_textures_mutex_ held, so every thread creating a view at an address stalled behind
+    // it, and each miss was one or two tiny executor batches. The victims' destroys and the new
+    // texture's create / clear go out at the start of the next submission, queued before the
+    // texture is registered with the bridge (by id and by VA): any submission that can reference
+    // it emits them first.
+    {
+        std::lock_guard<std::mutex> queue(next_submission_mutex_);
+        for (const CommandEncoder* e : {&drop, &enc}) {
+            next_submission_.insert(next_submission_.end(), e->data(), e->data() + e->size());
+        }
+    }
 
     bridge::TextureInfo info{};
     info.format = static_cast<pso::DxgiFormat>(dxgi_format);
@@ -2310,6 +2485,7 @@ uint32_t Device::ensure_address_texture(uint64_t gpu_va, uint32_t dxgi_format, u
     }
 
     address_textures_.emplace(key, AddressTextureEntry{id, ++address_texture_tick_, chain_bytes, shape});
+    address_texture_keys_[id] = key;
     texture_budget().register_texture(id, chain_bytes, cur_frame, /*pinned=*/false, /*evictable=*/true);
     return id;
 }
@@ -2331,43 +2507,51 @@ void set_flush_crosscheck_every(uint32_t n) {
     g_crosscheck_every.store(n == 0 ? 1u : n, std::memory_order_relaxed);
 }
 
-void Device::flush_cpu_buffers(CommandEncoder& encoder) {
+void Device::flush_cpu_buffers(CommandEncoder& encoder, std::optional<os::WriteBatch>* submission_batch) {
     os::lock_with_span(flush_mutex_, os::SpanKind::D3dLock);
     std::lock_guard<std::mutex> flush_lock(flush_mutex_, std::adopt_lock);
+    // Odd while a flush runs: bumped before any write mark is taken and again when it ends.
+    flush_epoch_.fetch_add(1, std::memory_order_acq_rel);
+    struct FlushEpochEnd {
+        std::atomic<uint64_t>& epoch;
+        ~FlushEpochEnd() { epoch.fetch_add(1, std::memory_order_acq_rel); }
+    } flush_epoch_end{flush_epoch_};
     // G70 (#691): emit deferred DestroyResource packets from the previous frame once Present has
     // advanced (strictly after that frame's Present and before any draw in the new frame).
-    bridge_->advance_present_frame(stats().presents, encoder);
+    bridge_->advance_present_frame(presents(), encoder);
     // O36: one pass over the translated window's write marks for the buffers and the relocated
     // ranges below. A relocated range in the window whose slots are unmarked has not been written
     // since its bytes were last read (the same protocol as the buffers: marks taken before the
     // read), so it is not read and compared again.
     mark_pass_.begin();
-    std::vector<uint64_t> marked;
     auto unwritten = [&](uint64_t cpu, uint64_t size) {
-        marked.clear();
-        return mark_pass_.take(cpu, static_cast<size_t>(size), &marked) && marked.empty();
+        flush_marked_.clear();
+        return mark_pass_.take(cpu, static_cast<size_t>(size), &flush_marked_) && flush_marked_.empty();
     };
     // Native arena ranges (outside the translated window): the OS write tracking says whether any page was
     // written since this range's previous take. The take re-arms the tracking before the caller hashes,
     // so a write racing with the hash is seen next time. The first take (or one the platform cannot
     // answer) reports "possibly written" and only primes the cursor.
-    std::vector<uint64_t> native_written;
+    // native_proved_written: the last take proved pages of the range were written since the previous one.
+    bool native_proved_written = false;
     auto native_unwritten = [&](os::WriteCursor& cursor, bool& primed, const void* host, uint64_t size) {
-        native_written.clear();
-        const bool ok = os::take_written_pages(host, size, &cursor, &native_written);
-        const bool skip = ok && primed && native_written.empty();
+        flush_native_written_.clear();
+        const bool ok = os::take_written_pages(host, size, &cursor, &flush_native_written_);
+        const bool skip = ok && primed && flush_native_written_.empty();
+        native_proved_written = ok && primed && !flush_native_written_.empty();
         primed = ok;
         return skip;
     };
     // O36: take every dirty window slot once, then visit only the buffers and tracked textures
     // overlapping one (sharing this submission's MarkPass so a shared 64 KiB slot notifies both).
-    std::vector<uint64_t> dirty;
-    const bool scanned = mark_pass_.take_dirty(&dirty);
+    flush_dirty_slots_.clear();
+    const bool scanned = mark_pass_.take_dirty(&flush_dirty_slots_);
     // #1963: native flushes (no translated window) are driven by the OS write tracking. The host
-    // ranges of the indexed buffers and uniform ranges (buffer_page_index_, uniform_page_index_) are
-    // taken once here, with the flush's own cursor; only the entries overlapping a written page are
-    // flushed / compared, plus every entry not primed yet (new, re-keyed, or not covered by a
-    // successful take at its last visit) and every entry of a range whose take could not tell.
+    // ranges of the indexed buffers and relocated ranges (buffer_page_index_, uniform_page_index_,
+    // storage_page_index_, ia_page_index_) are taken once here, with the flush's own cursor; only
+    // the entries overlapping a written page are flushed / compared, plus every entry not primed yet
+    // (new, re-keyed, or not covered by a successful take at its last visit) and every entry of a
+    // range whose take could not tell.
     // Why that is enough: a primed entry was compared after the take of a flush covering it, so every
     // write since lands after that take and is reported by a later one, which flushes the entry.
     // Buffers the tracking does not cover (no take of their own succeeds) are flushed every time.
@@ -2395,45 +2579,94 @@ void Device::flush_cpu_buffers(CommandEncoder& encoder) {
             std::lock_guard<std::mutex> lock(tracked_mutex_);
             buffer_page_index_.clear();
             crosscheck_buffers_.clear();
+            tracked_unprimed_.clear();
             for (Resource* r : tracked_) {
+                if (r->flush_primed && r->flush_visit_seq + 1 < seq) {
+                    // Skipped on the previous indexed flush(es): flush_cursor_ is their take end.
+                    r->advance_write_cursor(flush_cursor_);
+                }
                 r->flush_indexed = false;
                 r->flush_primed = false;
+                tracked_unprimed_.insert(r);
             }
         }
         {
             std::lock_guard<std::mutex> lock(relocation_mutex_);
             uniform_page_index_.clear();
             crosscheck_uniforms_.clear();
+            uniform_unprimed_.clear();
             for (auto& [key, r] : relocations_) {
                 r.primed = false;
                 uniform_unprimed_.insert(&r);
             }
         }
+        {
+            std::lock_guard<std::mutex> lock(storage_relocation_mutex_);
+            storage_page_index_.clear();
+            crosscheck_storage_.clear();
+            storage_unprimed_.clear();
+            for (auto& [key, r] : storage_relocations_) {
+                r.index_primed = false;
+                storage_unprimed_.insert(&r);
+            }
+        }
+        {
+            std::lock_guard<std::mutex> lock(ia_relocation_mutex_);
+            ia_page_index_.clear();
+            crosscheck_ia_.clear();
+            ia_unprimed_.clear();
+            for (auto& [key, r] : ia_relocations_) {
+                r.index_primed = false;
+                ia_unprimed_.insert(&r);
+            }
+        }
         page_index_live_ = indexed;
     }
-    // The ranges taken are the indexed buffers' and relocated uniform ranges' (merged, page-aligned).
-    std::vector<HostPageIndex::Range> take_ranges;
-    std::vector<HostPageIndex::Range> taken_ok;     // the ones whose take succeeded
-    std::vector<HostPageIndex::Range> taken_failed;
-    std::vector<uintptr_t> dirty_pages;  // host page addresses reported written (sorted, unique)
+    // The ranges taken are the indexed buffers' and relocated ranges' (merged, page-aligned).
+    flush_take_ranges_.clear();
+    flush_taken_ok_.clear();
+    flush_taken_failed_.clear();
+    flush_dirty_pages_.clear();
     if (indexed) {
         std::lock_guard<std::mutex> lock(tracked_mutex_);
         const auto& h = buffer_page_index_.hulls();
-        take_ranges.assign(h.begin(), h.end());
+        flush_take_ranges_.assign(h.begin(), h.end());
     }
     if (indexed) {
         // The relocated uniform ranges are taken too (also where no buffer covers them), so only the
         // ones overlapping a written page are compared.
         std::lock_guard<std::mutex> lock(relocation_mutex_);
         const auto& h = uniform_page_index_.hulls();
-        take_ranges.insert(take_ranges.end(), h.begin(), h.end());
-        merge_ranges(&take_ranges);
+        flush_take_ranges_.insert(flush_take_ranges_.end(), h.begin(), h.end());
+    }
+    if (indexed) {
+        // And the relocated storage ranges, so only the ones overlapping a written page are hashed.
+        std::lock_guard<std::mutex> lock(storage_relocation_mutex_);
+        const auto& h = storage_page_index_.hulls();
+        flush_take_ranges_.insert(flush_take_ranges_.end(), h.begin(), h.end());
+    }
+    if (indexed) {
+        // And the relocated IA (vertex / index) ranges.
+        std::lock_guard<std::mutex> lock(ia_relocation_mutex_);
+        const auto& h = ia_page_index_.hulls();
+        flush_take_ranges_.insert(flush_take_ranges_.end(), h.begin(), h.end());
+        merge_ranges(&flush_take_ranges_);
     }
     const auto buffers_t0 = std::chrono::steady_clock::now();
     // The OS write bits of the buffers and of the relocated storage / index ranges, collected in one pass
     // that outlives the loops below (each take inside the ranges then skips its own GetWriteWatch).
-    std::vector<std::pair<uintptr_t, uintptr_t>> host_ranges;
-    std::optional<os::WriteBatch> write_batch;
+    flush_host_ranges_.clear();
+    std::optional<os::WriteBatch> local_batch;
+    std::optional<os::WriteBatch>& write_batch = submission_batch != nullptr ? *submission_batch : local_batch;
+    // #663: the watched ranges of the tracked textures are collected with the buffers when the batch
+    // outlives the flush: the append phase's bound-texture takes then read the stamps (one
+    // GetWriteWatch per merged range and submission instead of one per bound texture).
+    flush_texture_hulls_.clear();
+    if (indexed && submission_batch != nullptr) {
+        std::lock_guard<std::mutex> lock(tracked_textures_mutex_);
+        const auto& h = texture_watch_index_.hulls();
+        flush_texture_hulls_.assign(h.begin(), h.end());
+    }
     {
         std::lock_guard<std::mutex> lock(tracked_mutex_);
         // Verification mode compares unmarked pages too, so it visits everything.
@@ -2441,59 +2674,114 @@ void Device::flush_cpu_buffers(CommandEncoder& encoder) {
             slot_index_.clear();
             // Native: every tracked buffer takes its written pages below. Collect the OS write bits
             // of all of them in one pass first, so each buffer does not pay a GetWriteWatch call.
-            // (Indexed buffers lie inside take_ranges.)
-            host_ranges.reserve(take_ranges.size() + (indexed ? 64u : tracked_.size()));
-            host_ranges.insert(host_ranges.end(), take_ranges.begin(), take_ranges.end());
-            for (Resource* r : tracked_) {
-                if (r->cpu_address() == 0 || r->shadow_bytes() == 0 || (indexed && r->flush_indexed)) {
-                    continue;
+            // (Indexed entries lie inside flush_take_ranges_.)
+            flush_host_ranges_.reserve(flush_take_ranges_.size() + (indexed ? tracked_unprimed_.size() + 64u : tracked_.size()));
+            flush_host_ranges_.insert(flush_host_ranges_.end(), flush_take_ranges_.begin(), flush_take_ranges_.end());
+            flush_host_ranges_.insert(flush_host_ranges_.end(), flush_texture_hulls_.begin(), flush_texture_hulls_.end());
+            const auto add_buffer_range = [&](const Resource* r) {
+                if (r->cpu_address() == 0 || r->shadow_bytes() == 0) {
+                    return;
                 }
                 if (const auto* live = static_cast<const uint8_t*>(
                         com::guest_to_host(r->cpu_address(), static_cast<size_t>(r->shadow_bytes())))) {
-                    host_ranges.emplace_back(reinterpret_cast<uintptr_t>(live),
-                                             reinterpret_cast<uintptr_t>(live) + static_cast<uintptr_t>(r->shadow_bytes()));
+                    flush_host_ranges_.emplace_back(reinterpret_cast<uintptr_t>(live),
+                                                    reinterpret_cast<uintptr_t>(live) + static_cast<uintptr_t>(r->shadow_bytes()));
+                }
+            };
+            if (indexed) {
+                // Every non-indexed buffer has flush_primed == false and is in tracked_unprimed_.
+                for (const Resource* r : tracked_unprimed_) {
+                    if (!r->flush_indexed) {
+                        add_buffer_range(r);
+                    }
+                }
+            } else {
+                for (const Resource* r : tracked_) {
+                    add_buffer_range(r);
                 }
             }
             const auto add_range = [&](uint64_t cpu, uint64_t size) {
                 if (const auto* live = static_cast<const uint8_t*>(com::guest_to_host(cpu, static_cast<size_t>(size)))) {
-                    host_ranges.emplace_back(reinterpret_cast<uintptr_t>(live), reinterpret_cast<uintptr_t>(live) + static_cast<uintptr_t>(size));
+                    flush_host_ranges_.emplace_back(reinterpret_cast<uintptr_t>(live),
+                                                    reinterpret_cast<uintptr_t>(live) + static_cast<uintptr_t>(size));
                 }
             };
             {
                 std::lock_guard<std::mutex> rlock(storage_relocation_mutex_);
-                for (const auto& [key, r] : storage_relocations_) {
-                    add_range(cpu_address_for_gpu(r.va), r.size);
+                if (indexed) {
+                    // Every entry outside storage_page_index_ has index_primed == false (in storage_unprimed_).
+                    for (const RelocatedStorage* r : storage_unprimed_) {
+                        if (!storage_page_index_.contains(r)) {
+                            add_range(cpu_address_for_gpu(r->va), r->size);
+                        }
+                    }
+                } else {
+                    for (const auto& [key, r] : storage_relocations_) {
+                        add_range(cpu_address_for_gpu(r.va), r.size);
+                    }
                 }
             }
             {
                 std::lock_guard<std::mutex> rlock(ia_relocation_mutex_);
-                for (const auto& [key, r] : ia_relocations_) {
-                    add_range(cpu_address_for_gpu(key.first), key.second);
+                if (indexed) {
+                    // Every entry outside ia_page_index_ has index_primed == false (in ia_unprimed_).
+                    for (const RelocatedIa* r : ia_unprimed_) {
+                        if (!ia_page_index_.contains(r)) {
+                            add_range(cpu_address_for_gpu(r->va), r->size);
+                        }
+                    }
+                } else {
+                    for (const auto& [key, r] : ia_relocations_) {
+                        add_range(cpu_address_for_gpu(r.va), r.size);
+                    }
                 }
             }
-            write_batch.emplace(&host_ranges);
+            {
+                uint64_t calls0 = 0, bytes0 = 0, calls1 = 0, bytes1 = 0;
+                os::thread_write_watch_stats(&calls0, &bytes0);
+                const auto collect_t0 = std::chrono::steady_clock::now();
+                write_batch.emplace(&flush_host_ranges_);
+                count_work(Work::FlushPrecollectNs,
+                           static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                                     std::chrono::steady_clock::now() - collect_t0)
+                                                     .count()));
+                os::thread_write_watch_stats(&calls1, &bytes1);
+                count_work(Work::FlushPrecollectCalls, calls1 - calls0);
+                count_work(Work::FlushPrecollectBytes, bytes1 - bytes0);
+            }
             if (indexed) {
                 // One take over all ranges from the flush cursor (os::take_written_pages_ranges).
-                std::vector<uint8_t> ok;
-                os::take_written_pages_ranges(take_ranges, &flush_cursor_, &dirty_pages, &ok);
-                const os::WriteCursor to = flush_cursor_;
-                for (size_t i = 0; i < take_ranges.size(); ++i) {
-                    (ok[i] != 0 ? taken_ok : taken_failed).push_back(take_ranges[i]);
+                // Save `from` (the previous flush's take end) so any primed buffer skipped on prior
+                // flushes can lazily advance its own write cursor to `from` when it is next visited.
+                const os::WriteCursor from = flush_cursor_;
+                flush_take_ok_flags_.clear();
+                os::take_written_pages_ranges(flush_take_ranges_, &flush_cursor_, &flush_dirty_pages_,
+                                              &flush_take_ok_flags_);
+                for (size_t i = 0; i < flush_take_ranges_.size(); ++i) {
+                    (flush_take_ok_flags_[i] != 0 ? flush_taken_ok_ : flush_taken_failed_)
+                        .push_back(flush_take_ranges_[i]);
                 }
-                std::sort(dirty_pages.begin(), dirty_pages.end());
-                dirty_pages.erase(std::unique(dirty_pages.begin(), dirty_pages.end()), dirty_pages.end());
-                count_work(Work::FlushIndexTakes, take_ranges.size());
-                count_work(Work::FlushIndexTakeFailures, taken_failed.size());
-                count_work(Work::FlushIndexDirtyPages, dirty_pages.size());
+                std::sort(flush_dirty_pages_.begin(), flush_dirty_pages_.end());
+                flush_dirty_pages_.erase(std::unique(flush_dirty_pages_.begin(), flush_dirty_pages_.end()),
+                                         flush_dirty_pages_.end());
+                count_work(Work::FlushIndexTakes, flush_take_ranges_.size());
+                count_work(Work::FlushIndexTakeFailures, flush_taken_failed_.size());
+                count_work(Work::FlushIndexDirtyPages, flush_dirty_pages_.size());
 
-                // The buffers the takes name (primed ones; the others are flushed below anyway).
-                std::vector<const void*> visit;
-                buffer_page_index_.collect_pages(dirty_pages, os::kWrittenPageSize, &visit);
-                for (const auto& h : taken_failed) {
-                    buffer_page_index_.collect_range(h.first, h.second, &visit);
+                // The buffers the takes name (primed ones; the unprimed ones are visited below too).
+                flush_visit_keys_.clear();
+                buffer_page_index_.collect_pages(flush_dirty_pages_, os::kWrittenPageSize, &flush_visit_keys_);
+                for (const auto& h : flush_taken_failed_) {
+                    buffer_page_index_.collect_range(h.first, h.second, &flush_visit_keys_);
                 }
-                for (const void* key : visit) {
-                    const_cast<Resource*>(static_cast<const Resource*>(key))->flush_visit_seq = seq;
+                for (const void* key : flush_visit_keys_) {
+                    Resource* r = const_cast<Resource*>(static_cast<const Resource*>(key));
+                    if (r->flush_primed && r->flush_visit_seq != seq && r->flush_visit_seq + 1 < seq) {
+                        // Skipped on the previous indexed flush(es): no page of it was written before
+                        // `from`, so its own take in flush_shadow may start at `from`.
+                        r->advance_write_cursor(from);
+                    }
+                    r->flush_visit_seq = seq;
                 }
                 // --flush-crosscheck: an entry skipped last time although it changed must be named now.
                 for (const void* key : crosscheck_buffers_) {
@@ -2509,19 +2797,22 @@ void Device::flush_cpu_buffers(CommandEncoder& encoder) {
                 }
                 crosscheck_buffers_.clear();
                 uint64_t visited = 0, skipped = 0, untracked = 0;
-                for (Resource* r : tracked_) {
+                auto visit_buffer = [&](Resource* r) {
                     if (r->cpu_address() == 0 || r->shadow_bytes() == 0) {
-                        continue;
+                        return;
                     }
                     const bool skip = r->flush_primed && r->flush_visit_seq != seq;
                     if (skip && !crosscheck) {
-                        // No page of it written since `from`: its own next take may start at `to`.
-                        r->advance_write_cursor(to);
                         ++skipped;
-                        continue;
+                        return;
+                    }
+                    if (r->flush_primed && r->flush_visit_seq != seq && r->flush_visit_seq + 1 < seq) {
+                        // Skipped on the previous indexed flush(es) and visited now only for crosscheck.
+                        r->advance_write_cursor(from);
                     }
                     r->set_slot_indexed(false);
                     const uint64_t uploaded = r->flush_shadow(encoder, &mark_pass_);
+                    r->flush_visit_seq = seq;
                     ++visited;
                     if (skip) {
                         ++skipped;
@@ -2533,12 +2824,43 @@ void Device::flush_cpu_buffers(CommandEncoder& encoder) {
                     if (r->write_tracked_host_range(&lo, &hi)) {
                         buffer_page_index_.add(r, lo, hi);
                         r->flush_indexed = true;
-                        r->flush_primed = ranges_cover(taken_ok, lo, hi);
+                        r->flush_primed = ranges_cover(flush_taken_ok_, lo, hi);
                     } else {
                         buffer_page_index_.remove(r);
                         r->flush_indexed = false;
                         r->flush_primed = false;
                         ++untracked;
+                    }
+                    if (r->flush_primed) {
+                        tracked_unprimed_.erase(r);
+                    } else {
+                        tracked_unprimed_.insert(r);
+                    }
+                };
+                if (!crosscheck) {
+                    // Only the buffers a take reported (flush_visit_seq == seq) and the unprimed ones
+                    // need visiting: O(dirty + unprimed) instead of O(tracked_).
+                    flush_buffer_candidates_.clear();
+                    flush_buffer_candidates_.reserve(flush_visit_keys_.size() + tracked_unprimed_.size());
+                    for (const void* key : flush_visit_keys_) {
+                        flush_buffer_candidates_.push_back(const_cast<Resource*>(static_cast<const Resource*>(key)));
+                    }
+                    flush_buffer_candidates_.insert(flush_buffer_candidates_.end(), tracked_unprimed_.begin(),
+                                                    tracked_unprimed_.end());
+                    std::sort(flush_buffer_candidates_.begin(), flush_buffer_candidates_.end(),
+                              [](const Resource* a, const Resource* b) {
+                                  return a->id() != b->id() ? a->id() < b->id() : a < b;
+                              });
+                    flush_buffer_candidates_.erase(
+                        std::unique(flush_buffer_candidates_.begin(), flush_buffer_candidates_.end()),
+                        flush_buffer_candidates_.end());
+                    for (Resource* r : flush_buffer_candidates_) {
+                        visit_buffer(r);
+                    }
+                    skipped += static_cast<uint64_t>(tracked_.size() - flush_buffer_candidates_.size());
+                } else {
+                    for (Resource* r : tracked_) {
+                        visit_buffer(r);
                     }
                 }
                 count_work(Work::FlushBuffersVisited, visited);
@@ -2551,8 +2873,8 @@ void Device::flush_cpu_buffers(CommandEncoder& encoder) {
                 }
             }
         } else {
-            std::vector<const void*> visit;
-            slot_index_.collect(dirty, &visit);
+            flush_visit_keys_.clear();
+            slot_index_.collect(flush_dirty_slots_, &flush_visit_keys_);
             for (Resource* r : tracked_) {
                 if (r->slot_indexed()) {
                     continue;
@@ -2563,7 +2885,7 @@ void Device::flush_cpu_buffers(CommandEncoder& encoder) {
                     r->set_slot_indexed(true);
                 }
             }
-            for (const void* p : visit) {
+            for (const void* p : flush_visit_keys_) {
                 Resource* r = const_cast<Resource*>(static_cast<const Resource*>(p));
                 r->flush_shadow(encoder, &mark_pass_);
                 if (!r->window_marks_in_use()) {
@@ -2592,10 +2914,10 @@ void Device::flush_cpu_buffers(CommandEncoder& encoder) {
                     tex.window_dirty = true;
                 }
             }
-        } else if (!dirty.empty() && texture_slot_index_.size() != 0) {
-            std::vector<const void*> dirty_textures;
-            texture_slot_index_.collect(dirty, &dirty_textures);
-            for (const void* key : dirty_textures) {
+        } else if (!flush_dirty_slots_.empty() && texture_slot_index_.size() != 0) {
+            flush_visit_keys_.clear();
+            texture_slot_index_.collect(flush_dirty_slots_, &flush_visit_keys_);
+            for (const void* key : flush_visit_keys_) {
                 const uint32_t tex_id = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(key));
                 if (auto it = tracked_textures_.find(tex_id); it != tracked_textures_.end()) {
                     it->second.window_dirty = true;
@@ -2607,14 +2929,13 @@ void Device::flush_cpu_buffers(CommandEncoder& encoder) {
     const auto uniforms_t0 = std::chrono::steady_clock::now();
     {
         std::lock_guard<std::mutex> lock(relocation_mutex_);
-        std::vector<uint8_t> bytes;
-        std::vector<const void*> uniform_visit;
+        flush_visit_keys_.clear();
         if (indexed) {
-            uniform_page_index_.collect_pages(dirty_pages, os::kWrittenPageSize, &uniform_visit);
-            for (const auto& h : taken_failed) {
-                uniform_page_index_.collect_range(h.first, h.second, &uniform_visit);
+            uniform_page_index_.collect_pages(flush_dirty_pages_, os::kWrittenPageSize, &flush_visit_keys_);
+            for (const auto& h : flush_taken_failed_) {
+                uniform_page_index_.collect_range(h.first, h.second, &flush_visit_keys_);
             }
-            for (const void* key : uniform_visit) {
+            for (const void* key : flush_visit_keys_) {
                 const_cast<RelocatedUniform*>(static_cast<const RelocatedUniform*>(key))->visit_seq = seq;
             }
             for (const void* key : crosscheck_uniforms_) {
@@ -2634,7 +2955,7 @@ void Device::flush_cpu_buffers(CommandEncoder& encoder) {
             // (Covered again this time: the buffer around it may have left the index since.)
             uintptr_t u_lo = 0, u_hi = 0;
             const bool skip = indexed && r.primed && r.visit_seq != seq && uniform_page_index_.range_of(&r, &u_lo, &u_hi) &&
-                              ranges_cover(taken_ok, u_lo, u_hi);
+                              ranges_cover(flush_taken_ok_, u_lo, u_hi);
             if (skip && !crosscheck) {
                 ++skipped;
                 return;
@@ -2667,20 +2988,21 @@ void Device::flush_cpu_buffers(CommandEncoder& encoder) {
                     if (r.shadow.size() == r.size && std::memcmp(view.data(), r.shadow.data(), r.shadow.size()) == 0) {
                         unchanged = true;
                     } else {
-                        bytes.resize(static_cast<size_t>(r.size));  // only the view's bytes: the home past them stays zero
-                        std::memcpy(bytes.data(), view.data(), bytes.size());
+                        flush_bytes_scratch_.resize(static_cast<size_t>(r.size));  // only the view's bytes: the home past them stays zero
+                        std::memcpy(flush_bytes_scratch_.data(), view.data(), flush_bytes_scratch_.size());
                         have_bytes = true;
                     }
                 }
             }
             if (!unchanged && !have_bytes) {
-                bytes.resize(static_cast<size_t>(r.size));
-                have_bytes = com::read_guest(cpu, bytes.data(), bytes.size());
+                flush_bytes_scratch_.resize(static_cast<size_t>(r.size));
+                have_bytes = com::read_guest(cpu, flush_bytes_scratch_.data(), flush_bytes_scratch_.size());
             }
             bool changed = false;
-            if (!unchanged && have_bytes && bytes != r.shadow) {
-                encoder.write_buffer(r.buffer_id, static_cast<uint32_t>(r.offset), bytes.data(), static_cast<uint32_t>(r.size));
-                r.shadow = bytes;
+            if (!unchanged && have_bytes && flush_bytes_scratch_ != r.shadow) {
+                encoder.write_buffer(r.buffer_id, static_cast<uint32_t>(r.offset), flush_bytes_scratch_.data(),
+                                     static_cast<uint32_t>(r.size));
+                r.shadow.assign(flush_bytes_scratch_.begin(), flush_bytes_scratch_.end());
                 note_upload(r.size);
                 changed = true;
             }
@@ -2695,7 +3017,7 @@ void Device::flush_cpu_buffers(CommandEncoder& encoder) {
             if (host != 0 && !r.shadow.empty()) {
                 const uintptr_t hi = host + static_cast<uintptr_t>(r.size);
                 uniform_page_index_.add(&r, host, hi);
-                r.primed = ranges_cover(taken_ok, host, hi);
+                r.primed = ranges_cover(flush_taken_ok_, host, hi);
             } else {
                 uniform_page_index_.remove(&r);
                 r.primed = false;
@@ -2712,22 +3034,25 @@ void Device::flush_cpu_buffers(CommandEncoder& encoder) {
             // succeeded (and named none of its pages) or failed (collect_range above visited it).
             // Visiting just those makes this loop O(reported) instead of O(relocations_); the
             // --flush-crosscheck flushes walk every entry and count a needed one that is neither.
-            std::vector<RelocatedUniform*> candidates;
-            candidates.reserve(uniform_visit.size() + uniform_unprimed_.size());
-            for (const void* key : uniform_visit) {
-                candidates.push_back(const_cast<RelocatedUniform*>(static_cast<const RelocatedUniform*>(key)));
+            flush_uniform_candidates_.clear();
+            flush_uniform_candidates_.reserve(flush_visit_keys_.size() + uniform_unprimed_.size());
+            for (const void* key : flush_visit_keys_) {
+                flush_uniform_candidates_.push_back(const_cast<RelocatedUniform*>(static_cast<const RelocatedUniform*>(key)));
             }
-            candidates.insert(candidates.end(), uniform_unprimed_.begin(), uniform_unprimed_.end());
+            flush_uniform_candidates_.insert(flush_uniform_candidates_.end(), uniform_unprimed_.begin(), uniform_unprimed_.end());
             // Deterministic order (guest VA, then size); each entry has its own home, so the uploads'
             // order does not matter for the result.
-            std::sort(candidates.begin(), candidates.end(), [](const RelocatedUniform* a, const RelocatedUniform* b) {
-                return a->va != b->va ? a->va < b->va : (a->size != b->size ? a->size < b->size : a < b);
-            });
-            candidates.erase(std::unique(candidates.begin(), candidates.end()), candidates.end());
-            for (RelocatedUniform* r : candidates) {
+            std::sort(flush_uniform_candidates_.begin(), flush_uniform_candidates_.end(),
+                      [](const RelocatedUniform* a, const RelocatedUniform* b) {
+                          return a->va != b->va ? a->va < b->va : (a->size != b->size ? a->size < b->size : a < b);
+                      });
+            flush_uniform_candidates_.erase(
+                std::unique(flush_uniform_candidates_.begin(), flush_uniform_candidates_.end()),
+                flush_uniform_candidates_.end());
+            for (RelocatedUniform* r : flush_uniform_candidates_) {
                 visit_uniform(*r);
             }
-            skipped += static_cast<uint64_t>(relocations_.size() - candidates.size());
+            skipped += static_cast<uint64_t>(relocations_.size() - flush_uniform_candidates_.size());
         } else {
             for (auto& [key, r] : relocations_) {
                 visit_uniform(r);
@@ -2745,16 +3070,404 @@ void Device::flush_cpu_buffers(CommandEncoder& encoder) {
     }
     // Relocated storage buffers (G51): refresh any relocated range whose guest bytes changed.
     {
-        std::lock_guard<std::mutex> lock(storage_relocation_mutex_);
-        std::vector<uint8_t> bytes;
-        for (auto& [key, r] : storage_relocations_) {
+        std::unique_lock<std::mutex> lock(storage_relocation_mutex_);
+        flush_visit_keys_.clear();
+        flush_storage_job_count_ = 0;
+        // Indexed flushes hash the ranges that may have changed without the lock (StorageHashJob).
+        const bool defer_hashes = indexed && !crosscheck;
+        if (indexed) {
+            // As the uniform ranges above: the entries a take reported (or whose take failed) are
+            // visited; a primed entry no take named is unchanged since its last comparison.
+            storage_page_index_.collect_pages(flush_dirty_pages_, os::kWrittenPageSize, &flush_visit_keys_);
+            for (const auto& h : flush_taken_failed_) {
+                storage_page_index_.collect_range(h.first, h.second, &flush_visit_keys_);
+            }
+            for (const void* key : flush_visit_keys_) {
+                const_cast<RelocatedStorage*>(static_cast<const RelocatedStorage*>(key))->visit_seq = seq;
+            }
+            for (const void* key : crosscheck_storage_) {
+                const RelocatedStorage* r = static_cast<const RelocatedStorage*>(key);
+                if (r->visit_seq == seq || !r->index_primed) {
+                    count_work(Work::FlushCrosscheckLate);
+                } else {
+                    count_work(Work::FlushCrosscheckMisses);
+                    std::fprintf(stderr, "[flush-crosscheck] storage range 0x%llx (%llu bytes) changed unreported\n",
+                                 static_cast<unsigned long long>(r->va), static_cast<unsigned long long>(r->size));
+                }
+            }
+            crosscheck_storage_.clear();
+        }
+        uint64_t storage_compared = 0, storage_skipped = 0;
+        // Indexed flushes: (re-)index the range at the host address it was looked at (primed when this
+        // flush's take covered it), or drop it from the index when it is not mapped in one piece.
+        const auto reindex_storage = [&](RelocatedStorage& r, uintptr_t seen_host, bool index_skip, bool uploaded) {
+            if (!indexed) {
+                return;
+            }
+            if (index_skip && uploaded) {
+                crosscheck_storage_.insert(&r);
+            }
+            if (seen_host != 0) {
+                const uintptr_t hi = seen_host + static_cast<uintptr_t>(r.size);
+                storage_page_index_.add(&r, seen_host, hi);
+                r.index_primed = r.ever_uploaded && ranges_cover(flush_taken_ok_, seen_host, hi);
+            } else {
+                storage_page_index_.remove(&r);
+                r.index_primed = false;
+            }
+            if (r.index_primed) {
+                storage_unprimed_.erase(&r);
+            } else {
+                storage_unprimed_.insert(&r);
+            }
+        };
+        auto visit_storage = [&](RelocatedStorage& r) {
+            bool index_skip = false;
+            if (indexed && r.index_primed && r.ever_uploaded && r.visit_seq != seq) {
+                uintptr_t lo = 0, hi = 0;
+                index_skip = storage_page_index_.range_of(&r, &lo, &hi) && ranges_cover(flush_taken_ok_, lo, hi);
+            }
+            if (indexed) {
+                ++(index_skip ? storage_skipped : storage_compared);
+            }
+            if (index_skip && !crosscheck) {
+                return;
+            }
+            uintptr_t seen_host = 0;
+            bool uploaded = false;
+            const auto reindex = [&]() { reindex_storage(r, seen_host, index_skip, uploaded); };
             const uint64_t write_len = align_up(r.size, 4u);
             const uint64_t cpu = cpu_address_for_gpu(r.va);
-            if (unwritten(cpu, r.size) && r.ever_uploaded) {
-                continue;
+            const bool marks_vouch = r.ever_uploaded && !r.hash_next_flush;  // hashed below otherwise
+            r.hash_next_flush = false;
+            if (unwritten(cpu, r.size) && marks_vouch) {
+                reindex();
+                return;
             }
             // R40: hash the live bytes in place where they are mapped in one piece and copy them
             // only when they changed (most ranges are unchanged at most submissions).
+            uint64_t hash = 0;
+            bool mapped = false;
+            bool unchanged = false;
+            bool defer = false;
+            native_proved_written = false;
+            {
+                const com::GuestRangeView view(cpu, static_cast<size_t>(r.size));  // holds the arena lock
+                if (view.data() != nullptr) {
+                    mapped = true;
+                    seen_host = reinterpret_cast<uintptr_t>(view.data());
+                    if (native_unwritten(r.write_cursor, r.write_primed, view.data(), r.size) && marks_vouch) {
+                        unchanged = true;  // no page written since the last hash: same bytes
+                    } else if (defer_hashes) {
+                        defer = true;
+                    } else {
+                        hash = content_hash(view.data(), static_cast<size_t>(r.size));
+                        if (r.ever_uploaded && hash == r.last_hash) {
+                            unchanged = true;
+                        } else {
+                            flush_bytes_scratch_.assign(view.data(), view.data() + r.size);
+                        }
+                    }
+                }
+            }
+            if (unchanged) {
+                reindex();
+                return;
+            }
+            if (defer || (!mapped && defer_hashes)) {
+                if (flush_storage_job_count_ == flush_storage_jobs_.size()) {
+                    flush_storage_jobs_.emplace_back();
+                }
+                StorageHashJob& job = flush_storage_jobs_[flush_storage_job_count_++];
+                job.entry = &r;
+                job.va = r.va;
+                job.size = r.size;
+                job.dedicated = r.dedicated;
+                job.created_epoch = r.created_epoch;
+                job.cpu = cpu;
+                job.taken_host = seen_host;
+                job.ever_uploaded = r.ever_uploaded;
+                job.last_hash = r.last_hash;
+                // Pages of the range were written since its last upload (proved by the tracking): counted
+                // as hashed-identical / changed, to tell whether skipping the hash there would pay.
+                job.tracked_written = native_proved_written && marks_vouch && r.ever_uploaded;
+                job.buffer_id = r.buffer_id;
+                job.offset = r.offset;
+                job.packets_begin = job.packets_end = 0;
+                job.upload = false;
+                return;
+            }
+            if (!mapped) {
+                if (!guest_byte_readable(cpu)) {
+                    reindex();
+                    return;
+                }
+                flush_bytes_scratch_.resize(static_cast<size_t>(r.size));
+                if (!read_guest_best_effort(cpu, flush_bytes_scratch_.data(), flush_bytes_scratch_.size())) {
+                    reindex();
+                    return;
+                }
+                hash = content_hash(flush_bytes_scratch_.data(), flush_bytes_scratch_.size());
+                if (r.ever_uploaded && hash == r.last_hash) {
+                    reindex();
+                    return;
+                }
+            }
+            flush_bytes_scratch_.resize(static_cast<size_t>(write_len), 0);
+            for (uint64_t off = 0; off < write_len; off += kMaxWriteChunk) {
+                const uint64_t n = std::min<uint64_t>(kMaxWriteChunk, write_len - off);
+                encoder.write_buffer(r.buffer_id, static_cast<uint32_t>(r.offset + off),
+                                     flush_bytes_scratch_.data() + off, static_cast<uint32_t>(n));
+            }
+            count_work(Work::BufferUploads);
+            note_upload(write_len);
+            r.last_hash = hash;
+            r.ever_uploaded = true;
+            uploaded = true;
+            reindex();
+        };
+        if (indexed && !crosscheck) {
+            // Only the entries a take reported (visit_seq == seq) and the unprimed ones can need a
+            // comparison (as the uniform ranges): O(reported) instead of O(storage_relocations_).
+            flush_storage_candidates_.clear();
+            flush_storage_candidates_.reserve(flush_visit_keys_.size() + storage_unprimed_.size());
+            for (const void* key : flush_visit_keys_) {
+                flush_storage_candidates_.push_back(const_cast<RelocatedStorage*>(static_cast<const RelocatedStorage*>(key)));
+            }
+            flush_storage_candidates_.insert(flush_storage_candidates_.end(), storage_unprimed_.begin(), storage_unprimed_.end());
+            // Deterministic order (guest VA, then size); each entry has its own home.
+            std::sort(flush_storage_candidates_.begin(), flush_storage_candidates_.end(),
+                      [](const RelocatedStorage* a, const RelocatedStorage* b) {
+                          return a->va != b->va ? a->va < b->va : (a->size != b->size ? a->size < b->size : a < b);
+                      });
+            flush_storage_candidates_.erase(
+                std::unique(flush_storage_candidates_.begin(), flush_storage_candidates_.end()),
+                flush_storage_candidates_.end());
+            for (RelocatedStorage* r : flush_storage_candidates_) {
+                visit_storage(*r);
+            }
+            storage_skipped += static_cast<uint64_t>(storage_relocations_.size() - flush_storage_candidates_.size());
+            if (flush_storage_job_count_ != 0) {
+                // The hashes (and copies of changed ranges) run without the lock, so recording threads
+                // binding storage ranges and relocation misses are not held behind them. The write marks
+                // and cursors were taken above, before the bytes are read, as on the locked path: a write
+                // racing the hash is reported to the next flush.
+                lock.unlock();
+                // A changed range is encoded straight from the bytes it was hashed from (one copy, while
+                // they are still in cache) to the home taken under the lock; the packets of an entry found
+                // stale when applying are patched to Nops below.
+                const auto encode_job = [&](StorageHashJob& job, const uint8_t* src) {
+                    const uint64_t write_len = align_up(job.size, 4u);
+                    job.packets_begin = encoder.size();
+                    for (uint64_t off = 0; off < write_len; off += kMaxWriteChunk) {
+                        const uint64_t n = std::min<uint64_t>(kMaxWriteChunk, write_len - off);
+                        const uint8_t* chunk = src + off;
+                        if (off + n > job.size) {  // the last chunk, padded to 4 with zeros
+                            flush_bytes_scratch_.assign(static_cast<size_t>(n), 0);
+                            std::memcpy(flush_bytes_scratch_.data(), src + off, static_cast<size_t>(job.size - off));
+                            chunk = flush_bytes_scratch_.data();
+                        }
+                        encoder.write_buffer(job.buffer_id, static_cast<uint32_t>(job.offset + off), chunk,
+                                             static_cast<uint32_t>(n));
+                    }
+                    job.packets_end = encoder.size();
+                };
+                const auto hash_job = [&](StorageHashJob& job, const uint8_t* host) {
+                    job.host = reinterpret_cast<uintptr_t>(host);
+                    job.read_ok = true;
+                    job.hash = content_hash(host, static_cast<size_t>(job.size));
+                    job.changed = !job.ever_uploaded || job.hash != job.last_hash;
+                    if (job.changed) {
+                        encode_job(job, host);
+                    }
+                };
+                // The jobs are in guest VA order: neighbouring ranges share one view (one arena lock round
+                // trip) when their span is mapped in one piece, bounded so the arena lock is not held long.
+                constexpr uint64_t kRunGap = uint64_t{64} << 10;
+                constexpr uint64_t kRunMax = uint64_t{4} << 20;
+                for (size_t i = 0; i < flush_storage_job_count_;) {
+                    const uint64_t lo = flush_storage_jobs_[i].cpu;
+                    uint64_t hi = lo + flush_storage_jobs_[i].size;
+                    size_t end = i + 1;
+                    while (end < flush_storage_job_count_) {
+                        const StorageHashJob& next = flush_storage_jobs_[end];
+                        if (next.cpu < lo || next.cpu > hi + kRunGap) {
+                            break;
+                        }
+                        const uint64_t next_hi = std::max(hi, next.cpu + next.size);
+                        if (next_hi - lo > kRunMax) {
+                            break;
+                        }
+                        hi = next_hi;
+                        ++end;
+                    }
+                    for (size_t k = i; k < end; ++k) {
+                        StorageHashJob& job = flush_storage_jobs_[k];
+                        job.host = 0;
+                        job.read_ok = false;
+                        job.changed = false;
+                    }
+                    bool done = false;
+                    if (end - i > 1 && lo != 0) {
+                        const com::GuestRangeView view(lo, static_cast<size_t>(hi - lo));
+                        if (view.data() != nullptr) {
+                            for (size_t k = i; k < end; ++k) {
+                                StorageHashJob& job = flush_storage_jobs_[k];
+                                hash_job(job, view.data() + (job.cpu - lo));
+                            }
+                            done = true;
+                        }
+                    }
+                    for (size_t k = i; k < end && !done; ++k) {
+                        StorageHashJob& job = flush_storage_jobs_[k];
+                        {
+                            const com::GuestRangeView view(job.cpu, static_cast<size_t>(job.size));
+                            if (view.data() != nullptr) {
+                                hash_job(job, view.data());
+                            }
+                        }
+                        if (job.host == 0 && guest_byte_readable(job.cpu)) {
+                            job.bytes.resize(static_cast<size_t>(job.size));
+                            job.read_ok = read_guest_best_effort(job.cpu, job.bytes.data(), job.bytes.size());
+                            if (job.read_ok) {
+                                job.hash = content_hash(job.bytes.data(), job.bytes.size());
+                                job.changed = !job.ever_uploaded || job.hash != job.last_hash;
+                                if (job.changed) {
+                                    encode_job(job, job.bytes.data());
+                                }
+                            }
+                        }
+                    }
+                    i = end;
+                }
+                lock.lock();
+                for (size_t i = 0; i < flush_storage_job_count_; ++i) {
+                    StorageHashJob& job = flush_storage_jobs_[i];
+                    // Evicted (or evicted and placed again) meanwhile: the new entry is unprimed.
+                    const auto it = storage_relocations_.find(RelocatedStorageKey{job.va, job.size, job.dedicated});
+                    if (it == storage_relocations_.end() || &it->second != job.entry ||
+                        it->second.created_epoch != job.created_epoch) {
+                        // Its home may belong to another range by now: drop the packets encoded for it.
+                        for (size_t at = job.packets_begin; at < job.packets_end;) {
+                            GpuPacketHeader header{};
+                            std::memcpy(&header, encoder.data() + at, sizeof(header));
+                            header.opcode = static_cast<uint16_t>(GpuOpcode::Nop);
+                            encoder.patch(at, &header, sizeof(header));
+                            at += sizeof(header) + header.payload_bytes;
+                        }
+                        continue;
+                    }
+                    RelocatedStorage& r = it->second;
+                    if (job.host != job.taken_host) {
+                        r.write_primed = false;  // remapped since the cursor was taken: take it again
+                    }
+                    if (job.tracked_written && job.read_ok) {
+                        count_work(job.changed ? Work::FlushStorageTrackedChanged : Work::FlushStorageTrackedIdentical);
+                    }
+                    if (job.changed) {
+                        r.last_hash = job.hash;
+                        r.ever_uploaded = true;
+                        job.upload = true;
+                    }
+                    reindex_storage(r, job.read_ok ? job.host : 0, false, job.upload);
+                }
+            }
+        } else {
+            for (auto& [key, r] : storage_relocations_) {
+                visit_storage(r);
+            }
+        }
+        if (indexed) {
+            count_work(Work::FlushStorageCompared, storage_compared);
+            count_work(Work::FlushStorageSkipped, storage_skipped);
+        }
+    }
+    // The changed ranges hashed without the lock (their packets are encoded already). A home handed to
+    // another range after this point is the same case as on the locked path (whose packets were encoded
+    // but not yet submitted either).
+    for (size_t i = 0; i < flush_storage_job_count_; ++i) {
+        StorageHashJob& job = flush_storage_jobs_[i];
+        if (job.upload) {
+            count_work(Work::BufferUploads);
+            note_upload(align_up(job.size, 4u));
+        }
+        if (job.bytes.capacity() > (size_t{1} << 20)) {
+            std::vector<uint8_t>().swap(job.bytes);  // the slots are reused: do not keep large copies
+        }
+    }
+    // Relocated index / vertex buffers (G58): re-upload ring buffers the title wrote since.
+    {
+        std::lock_guard<std::mutex> lock(ia_relocation_mutex_);
+        flush_visit_keys_.clear();
+        if (indexed) {
+            // As the uniform and storage ranges above: the entries a take reported (or whose take
+            // failed) are visited; a primed entry no take named is unchanged since its last comparison.
+            ia_page_index_.collect_pages(flush_dirty_pages_, os::kWrittenPageSize, &flush_visit_keys_);
+            for (const auto& h : flush_taken_failed_) {
+                ia_page_index_.collect_range(h.first, h.second, &flush_visit_keys_);
+            }
+            for (const void* key : flush_visit_keys_) {
+                const_cast<RelocatedIa*>(static_cast<const RelocatedIa*>(key))->visit_seq = seq;
+            }
+            for (const void* key : crosscheck_ia_) {
+                const RelocatedIa* r = static_cast<const RelocatedIa*>(key);
+                if (r->visit_seq == seq || !r->index_primed) {
+                    count_work(Work::FlushCrosscheckLate);
+                } else {
+                    count_work(Work::FlushCrosscheckMisses);
+                    std::fprintf(stderr, "[flush-crosscheck] ia range 0x%llx (%llu bytes) changed unreported\n",
+                                 static_cast<unsigned long long>(r->va), static_cast<unsigned long long>(r->size));
+                }
+            }
+            crosscheck_ia_.clear();
+        }
+        uint64_t ia_compared = 0, ia_skipped = 0;
+        auto visit_ia = [&](RelocatedIa& r) {
+            bool index_skip = false;
+            if (indexed && r.index_primed && r.visit_seq != seq) {
+                uintptr_t lo = 0, hi = 0;
+                index_skip = ia_page_index_.range_of(&r, &lo, &hi) && ranges_cover(flush_taken_ok_, lo, hi);
+            }
+            if (indexed) {
+                ++(index_skip ? ia_skipped : ia_compared);
+            }
+            if (index_skip && !crosscheck) {
+                return;
+            }
+            if (crosscheck && !index_skip && r.index_primed && r.visit_seq != seq) {
+                count_work(Work::FlushCrosscheckMisses);
+                std::fprintf(stderr, "[flush-crosscheck] ia range 0x%llx (%llu bytes) not a flush candidate\n",
+                             static_cast<unsigned long long>(r.va), static_cast<unsigned long long>(r.size));
+            }
+            uintptr_t seen_host = 0;
+            bool uploaded = false;
+            const auto reindex = [&]() {
+                if (!indexed) {
+                    return;
+                }
+                if (index_skip && uploaded) {
+                    crosscheck_ia_.insert(&r);
+                }
+                if (seen_host != 0) {
+                    const uintptr_t hi = seen_host + static_cast<uintptr_t>(r.size);
+                    ia_page_index_.add(&r, seen_host, hi);
+                    r.index_primed = ranges_cover(flush_taken_ok_, seen_host, hi);
+                } else {
+                    ia_page_index_.remove(&r);
+                    r.index_primed = false;
+                }
+                if (r.index_primed) {
+                    ia_unprimed_.erase(&r);
+                } else {
+                    ia_unprimed_.insert(&r);
+                }
+            };
+            const uint64_t cpu = cpu_address_for_gpu(r.va);
+            if (unwritten(cpu, r.size)) {
+                reindex();
+                return;  // (uploaded when it was created)
+            }
+            // R40: as above, hash in place and copy only a changed range.
             uint64_t hash = 0;
             bool mapped = false;
             bool unchanged = false;
@@ -2762,93 +3475,81 @@ void Device::flush_cpu_buffers(CommandEncoder& encoder) {
                 const com::GuestRangeView view(cpu, static_cast<size_t>(r.size));  // holds the arena lock
                 if (view.data() != nullptr) {
                     mapped = true;
-                    if (native_unwritten(r.write_cursor, r.write_primed, view.data(), r.size) && r.ever_uploaded) {
-                        continue;  // no page written since the last hash: same bytes
-                    }
-                    hash = content_hash(view.data(), static_cast<size_t>(r.size));
-                    if (r.ever_uploaded && hash == r.last_hash) {
-                        unchanged = true;
+                    seen_host = reinterpret_cast<uintptr_t>(view.data());
+                    if (native_unwritten(r.write_cursor, r.write_primed, view.data(), r.size)) {
+                        unchanged = true;  // no page written since the last hash: same bytes
                     } else {
-                        bytes.assign(view.data(), view.data() + r.size);
+                        hash = content_hash(view.data(), static_cast<size_t>(r.size));
+                        if (hash == r.last_hash) {
+                            unchanged = true;
+                        } else {
+                            flush_bytes_scratch_.assign(view.data(), view.data() + r.size);
+                        }
                     }
                 }
             }
             if (unchanged) {
-                continue;
+                reindex();
+                return;
             }
             if (!mapped) {
-                bytes.resize(static_cast<size_t>(r.size));
-                if (!read_guest_best_effort(cpu, bytes.data(), bytes.size())) {
-                    continue;
+                if (!guest_byte_readable(cpu)) {
+                    reindex();
+                    return;
                 }
-                hash = content_hash(bytes.data(), bytes.size());
-                if (r.ever_uploaded && hash == r.last_hash) {
-                    continue;
+                flush_bytes_scratch_.resize(static_cast<size_t>(r.size));
+                if (!read_guest_best_effort(cpu, flush_bytes_scratch_.data(), flush_bytes_scratch_.size())) {
+                    reindex();
+                    return;
                 }
-            }
-            bytes.resize(static_cast<size_t>(write_len), 0);
-            for (uint64_t off = 0; off < write_len; off += kMaxWriteChunk) {
-                const uint64_t n = std::min<uint64_t>(kMaxWriteChunk, write_len - off);
-                encoder.write_buffer(r.buffer_id, static_cast<uint32_t>(r.offset + off),
-                                     bytes.data() + off, static_cast<uint32_t>(n));
-            }
-            count_work(Work::BufferUploads);
-            note_upload(write_len);
-            r.last_hash = hash;
-            r.ever_uploaded = true;
-        }
-    }
-    // Relocated index / vertex buffers (G58): re-upload ring buffers the title wrote since.
-    {
-        std::lock_guard<std::mutex> lock(ia_relocation_mutex_);
-        std::vector<uint8_t> bytes;
-        for (auto& [key, r] : ia_relocations_) {
-            const uint64_t cpu = cpu_address_for_gpu(key.first);
-            if (unwritten(cpu, key.second)) {
-                continue;  // (uploaded when it was created)
-            }
-            // R40: as above, hash in place and copy only a changed range.
-            uint64_t hash = 0;
-            bool mapped = false;
-            bool unchanged = false;
-            {
-                const com::GuestRangeView view(cpu, static_cast<size_t>(key.second));  // holds the arena lock
-                if (view.data() != nullptr) {
-                    mapped = true;
-                    if (native_unwritten(r.write_cursor, r.write_primed, view.data(), key.second)) {
-                        continue;  // no page written since the last hash: same bytes
-                    }
-                    hash = content_hash(view.data(), static_cast<size_t>(key.second));
-                    if (hash == r.last_hash) {
-                        unchanged = true;
-                    } else {
-                        bytes.assign(view.data(), view.data() + key.second);
-                    }
-                }
-            }
-            if (unchanged) {
-                continue;
-            }
-            if (!mapped) {
-                bytes.assign(static_cast<size_t>(key.second), 0);
-                if (!read_guest_best_effort(cpu, bytes.data(), bytes.size())) {
-                    continue;
-                }
-                hash = content_hash(bytes.data(), bytes.size());
+                hash = content_hash(flush_bytes_scratch_.data(), flush_bytes_scratch_.size());
                 if (hash == r.last_hash) {
-                    continue;
+                    reindex();
+                    return;
                 }
             }
-            bytes.resize(static_cast<size_t>(r.buffer_bytes), 0);
+            flush_bytes_scratch_.resize(static_cast<size_t>(r.buffer_bytes), 0);
             for (uint64_t off = 0; off < r.buffer_bytes; off += kMaxWriteChunk) {
                 const uint64_t n = std::min<uint64_t>(kMaxWriteChunk, r.buffer_bytes - off);
-                encoder.write_buffer(r.buffer_id, static_cast<uint32_t>(off), bytes.data() + off,
+                encoder.write_buffer(r.buffer_id, static_cast<uint32_t>(off), flush_bytes_scratch_.data() + off,
                                      static_cast<uint32_t>(n));
             }
             count_work(Work::BufferUploads);
             note_upload(r.buffer_bytes);
             r.last_hash = hash;
+            uploaded = true;
+            reindex();
+        };
+        if (indexed && !crosscheck) {
+            flush_ia_candidates_.clear();
+            flush_ia_candidates_.reserve(flush_visit_keys_.size() + ia_unprimed_.size());
+            for (const void* key : flush_visit_keys_) {
+                flush_ia_candidates_.push_back(const_cast<RelocatedIa*>(static_cast<const RelocatedIa*>(key)));
+            }
+            flush_ia_candidates_.insert(flush_ia_candidates_.end(), ia_unprimed_.begin(), ia_unprimed_.end());
+            std::sort(flush_ia_candidates_.begin(), flush_ia_candidates_.end(),
+                      [](const RelocatedIa* a, const RelocatedIa* b) {
+                          return a->va != b->va ? a->va < b->va : (a->size != b->size ? a->size < b->size : a < b);
+                      });
+            flush_ia_candidates_.erase(
+                std::unique(flush_ia_candidates_.begin(), flush_ia_candidates_.end()),
+                flush_ia_candidates_.end());
+            for (RelocatedIa* r : flush_ia_candidates_) {
+                visit_ia(*r);
+            }
+            ia_skipped += static_cast<uint64_t>(ia_relocations_.size() - flush_ia_candidates_.size());
+        } else {
+            for (auto& [key, r] : ia_relocations_) {
+                visit_ia(r);
+            }
         }
+        if (indexed) {
+            count_work(Work::FlushIaCompared, ia_compared);
+            count_work(Work::FlushIaSkipped, ia_skipped);
+        }
+    }
+    if (flush_bytes_scratch_.capacity() > (uint64_t{1u} << 20)) {
+        std::vector<uint8_t>().swap(flush_bytes_scratch_);
     }
 }
 
@@ -2867,11 +3568,9 @@ bool Device::relocate_uniform(uint64_t va, uint64_t size, uint64_t binding_size,
     auto it = relocations_.find({va, size, need});
     if (it == relocations_.end()) {
         constexpr size_t kMaxEntries = 8192;  // O36: per-draw VAs (ring-allocated constants) must not grow this forever
-        if (relocations_.size() >= kMaxEntries) {
-            auto lru = relocations_.begin();
-            for (auto i = relocations_.begin(); i != relocations_.end(); ++i) {
-                if (i->second.last_used_seq < lru->second.last_used_seq) lru = i;
-            }
+        if (relocations_.size() >= kMaxEntries && !relocation_lru_.empty()) {
+            const auto lru = relocations_.find(relocation_lru_.front());
+            relocation_lru_.pop_front();
             relocation_free_[{lru->second.size, std::get<2>(lru->first)}].emplace_back(lru->second.buffer_id,
                                                                                          lru->second.offset);
             uniform_page_index_.remove(&lru->second);
@@ -2903,9 +3602,11 @@ bool Device::relocate_uniform(uint64_t va, uint64_t size, uint64_t binding_size,
             relocation_used_ += need;
         }
         it = relocations_.emplace(std::make_tuple(va, size, need), std::move(r)).first;
+        it->second.lru_pos = relocation_lru_.insert(relocation_lru_.end(), it->first);
         uniform_unprimed_.insert(&it->second);  // new: compared at the next flush
+    } else {
+        relocation_lru_.splice(relocation_lru_.end(), relocation_lru_, it->second.lru_pos);  // most recent
     }
-    it->second.last_used_seq = ++relocation_seq_;
     *buffer_id = it->second.buffer_id;
     *offset = it->second.offset;
     return true;
@@ -2926,14 +3627,16 @@ bool Device::relocate_storage_buffer(uint64_t va, uint64_t size, uint32_t* buffe
     constexpr uint64_t kStorageOffsetAlignment = 256;
     constexpr uint64_t kChunk = uint64_t{4u} << 20;
     constexpr uint64_t kMaxBytes = uint64_t{16u} << 20;
-    constexpr size_t kMaxEntries = 512;
+    constexpr size_t kMaxEntries = kStorageRelocationSoftEntries;
     // A home is only handed to another range once the presents since its last use guarantee that
     // every submission that bound it is behind a Present in the packet stream (#663): the browser
     // worker applies a frame's buffer writes before that frame's draws, and a title recording one
     // frame ahead binds a home one present before the submission that reads it executes.
     constexpr uint64_t kReuseAfterPresents = 3;
-    // Past this many entries the least recently used one is reused even if it is recent.
-    constexpr size_t kHardMaxEntries = 4 * kMaxEntries;
+    // Past this many entries (or bytes of homes) the least recently used one is evicted even if it
+    // is recent.
+    constexpr size_t kHardMaxEntries = kStorageRelocationHardEntries;
+    constexpr uint64_t kHardMaxBytes = kStorageRelocationHardBytes;
 
     if (va == 0 || size == 0 || size > kMaxBytes || buffer_id == nullptr || offset == nullptr) {
         return false;
@@ -2949,16 +3652,30 @@ bool Device::relocate_storage_buffer(uint64_t va, uint64_t size, uint32_t* buffe
     const RelocatedStorageKey key{va, size, dedicated};
 
     const uint64_t present = present_epoch();
-    std::lock_guard<std::mutex> lock(storage_relocation_mutex_);
-    const uint64_t seq = ++storage_relocation_seq_;
-    if (auto it = storage_relocations_.find(key); it != storage_relocations_.end()) {
-        it->second.last_used_present = present;
-        it->second.last_used_seq = seq;
+    // A hit only touches the LRU; false on a miss. Called with storage_relocation_mutex_ held.
+    const auto take_hit = [&]() {
+        const auto it = storage_relocations_.find(key);
+        if (it == storage_relocations_.end()) {
+            return false;
+        }
+        touch_storage_lru(it->second, present);
         *buffer_id = it->second.buffer_id;
         *offset = it->second.offset;
         return true;
+    };
+    {
+        std::lock_guard<std::mutex> lock(storage_relocation_mutex_);
+        if (take_hit()) {
+            return true;
+        }
     }
 
+    // Miss: read and hash the guest bytes (up to 16 MiB) without the lock, so recording threads that
+    // hit (and refresh_memory_bind_groups) are not held behind the copy. A guest write racing the read
+    // is caught like any other: the new entry is unprimed and compared at the next flush. If a flush ran
+    // during the read it may have taken the write marks of a write that landed after it, so the entry is
+    // then marked hash_next_flush.
+    const uint64_t flush_epoch_before = flush_epoch_.load(std::memory_order_acquire);
     std::vector<uint8_t> bytes(static_cast<size_t>(size), 0);
     if (!read_guest_best_effort(cpu_va, bytes.data(), bytes.size())) {
         return false;
@@ -2966,53 +3683,111 @@ bool Device::relocate_storage_buffer(uint64_t va, uint64_t size, uint32_t* buffe
     const uint64_t hash = content_hash(bytes.data(), bytes.size());
     const uint64_t write_len = align_up(size, 4u);
     bytes.resize(static_cast<size_t>(write_len), 0);
+    // The upload is encoded here too (home id / offset patched in once the home is chosen below), so
+    // the lock is not held over the copy of the bytes into packets.
+    CommandEncoder writes;
+    std::vector<size_t> write_packets;  // offsets of the WriteBuffer packets in `writes`
+    for (uint64_t off = 0; off < write_len; off += kMaxWriteChunk) {
+        const uint64_t n = std::min<uint64_t>(kMaxWriteChunk, write_len - off);
+        write_packets.push_back(writes.size());
+        writes.write_buffer(0, 0, bytes.data() + off, static_cast<uint32_t>(n));
+    }
+
+    std::unique_lock<std::mutex> lock(storage_relocation_mutex_);
+    if (take_hit()) {
+        return true;  // another thread placed the same range meanwhile
+    }
+    count_work(Work::StorageRelocationMisses);
 
     CommandEncoder enc;
     uint32_t target_buf = 0;
     uint64_t target_off = 0;
     uint64_t target_cap = 0;
 
-    if (storage_relocations_.size() >= kMaxEntries) {
-        const bool forced = storage_relocations_.size() >= kHardMaxEntries;
-        const auto settled = [&](const RelocatedStorage& e) {
-            return forced || present >= e.last_used_present + kReuseAfterPresents;
-        };
-        auto reuse_it = storage_relocations_.end();
-        auto lru_it = storage_relocations_.begin();
-        for (auto it = storage_relocations_.begin(); it != storage_relocations_.end(); ++it) {
-            if (it->second.last_used_seq < lru_it->second.last_used_seq) {
-                lru_it = it;
+    std::vector<uint32_t> emptied_chunks;  // shared chunks that lost a home in this call (#2093)
+    CommandEncoder released;               // their destroys
+    const auto erase_entry = [&](std::map<RelocatedStorageKey, RelocatedStorage>::iterator it) {
+        storage_relocation_lru_.erase(&it->second.lru_node);
+        storage_relocation_bytes_ -= std::min(storage_relocation_bytes_, it->second.slot_capacity);
+        if (!it->second.dedicated) {
+            const uint32_t chunk = it->second.buffer_id;
+            auto live_it = storage_relocation_chunk_live_.find(chunk);
+            if (live_it != storage_relocation_chunk_live_.end() && live_it->second > 0) {
+                --live_it->second;
             }
-            if (it->second.dedicated == dedicated && it->second.slot_capacity >= need && settled(it->second)) {
-                if (reuse_it == storage_relocations_.end() ||
-                    it->second.last_used_seq < reuse_it->second.last_used_seq) {
-                    reuse_it = it;
-                }
-            }
+            emptied_chunks.push_back(chunk);
         }
+        storage_home_index_.erase(storage_home_key(it->second.buffer_id, it->second.offset));
+        storage_page_index_.remove(&it->second);
+        crosscheck_storage_.erase(&it->second);
+        storage_unprimed_.erase(&it->second);
+        storage_relocations_.erase(it);
+        relocation_evictions_.fetch_add(1, std::memory_order_relaxed);
+    };
+    const auto over_hard_bound = [&] {
+        return storage_relocations_.size() >= kHardMaxEntries || storage_relocation_bytes_ + need > kHardMaxBytes;
+    };
+    if (storage_relocations_.size() >= kMaxEntries || over_hard_bound()) {
+        const bool forced = over_hard_bound();
+        const auto settled = [&](const StorageLru::Node& n) {
+            return forced || present >= n.last_used_present + kReuseAfterPresents;
+        };
+        const auto entry_of = [&](const StorageLru::Node& n) {
+            return storage_relocations_.find(RelocatedStorageKey{n.entry->va, n.entry->size, n.entry->dedicated});
+        };
+        // Oldest first, up to the first home still in use or kStorageReuseScan homes: the first settled
+        // home large enough is handed to the new range (indexed, gpu/storage_reuse_lru.h).
+        auto reuse_it = storage_relocations_.end();
+        size_t looked = 0;
+        if (const StorageLru::Node* n =
+                storage_relocation_lru_.find_reuse(present, forced, need, dedicated, kReuseAfterPresents, &looked)) {
+            reuse_it = entry_of(*n);
+        }
+        count_work(Work::StorageReuseScanSteps, looked);
+        bool dropped = false;
         if (reuse_it != storage_relocations_.end()) {
             target_buf = reuse_it->second.buffer_id;
             target_off = reuse_it->second.offset;
             target_cap = reuse_it->second.slot_capacity;
-            storage_relocations_.erase(reuse_it);
-            relocation_evictions_.fetch_add(1, std::memory_order_relaxed);
-        } else if (!settled(lru_it->second)) {
-            // Every candidate is still bound by a recent submission: grow instead of evicting.
-        } else {
-            if (lru_it->second.dedicated) {
+            erase_entry(reuse_it);
+            dropped = true;
+        }
+        // Past a hard bound the least recently used homes go until the new one fits; past the soft
+        // bound one settled home goes. A home a recent submission may still bind is kept otherwise
+        // (grow instead of evicting).
+        while (!storage_relocation_lru_.empty()) {
+            const StorageLru::Node& front = *storage_relocation_lru_.front();
+            if (!over_hard_bound() && (dropped || !settled(front))) {
+                break;
+            }
+            const auto lru_it = entry_of(front);
+            if (!lru_it->second.dedicated) {
+                storage_relocation_free_.emplace(lru_it->second.slot_capacity,
+                                                 std::make_pair(lru_it->second.buffer_id, lru_it->second.offset));
+            } else {
                 const uint32_t old_id = lru_it->second.buffer_id;
                 bridge_->unregister_resource(old_id);
-                bridge_->advance_present_frame(stats().presents, enc);
+                bridge_->advance_present_frame(presents(), enc);
                 bridge_->destroy_or_defer_resource(old_id, enc);
                 storage_relocation_buffers_.erase(
                     std::remove(storage_relocation_buffers_.begin(), storage_relocation_buffers_.end(), old_id),
                     storage_relocation_buffers_.end());
+                note_storage_home_buffer(old_id, false);
             }
-            storage_relocations_.erase(lru_it);
-            relocation_evictions_.fetch_add(1, std::memory_order_relaxed);
+            erase_entry(lru_it);
+            dropped = true;
         }
     }
 
+    if (target_buf == 0 && !dedicated) {
+        const auto fit = storage_relocation_free_.lower_bound(need);
+        if (fit != storage_relocation_free_.end() && fit->first <= need * 2) {
+            target_cap = fit->first;
+            target_buf = fit->second.first;
+            target_off = fit->second.second;
+            storage_relocation_free_.erase(fit);
+        }
+    }
     if (target_buf == 0) {
         if (dedicated) {
             target_buf = allocate_id();
@@ -3021,12 +3796,14 @@ bool Device::relocate_storage_buffer(uint64_t va, uint64_t size, uint32_t* buffe
             enc.create_buffer(target_buf, GpuBufferUsage::Storage | GpuBufferUsage::CopyDst, target_cap);
             bridge_->register_buffer(target_buf, allocate_gpu_va(target_cap), target_cap);
             storage_relocation_buffers_.push_back(target_buf);
+            note_storage_home_buffer(target_buf, true);
         } else {
             if (storage_relocation_buffer_ == 0 || storage_relocation_used_ + need > kChunk) {
                 storage_relocation_buffer_ = allocate_id();
                 enc.create_buffer(storage_relocation_buffer_, GpuBufferUsage::Storage | GpuBufferUsage::CopyDst, kChunk);
                 bridge_->register_buffer(storage_relocation_buffer_, allocate_gpu_va(kChunk), kChunk);
                 storage_relocation_buffers_.push_back(storage_relocation_buffer_);
+                note_storage_home_buffer(storage_relocation_buffer_, true);
                 storage_relocation_used_ = 0;
             }
             target_buf = storage_relocation_buffer_;
@@ -3036,12 +3813,11 @@ bool Device::relocate_storage_buffer(uint64_t va, uint64_t size, uint32_t* buffe
         }
     }
 
-    for (uint64_t off = 0; off < write_len; off += kMaxWriteChunk) {
-        const uint64_t n = std::min<uint64_t>(kMaxWriteChunk, write_len - off);
-        enc.write_buffer(target_buf, static_cast<uint32_t>(target_off + off),
-                         bytes.data() + off, static_cast<uint32_t>(n));
+    for (size_t i = 0; i < write_packets.size(); ++i) {
+        // id and dst_offset only; data_len was encoded with the bytes.
+        const GpuWriteBufferPayload head{target_buf, static_cast<uint32_t>(target_off + i * kMaxWriteChunk), 0u, 0u};
+        writes.patch(write_packets[i] + sizeof(GpuPacketHeader), &head, offsetof(GpuWriteBufferPayload, data_len));
     }
-    submit(enc);
     count_work(Work::BufferUploads);
     note_upload(write_len);
 
@@ -3052,11 +3828,58 @@ bool Device::relocate_storage_buffer(uint64_t va, uint64_t size, uint32_t* buffe
     entry.offset = target_off;
     entry.slot_capacity = target_cap;
     entry.last_hash = hash;
-    entry.last_used_seq = seq;
-    entry.last_used_present = present;
     entry.ever_uploaded = true;
+    entry.hash_next_flush = (flush_epoch_before & 1u) != 0 ||
+                            flush_epoch_.load(std::memory_order_acquire) != flush_epoch_before;
     entry.dedicated = dedicated;
-    storage_relocations_.emplace(key, entry);
+    entry.created_epoch = relocation_evictions_.load(std::memory_order_relaxed);
+    const auto placed = storage_relocations_.emplace(key, entry).first;
+    storage_home_index_[storage_home_key(target_buf, target_off)] = placed;
+    storage_unprimed_.insert(&placed->second);  // new: compared at the next flush
+    storage_relocation_lru_.push_back(&placed->second.lru_node, &placed->second, present, target_cap, dedicated);
+    storage_relocation_bytes_ += target_cap;
+    if (!dedicated) {
+        ++storage_relocation_chunk_live_[target_buf];
+    }
+    // A shared chunk whose homes were all evicted is destroyed (its free slots go with it), so evicted
+    // small relocations return their space instead of growing the chunk set over a long session.
+    std::sort(emptied_chunks.begin(), emptied_chunks.end());
+    emptied_chunks.erase(std::unique(emptied_chunks.begin(), emptied_chunks.end()), emptied_chunks.end());
+    for (const uint32_t chunk : emptied_chunks) {
+        const auto live_it = storage_relocation_chunk_live_.find(chunk);
+        if (live_it == storage_relocation_chunk_live_.end() || live_it->second != 0) {
+            continue;
+        }
+        storage_relocation_chunk_live_.erase(live_it);
+        for (auto f = storage_relocation_free_.begin(); f != storage_relocation_free_.end();) {
+            f = f->second.first == chunk ? storage_relocation_free_.erase(f) : std::next(f);
+        }
+        if (chunk == storage_relocation_buffer_) {
+            storage_relocation_buffer_ = 0;
+            storage_relocation_used_ = 0;
+        }
+        bridge_->unregister_resource(chunk);
+        bridge_->advance_present_frame(presents(), released);
+        bridge_->destroy_or_defer_resource(chunk, released);
+        storage_relocation_buffers_.erase(
+            std::remove(storage_relocation_buffers_.begin(), storage_relocation_buffers_.end(), chunk),
+            storage_relocation_buffers_.end());
+        note_storage_home_buffer(chunk, false);
+    }
+
+    // Not submit(): the sink can block (live pump backpressure). The packets (evicted homes' destroys,
+    // the new home's create and upload, emptied chunks' destroys) go out at the start of the next
+    // submission, before any command list that binds the home. The queue lock is taken before the
+    // relocation lock is let go: a thread that binds the new entry from now on can only submit after
+    // these packets are queued, and misses queue in the order they changed the cache. The copy into
+    // the queue is then made without holding up the recording threads.
+    {
+        std::lock_guard<std::mutex> queue(next_submission_mutex_);
+        lock.unlock();
+        for (const CommandEncoder* e : {&enc, &writes, &released}) {
+            next_submission_.insert(next_submission_.end(), e->data(), e->data() + e->size());
+        }
+    }
 
     *buffer_id = target_buf;
     *offset = target_off;
@@ -3068,10 +3891,56 @@ size_t Device::relocated_storage_count() const {
     return storage_relocations_.size();
 }
 
-bool Device::storage_relocation_home(uint32_t buffer_id) const {
+uint64_t Device::relocated_storage_bytes() const {
     std::lock_guard<std::mutex> lock(storage_relocation_mutex_);
-    return std::find(storage_relocation_buffers_.begin(), storage_relocation_buffers_.end(), buffer_id) !=
-           storage_relocation_buffers_.end();
+    return storage_relocation_bytes_;
+}
+
+size_t Device::relocated_storage_chunk_count() const {
+    std::lock_guard<std::mutex> lock(storage_relocation_mutex_);
+    size_t dedicated = 0;
+    for (const auto& [key, r] : storage_relocations_) {
+        dedicated += r.dedicated ? 1 : 0;
+    }
+    return storage_relocation_buffers_.size() >= dedicated ? storage_relocation_buffers_.size() - dedicated : 0;
+}
+
+bool Device::storage_relocation_home(uint32_t buffer_id) const {
+    std::lock_guard<std::mutex> lock(storage_home_ids_mutex_);
+    return storage_home_ids_.count(buffer_id) != 0;
+}
+
+void Device::note_storage_home_buffer(uint32_t buffer_id, bool live) {
+    std::lock_guard<std::mutex> lock(storage_home_ids_mutex_);
+    if (live) {
+        storage_home_ids_.insert(buffer_id);
+    } else {
+        storage_home_ids_.erase(buffer_id);
+    }
+}
+
+bool Device::storage_homes_unmoved(const std::pair<uint32_t, uint64_t>* homes, size_t count, uint64_t since_epoch) {
+    if (count == 0) {
+        return true;
+    }
+    const uint64_t present = present_epoch();
+    std::lock_guard<std::mutex> lock(storage_relocation_mutex_);
+    for (size_t i = 0; i < count; ++i) {
+        const auto found = storage_home_index_.find(storage_home_key(homes[i].first, homes[i].second));
+        if (found == storage_home_index_.end() || found->second->second.created_epoch > since_epoch) {
+            return false;  // evicted, or handed to another range since: resolve again
+        }
+    }
+    // Same LRU bookkeeping as a hit in relocate_storage_buffer (the #663 reuse guard counts it).
+    for (size_t i = 0; i < count; ++i) {
+        touch_storage_lru(storage_home_index_.find(storage_home_key(homes[i].first, homes[i].second))->second->second,
+                          present);
+    }
+    return true;
+}
+
+void Device::touch_storage_lru(RelocatedStorage& r, uint64_t present) {
+    storage_relocation_lru_.touch(&r.lru_node, present);
 }
 
 bool Device::relocate_ia_buffer(uint64_t va, uint64_t size, uint32_t* buffer_id, uint64_t* offset) {
@@ -3120,7 +3989,7 @@ bool Device::relocate_ia_buffer(uint64_t va, uint64_t size, uint32_t* buffer_id,
     // (preferring entries not used in the current frame, and deferring DestroyResource past Present
     // if a current-frame buffer had to be evicted).
     CommandEncoder enc;
-    bridge_->advance_present_frame(stats().presents, enc);
+    bridge_->advance_present_frame(presents(), enc);
     while (!ia_relocations_.empty() &&
            (ia_relocations_.size() >= kMaxEntries || ia_relocation_bytes_ + buffer_bytes > kMaxTotalBytes)) {
         auto lru = ia_relocations_.end();
@@ -3142,6 +4011,9 @@ bool Device::relocate_ia_buffer(uint64_t va, uint64_t size, uint32_t* buffer_id,
         }
         bridge_->destroy_or_defer_resource(lru->second.buffer_id, enc);
         ia_relocation_bytes_ -= lru->second.buffer_bytes;
+        ia_page_index_.remove(&lru->second);
+        crosscheck_ia_.erase(&lru->second);
+        ia_unprimed_.erase(&lru->second);
         ia_relocations_.erase(lru);
     }
 
@@ -3155,12 +4027,15 @@ bool Device::relocate_ia_buffer(uint64_t va, uint64_t size, uint32_t* buffer_id,
     count_work(Work::BufferUploads);
     note_upload(buffer_bytes);
 
-    RelocatedIa entry;
+    RelocatedIa entry{};
+    entry.va = va;
+    entry.size = size;
     entry.buffer_bytes = buffer_bytes;
     entry.buffer_id = id;
     entry.last_hash = hash;
     entry.last_used_seq = seq;
-    ia_relocations_.emplace(std::make_pair(va, size), entry);
+    const auto placed = ia_relocations_.emplace(std::make_pair(va, size), entry).first;
+    ia_unprimed_.insert(&placed->second);  // new: compared at the next flush
     ia_relocation_bytes_ += buffer_bytes;
 
     *buffer_id = id;
@@ -3280,7 +4155,7 @@ Resource::~Resource() {
         device_->resource_states().unregister_resource(id_);
         if (is_buffer() || gpu_texture_) {
             CommandEncoder enc;
-            device_->state_bridge().advance_present_frame(device_->stats().presents, enc);
+            device_->state_bridge().advance_present_frame(device_->presents(), enc);
             // Keep a still-deferred create if any unexecuted command list or in-frame command
             // already references this id: emit_locked writes the create before the first reference
             // and drops DestroyResource if the list is reset without executing.
@@ -3523,9 +4398,11 @@ bool Resource::initialize() {
                 budget_bytes_ = texture_chain_bytes(p.width, p.height, is3d ? p.depth_or_layers : 1u, mips_,
                                                     bl.block_width, bl.block_height, bl.block_bytes, 0u,
                                                     is3d ? 1u : p.depth_or_layers);
-                texture_budget().note_created(budget_bytes_);
+                // Not resident while the create packet is held: never-used textures cost no host memory.
                 texture_budget().register_texture(id_, budget_bytes_, dev.present_epoch(),
-                                                  /*pinned=*/rt || depth || back_buffer_.load(), /*evictable=*/false);
+                                                  /*pinned=*/rt || depth || back_buffer_.load(), /*evictable=*/false,
+                                                  /*resident=*/!dev.gpu_object_pending(id_));
+                texture_budget().note_created(budget_bytes_);
             }
             if (gpu_va_ != 0 && gpu_va_ < Device::kFakeGpuVaBase) {
                 TrackedTexture tt{};
@@ -3691,10 +4568,80 @@ uint64_t Resource::flush_shadow(CommandEncoder& encoder, os::guest_window::MarkP
         return 0;
     }
     const uint64_t size = shadow_size_;
+    const size_t num_pages = static_cast<size_t>((size + kShadowPage - 1) / kShadowPage);
+    const bool verify_marks = os::guest_window::write_marks_verified();
     // Held for the whole compare / upload-copy below so a concurrent decommit cannot fault it.
     const com::GuestRangeView view(cpu_va_, static_cast<size_t>(size));
     const uint8_t* live = view.data();
     std::vector<uint8_t> copy;
+    std::unique_ptr<uint8_t[]> sparse_copy;
+    // Keep the bulk staging allocation alive past the small candidate list, as before:
+    // their destruction order affects allocator reuse on subsequent dense flushes.
+    std::vector<uint32_t> dirty_page_indices;
+    bool has_candidates = false;
+    bool window_candidates = false;
+    bool window_prepared = false;
+    auto finalize_dirty_pages = [&] {
+        if (dirty_page_indices.size() > 1) {
+            std::sort(dirty_page_indices.begin(), dirty_page_indices.end());
+            dirty_page_indices.erase(std::unique(dirty_page_indices.begin(), dirty_page_indices.end()),
+                                     dirty_page_indices.end());
+        }
+    };
+    auto prepare_window = [&] {
+        window_prepared = true;
+        std::vector<uint64_t> slots;
+        const bool marked = marks != nullptr ? marks->take(cpu_va_, static_cast<size_t>(size), &slots)
+                                             : os::guest_window::take_written(cpu_va_, static_cast<size_t>(size), &slots);
+        if (marked && window_marked_) {
+            has_candidates = true;
+            window_candidates = true;
+            dirty_page_indices.clear();
+            for (uint64_t off : slots) {
+                const uint64_t slot_end = ((cpu_va_ + off) | (os::guest_window::kSlotBytes - 1)) + 1 - cpu_va_;
+                const uint64_t hi = std::min<uint64_t>(size, slot_end);
+                for (uint64_t page = off / kShadowPage * kShadowPage; page < hi; page += kShadowPage) {
+                    const size_t pi = static_cast<size_t>(page / kShadowPage);
+                    if (pi < num_pages) {
+                        dirty_page_indices.push_back(static_cast<uint32_t>(pi));
+                    }
+                }
+            }
+            finalize_dirty_pages();
+        }
+        window_marked_ = marked;
+    };
+    if (live == nullptr && window_marked_ && !verify_marks && marks != nullptr &&
+        marks->at_most_half_marked(cpu_va_, static_cast<size_t>(size))) {
+        prepare_window();
+        if (window_candidates && !verify_marks && dirty_page_indices.size() < num_pages) {
+            if (dirty_page_indices.empty()) {
+                write_tracked_ = false;
+                tracked_host_ = 0;
+                device_->note_shadow_compared(0);
+                count_work(Work::ShadowComparedBytes, 0);
+                return 0;
+            }
+            // Keep the bulk copy when every page is a candidate. Otherwise only candidate
+            // pages are subsequently read or uploaded. Avoid initializing and
+            // copying an entire fragmented buffer for a single dirty window slot.
+            sparse_copy = std::make_unique_for_overwrite<uint8_t[]>(static_cast<size_t>(size));
+            for (uint32_t pi : dirty_page_indices) {
+                const uint64_t off = static_cast<uint64_t>(pi) * kShadowPage;
+                const size_t n = static_cast<size_t>(std::min(kShadowPage, size - off));
+                uint8_t* dst = sparse_copy.get() + off;
+                const uint8_t* shadow = shadow_chunks_[off / kShadowChunk].get();
+                if (shadow != nullptr) {
+                    std::memcpy(dst, shadow + off % kShadowChunk, n);
+                } else {
+                    std::memset(dst, 0, n);
+                }
+                // Unreadable pages retain the prior shadow, including any readable prefix.
+                com::read_guest(cpu_va_ + off, dst, n);
+            }
+            live = sparse_copy.get();
+        }
+    }
     if (live == nullptr) {
         // Not mapped in one piece (e.g. an alias-window buffer whose pages are mapped one by one):
         // unreadable pages keep their shadow contents, i.e. count as unchanged.
@@ -3718,45 +4665,35 @@ uint64_t Resource::flush_shadow(CommandEncoder& encoder, os::guest_window::MarkP
     // from the shadow. The tracking is reset before the comparison, so a write racing with it is
     // reported again at the next flush.
     std::vector<uint64_t> written;
-    const bool tracked = copy.empty() && os::take_written_pages(live, size, &write_cursor_, &written);
+    const bool tracked = sparse_copy == nullptr && copy.empty() && os::take_written_pages(live, size, &write_cursor_, &written);
     const uint64_t skew = reinterpret_cast<uintptr_t>(live) & (os::kWrittenPageSize - 1);
-    std::vector<bool> candidate;
     if (tracked && write_tracked_) {
-        candidate.assign(static_cast<size_t>((size + kShadowPage - 1) / kShadowPage), false);
-        for (uint64_t off : written) {
-            const uint64_t lo = off > skew ? off - skew : 0;
-            const uint64_t hi = std::min<uint64_t>(size, off + os::kWrittenPageSize - skew);
-            for (uint64_t page = lo / kShadowPage * kShadowPage; page < hi; page += kShadowPage) {
-                candidate[static_cast<size_t>(page / kShadowPage)] = true;
+        has_candidates = true;
+        dirty_page_indices.clear();
+        if (!written.empty()) {
+            dirty_page_indices.reserve(written.size() * (skew != 0 ? size_t{2} : size_t{1}));
+            for (uint64_t off : written) {
+                const uint64_t lo = off > skew ? off - skew : 0;
+                const uint64_t hi = std::min<uint64_t>(size, off + os::kWrittenPageSize - skew);
+                for (uint64_t page = lo / kShadowPage * kShadowPage; page < hi; page += kShadowPage) {
+                    const size_t pi = static_cast<size_t>(page / kShadowPage);
+                    if (pi < num_pages) {
+                        dirty_page_indices.push_back(static_cast<uint32_t>(pi));
+                    }
+                }
             }
+            finalize_dirty_pages();
         }
     }
     write_tracked_ = tracked;
     tracked_host_ = tracked ? reinterpret_cast<uintptr_t>(live) : 0;
-    // O37: the translated window keeps write marks per 64 KiB slot instead (the browser has no OS
-    // write watch): the same protocol, with the slot marks taken (cleared) before the comparison
-    // and the first flush after the marks became usable comparing everything.
-    bool window_candidates = false;
-    if (!tracked && os::guest_window::translated(cpu_va_)) {
-        std::vector<uint64_t> slots;
-        const bool marked = marks != nullptr ? marks->take(cpu_va_, static_cast<size_t>(size), &slots)
-                                             : os::guest_window::take_written(cpu_va_, static_cast<size_t>(size), &slots);
-        if (marked && window_marked_) {
-            candidate.assign(static_cast<size_t>((size + kShadowPage - 1) / kShadowPage), false);
-            for (uint64_t off : slots) {
-                const uint64_t slot_end = ((cpu_va_ + off) | (os::guest_window::kSlotBytes - 1)) + 1 - cpu_va_;
-                const uint64_t hi = std::min<uint64_t>(size, slot_end);
-                for (uint64_t page = off / kShadowPage * kShadowPage; page < hi; page += kShadowPage) {
-                    candidate[static_cast<size_t>(page / kShadowPage)] = true;
-                }
-            }
-            window_candidates = true;
-        }
-        window_marked_ = marked;
+    // A fragmented view already took the shared marks before staging its candidate pages.
+    if (!tracked && !window_prepared && os::guest_window::translated(cpu_va_)) {
+        prepare_window();
     }
     // Verification: compare the unmarked pages too and count changes found there (a writer that
     // did not mark); such a page is uploaded all the same.
-    const bool verify = window_candidates && os::guest_window::write_marks_verified();
+    const bool verify = window_candidates && verify_marks;
     uint64_t run_start = 0;
     bool in_run = false;
     uint64_t uploaded = 0;
@@ -3766,19 +4703,18 @@ uint64_t Resource::flush_shadow(CommandEncoder& encoder, os::guest_window::MarkP
         for (uint64_t off = begin; off < end; off += kMaxWriteChunk) {
             const uint64_t n = std::min(kMaxWriteChunk, end - off);
             count_work(Work::BufferUploads);
-        encoder.write_buffer(id_, static_cast<uint32_t>(off), live + off, static_cast<uint32_t>(n));
+            encoder.write_buffer(id_, static_cast<uint32_t>(off), live + off, static_cast<uint32_t>(n));
             shadow_store(off, live + off, n);
             uploaded += n;
         }
     };
-    if (!candidate.empty() && !verify) {
-        // O36: only the listed pages (a buffer of 100k pages with a handful written costs a
-        // handful of comparisons, not a walk over every page).
+    if (has_candidates && !verify) {
+        // O(dirty_pages): iterate only the sorted unique candidate pages directly instead of
+        // scanning a full bitmap across every page of the buffer.
         uint64_t run_end = 0;
         uint64_t compared = 0;
-        for (auto it = std::find(candidate.begin(), candidate.end(), true); it != candidate.end();
-             it = std::find(it + 1, candidate.end(), true)) {
-            const uint64_t page = static_cast<uint64_t>(it - candidate.begin()) * kShadowPage;
+        for (uint32_t pi : dirty_page_indices) {
+            const uint64_t page = static_cast<uint64_t>(pi) * kShadowPage;
             const uint64_t n = std::min(kShadowPage, size - page);
             compared += n;
             if (shadow_same(page, live + page, n)) {
@@ -3808,7 +4744,7 @@ uint64_t Resource::flush_shadow(CommandEncoder& encoder, os::guest_window::MarkP
     // Every page is compared here (no candidates, or verification): the bulk of the work when the
     // buffer has no write tracking (R40: split across helper threads, compare_pages).
     std::vector<uint8_t> differs;
-    compare_pages(static_cast<size_t>((size + kShadowPage - 1) / kShadowPage), size,
+    compare_pages(num_pages, size,
                   [&](size_t i) {
                       const uint64_t page = static_cast<uint64_t>(i) * kShadowPage;
                       return shadow_same(page, live + page, std::min(kShadowPage, size - page));
@@ -3818,9 +4754,19 @@ uint64_t Resource::flush_shadow(CommandEncoder& encoder, os::guest_window::MarkP
     count_work(Work::ShadowComparedBytes, size);
     count_work(Work::ShadowFullCompares);
     count_work(Work::ShadowFullCompareBytes, size);
+    size_t dirty_cursor = 0;
     for (uint64_t page = 0; page < size; page += kShadowPage) {
-        const bool listed = candidate.empty() || candidate[static_cast<size_t>(page / kShadowPage)];
-        const bool changed = differs[static_cast<size_t>(page / kShadowPage)] != 0;
+        const size_t pi = static_cast<size_t>(page / kShadowPage);
+        bool listed = !has_candidates;
+        if (has_candidates) {
+            while (dirty_cursor < dirty_page_indices.size() &&
+                   static_cast<size_t>(dirty_page_indices[dirty_cursor]) < pi) {
+                ++dirty_cursor;
+            }
+            listed = dirty_cursor < dirty_page_indices.size() &&
+                     static_cast<size_t>(dirty_page_indices[dirty_cursor]) == pi;
+        }
+        const bool changed = differs[pi] != 0;
         if (changed && !listed && !os::guest_window::write_marked(cpu_va_ + page)) {
             // (A slot marked by now was written while this flush compared: not missed, and its
             // mark reports it again.)
@@ -4915,8 +5861,17 @@ uint32_t Device::module_locked(uint64_t key, GpuShaderStage stage, const std::st
     return id;
 }
 
+uint32_t Device::pack_binding_shift(uint64_t key) const {
+    const StageReflectionIndex* refl = options_.stage_reflection.get();
+    if (refl == nullptr) {
+        return 0;
+    }
+    const auto it = refl->find(key);
+    return it != refl->end() ? it->second.group0_binding_shift : 0;
+}
+
 uint32_t Device::pack_module_locked(uint64_t key, GpuShaderStage stage) {
-    return module_locked(key, stage, pack_key_code(key));
+    return module_locked(key, stage, pack_key_code(key, pack_binding_shift(key)));
 }
 
 bool Device::prewarm_pack_modules(uint32_t kind, uint64_t key0, uint64_t key1) {
@@ -4946,6 +5901,23 @@ bridge::PrewarmPipelineResult Device::prewarm_pipeline(uint32_t task_id, uint32_
     if (!options_.shader_pack || !decode_prewarm_pipeline_desc(detail.data(), detail.size(), &desc) ||
         desc.kind != kind || desc.pack_key0 != key0 || desc.pack_key1 != key1) {
         return Result::Failed;
+    }
+    if (kind != kPrewarmKindCompute && key1 != 0 && pack_binding_shift(key1) != 0 && desc.has_layout) {
+        // A warm list recorded before the fragment stage was renumbered holds a layout for the old
+        // numbers: leave that pipeline to the title's own (reflected) request.
+        const StageReflection& ps = options_.stage_reflection->at(key1);
+        for (const ReflectedBinding& b : ps.bindings) {
+            if (b.group != 0) {
+                continue;
+            }
+            const bool listed =
+                !desc.layout.groups.empty() &&
+                std::any_of(desc.layout.groups[0].bindings.begin(), desc.layout.groups[0].bindings.end(),
+                            [&](const bridge::LayoutBinding& lb) { return lb.entry.binding == b.binding; });
+            if (!listed) {
+                return Result::Failed;
+            }
+        }
     }
     if (!prewarm_pack_modules(kind, key0, key1)) {
         return Result::Failed;
@@ -5191,7 +6163,11 @@ HResult Device::create_mesh_pso(const GuestGraphicsPipelineStateDesc& g, const G
                                    JoinOptions{options_.bridge.binding_arrays, kMeshUserDataBase});
     bridge::PipelineLayoutDesc draw_layout;
     const auto ps_refl = ps_key != 0 ? refl->find(ps_key) : refl->end();
-    if (ok && ps_refl != refl->end()) {
+    if (ok && ps_id == 0) {
+        // Depth-only / shadow mesh pass: draw_vs only reads @group(3) mesh output and binds
+        // nothing from the root signature (one empty group keeps plans_ non-empty for extend()).
+        draw_layout.groups.resize(1);
+    } else if (ok && ps_refl != refl->end()) {
         ok = join_pipeline_layout(rs->signature().desc(), /*compute=*/false,
                                   {{GpuShaderStageBits::Fragment, &ps_refl->second}}, &draw_layout, &report, nullptr,
                                   JoinOptions{options_.bridge.binding_arrays});
@@ -5215,7 +6191,8 @@ HResult Device::create_mesh_pso(const GuestGraphicsPipelineStateDesc& g, const G
         register_shader_module(stage_identity, module_for(ms_key, GpuShaderStage::Compute, pack_key_code(ms_key)));
         register_shader_module(draw_vs, module_for(draw_vs, GpuShaderStage::Vertex, bridge::mesh_draw_vertex_wgsl(output)));
         if (ps_id != 0) {
-            register_shader_module(ps_id, module_for(ps_key, GpuShaderStage::Fragment, pack_key_code(ps_key)));
+            register_shader_module(ps_id, module_for(ps_key, GpuShaderStage::Fragment,
+                                                     pack_key_code(ps_key, pack_binding_shift(ps_key))));
         }
         if (pack_layouts_.insert({stage_identity, 0}).second) {
             bridge_->register_pipeline_layout(stage_identity, 0, std::move(stage_layout));

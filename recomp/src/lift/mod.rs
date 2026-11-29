@@ -292,6 +292,10 @@ pub const HELPER_TRAP: &str = "__playgta6_trap";
 /// Entry counter of a function in a build's `--probe-functions` list (called with the state and the
 /// function's entry VA; the runtime tallies it). Emitted only for listed functions.
 pub const HELPER_PROBE_HIT: &str = "__playgta6_probe_hit";
+/// Exit hook of a function in a build's `--probe-functions` list (called with the state and the
+/// function's entry VA on every return path, after a tail call has returned; the runtime pairs it
+/// with the entry and reads `rax`/`xmm0`). Emitted only for listed functions.
+pub const HELPER_PROBE_EXIT: &str = "__playgta6_probe_exit";
 /// Runtime `cpuid`: `void (ptr state)` (see the module docs for the contract).
 pub const HELPER_CPUID: &str = "__playgta6_cpuid";
 /// Runtime `rdtsc`: `void (ptr state)` (see the module docs for the contract).
@@ -428,6 +432,44 @@ impl LiftedFunction {
         }
     }
 
+    /// Calls [`HELPER_PROBE_EXIT`] before every `ret void` that is a normal return (a `ret`, the
+    /// shared `ret_epilog`, a tail call out), so the runtime sees the return value in `rax`/`xmm0`.
+    /// A tail call out (`tail call @callee; ret void`) becomes a plain call followed by the hook:
+    /// the hook has to run after the callee returned. The `unwind` returns of a pending context
+    /// restore get no hook (no value is returned; the runtime drops the unpaired entry). Idempotent.
+    pub fn insert_exit_probe(&mut self) {
+        if !self.support.insert(Support::ProbeExit) {
+            return;
+        }
+        let hook = format!("  call void @{HELPER_PROBE_EXIT}(ptr %state, i64 {})\n", self.entry);
+        let mut out = String::with_capacity(self.ir.len() + 256);
+        let mut label = "entry";
+        let mut prev_tail: Option<usize> = None;
+        for line in self.ir.split_inclusive('\n') {
+            let t = line.trim_end();
+            if !line.starts_with(' ') && t.ends_with(':') {
+                label = &t[..t.len() - 1];
+                prev_tail = None;
+            }
+            if t == "  ret void" && !matches!(label, "unwind" | "unwind_leave") {
+                if let Some(at) = prev_tail.take() {
+                    out.replace_range(at..at + "tail ".len(), "");
+                }
+                out.push_str(&hook);
+            }
+            prev_tail = if t.starts_with("  tail call void @sub_")
+                || t.starts_with(&format!("  tail call void @{HELPER_INDIRECT_CALL}("))
+            {
+                Some(out.len() + 2)
+            } else {
+                None
+            };
+            out.push_str(line);
+        }
+        self.ir = out;
+        self.tiny_leaf = false;
+    }
+
     /// Whether the function contains atomic instructions (its module needs a shared memory).
     pub fn uses_atomics(&self) -> bool {
         self.support.contains(&Support::Atomics)
@@ -463,6 +505,8 @@ enum Support {
     GuestBase,
     /// The [`HELPER_PROBE_HIT`] declaration.
     Probe,
+    /// The [`HELPER_PROBE_EXIT`] declaration.
+    ProbeExit,
     /// R19 memory models ([`memory`]): a delta table or a guest-memory runtime helper.
     Memory(memory::Decl),
 }
@@ -586,6 +630,29 @@ pub struct ShardDispatch<'a> {
     pub external_entries: &'a HashSet<u64>,
 }
 
+// Only lines containing an opening brace can match an untagged definition.
+// Skip the rest of each such line after inspecting it, even if it has many braces.
+fn has_untagged_definition(text: &str) -> bool {
+    let mut remaining = text;
+    while let Some(brace) = remaining.find('{') {
+        let line_start = remaining[..brace].rfind('\n').map_or(0, |i| i + 1);
+        let end = remaining[brace..].find('\n').map(|i| brace + i);
+        let mut line = &remaining[line_start..end.unwrap_or(remaining.len())];
+        // str::lines removes a CR only when it precedes a newline.
+        if end.is_some() {
+            line = line.strip_suffix('\r').unwrap_or(line);
+        }
+        if line.starts_with("define ") && line.ends_with(" {") && !line.ends_with(" #0 {") {
+            return true;
+        }
+        match end {
+            Some(i) => remaining = &remaining[i + 1..],
+            None => break,
+        }
+    }
+    false
+}
+
 /// Emits a complete `.ll` module: target info, guest state type, runtime helper declarations,
 /// declarations for called functions that are not part of the module, required intrinsics and
 /// internal helpers, then all function definitions sorted by entry address.
@@ -693,6 +760,12 @@ pub fn emit_module_with_dispatch(
                     "declare void @{HELPER_PROBE_HIT}(ptr noundef, i64 noundef)"
                 );
             }
+            Support::ProbeExit => {
+                let _ = writeln!(
+                    out,
+                    "declare void @{HELPER_PROBE_EXIT}(ptr noundef, i64 noundef)"
+                );
+            }
             Support::GuestBase => {
                 let _ = writeln!(out, "@{GUEST_BASE_SYMBOL} = external global i64, align 8");
             }
@@ -720,6 +793,21 @@ pub fn emit_module_with_dispatch(
         };
         out.push('\n');
         out.push_str(text);
+    }
+    // The variable header/helpers are already emitted. Reserve known definitions
+    // plus final attributes/metadata and a bound for dispatcher text and linkage.
+    let function_bytes = sorted.iter().fold(0usize, |n, f| {
+        n.saturating_add(f.ir.len()).saturating_add(1)
+    });
+    let dispatch_bytes = dispatch.map_or(0, |d| {
+        sorted.iter().enumerate().fold(d.dispatcher_symbol.len(), |n, (i, f)| {
+            // 72 fixed dispatcher bytes + at most 22 linkage bytes, and three indices.
+            let digits = i.checked_ilog10().unwrap_or(0) as usize + 1;
+            n.saturating_add(f.symbol.len()).saturating_add(94 + 3 * digits)
+        })
+    });
+    if function_bytes.saturating_add(dispatch_bytes) > out.capacity() {
+        out.reserve(function_bytes.saturating_add(dispatch_bytes).saturating_add(1024));
     }
     for func in &sorted {
         out.push('\n');
@@ -795,10 +883,7 @@ pub fn emit_module_with_dispatch(
         None => LIFTED_FUNCTION_ATTRIBUTES.to_string(),
         Some(extra) => module_attributes(extra),
     };
-    if out
-        .lines()
-        .any(|l| l.starts_with("define ") && l.ends_with(" {") && !l.ends_with(" #0 {"))
-    {
+    if has_untagged_definition(&out) {
         let mut tagged = String::with_capacity(out.len() + 64);
         for line in out.lines() {
             if line.starts_with("define ") && line.ends_with(" {") && !line.ends_with(" #0 {") {
@@ -822,3 +907,49 @@ pub fn emit_module_with_dispatch(
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod attribute_preflight_tests {
+    use super::has_untagged_definition;
+
+    fn reference(text: &str) -> bool {
+        text.lines().any(|line| {
+            line.starts_with("define ") && line.ends_with(" {") && !line.ends_with(" #0 {")
+        })
+    }
+
+    #[test]
+    fn preflight_matches_line_semantics() {
+        let lines = [
+            "",
+            "define void @f() {",
+            "define void @f() #0 {",
+            " define void @f() {",
+            "define x { #0 {",
+            "{ { {",
+            "é{",
+            "define x {\r",
+            "define x {\r\n",
+        ];
+        let endings = ["", "\n", "\r\n", "\r"];
+        for a in lines {
+            for b in lines {
+                for sep in endings {
+                    for end in endings {
+                        let input = format!("{a}{sep}{b}{end}");
+                        assert_eq!(
+                            has_untagged_definition(&input),
+                            reference(&input),
+                            "{input:?}"
+                        );
+                    }
+                }
+            }
+        }
+        let pathological = format!("{}\ndefine x #0 {{\n", "{".repeat(100_000));
+        assert_eq!(
+            has_untagged_definition(&pathological),
+            reference(&pathological)
+        );
+    }
+}

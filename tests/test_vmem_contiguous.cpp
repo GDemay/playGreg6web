@@ -720,6 +720,130 @@ void test_write_batch() {
     for (uint64_t off : {uint64_t{1}, uint64_t{9}, uint64_t{12}}) {
         CHECK(std::find(pages.begin(), pages.end(), off * kWrittenPageSize) != pages.end());
     }
+
+    // #663: a peek reader (bound-texture sync) inside a batch is served from the batch's collect, no
+    // GetWriteWatch of its own: it sees every write made before the batch, a write made during it
+    // at its next take after the batch, and a write between two batches inside the second one.
+    WriteCursor peeker;
+    peeker.peek_watch = true;
+    take_written_pages(p, 64 * 1024, &peeker, &pages);
+    take_written_pages(p, 64 * 1024, &x, &pages);  // (collects what is pending)
+    pages.clear();
+    take_written_pages(p, 64 * 1024, &peeker, &pages);
+    pages.clear();
+    CHECK(take_written_pages(p, 64 * 1024, &peeker, &pages) && pages.empty());
+    for (int round = 0; round < 3; ++round) {
+        const uint64_t before = static_cast<uint64_t>(3 + round);
+        const uint64_t during = static_cast<uint64_t>(10 + round);
+        p[before * kWrittenPageSize] = static_cast<uint8_t>(round + 1);  // between two batches
+        {
+            std::vector<std::pair<uintptr_t, uintptr_t>> ranges{{base, base + 64 * 1024}};
+            const WriteBatch batch(&ranges);
+            pages.clear();
+            CHECK(take_written_pages(p, 64 * 1024, &peeker, &pages));
+            CHECK(pages == (std::vector<uint64_t>{before * kWrittenPageSize}));
+            p[during * kWrittenPageSize] = 1;  // after the collect: reported once the batch is gone
+            pages.clear();
+            CHECK(take_written_pages(p, 64 * 1024, &peeker, &pages) && pages.empty());
+            // The flush cursor sees the pre-batch write too (one collect fans out to every reader).
+            pages.clear();
+            CHECK(take_written_pages(p, 64 * 1024, &x, &pages));
+            CHECK(std::find(pages.begin(), pages.end(), before * kWrittenPageSize) != pages.end());
+        }
+        pages.clear();
+        CHECK(take_written_pages(p, 64 * 1024, &peeker, &pages));
+        CHECK(std::find(pages.begin(), pages.end(), during * kWrittenPageSize) != pages.end());
+        take_written_pages(p, 64 * 1024, &x, &pages);  // (stamps it; the peeker may see it once more)
+        pages.clear();
+        take_written_pages(p, 64 * 1024, &peeker, &pages);
+    }
+}
+
+// The OS collect of written pages is exact however it is split: more written pages than one
+// GetWriteWatch output array holds are all reported (the next call resumes after the last page), a
+// batch walks its ranges and not the untracked gap between two far-apart ones, and a write in that
+// gap still reaches every reader that takes it later.
+void test_write_batch_exact_pages() {
+    set_write_tracking(true);
+    VirtualMemoryArena arena;
+    set_write_tracking(false);
+    constexpr uint64_t kSize = 32ull << 20;
+    const uint64_t a = arena.reserve(0, kSize);
+    CHECK(a != 0);
+    CHECK(arena.commit(a, kSize, PageProtect::ReadWrite));
+    uint8_t* p = arena.host_ptr(a, kSize);
+    CHECK(p != nullptr);
+    if (p == nullptr) {
+        return;
+    }
+    const uintptr_t base = reinterpret_cast<uintptr_t>(p);
+    WriteCursor x;
+    WriteCursor y;
+    std::vector<uint64_t> pages;
+    take_written_pages(p, kSize, &x, &pages);  // (a fresh cursor's first take only positions it)
+    take_written_pages(p, kSize, &y, &pages);
+    if (!take_written_pages(p, kSize, &x, &pages)) {
+        return;  // not a write-watched host
+    }
+    take_written_pages(p, kSize, &y, &pages);
+    const auto all_pages = [&](WriteCursor* c) {
+        std::vector<uint64_t> got;
+        CHECK(take_written_pages(p, kSize, c, &got));
+        std::sort(got.begin(), got.end());
+        got.erase(std::unique(got.begin(), got.end()), got.end());
+        return got;
+    };
+    all_pages(&x);
+    all_pages(&y);
+
+    // 6000 written pages in one range (more than one output array), with and without a batch.
+    std::vector<uint64_t> want;
+    for (uint64_t i = 0; i < 6000; ++i) {
+        const uint64_t page = i < 5000 ? i : 5000 + (i - 5000) * 3;
+        want.push_back(page * kWrittenPageSize);
+    }
+    for (int round = 0; round < 2; ++round) {
+        for (uint64_t off : want) {
+            p[off] = static_cast<uint8_t>(round + 1);
+        }
+        if (round == 0) {
+            std::vector<std::pair<uintptr_t, uintptr_t>> ranges{{base, base + kSize}};
+            const WriteBatch batch(&ranges);
+            CHECK(all_pages(&x) == want);
+        } else {
+            CHECK(all_pages(&x) == want);  // the take's own collect
+        }
+        CHECK(all_pages(&y) == want);
+        CHECK(all_pages(&x).empty());
+    }
+
+    // Two small ranges 4 MiB apart: the batch walks 8 pages in 2 calls, not the gap.
+    const uintptr_t r2 = base + (4ull << 20);
+    std::vector<std::pair<uintptr_t, uintptr_t>> ranges{{base, base + 4 * kWrittenPageSize},
+                                                        {r2, r2 + 4 * kWrittenPageSize}};
+    p[1 * kWrittenPageSize] = 3;
+    p[(2ull << 20) + 5 * kWrittenPageSize] = 3;  // in the gap
+    p[(r2 - base) + 2 * kWrittenPageSize] = 3;
+    {
+        std::vector<std::pair<uintptr_t, uintptr_t>> collect = ranges;
+        uint64_t calls0 = 0, bytes0 = 0, calls1 = 0, bytes1 = 0;
+        thread_write_watch_stats(&calls0, &bytes0);
+        const WriteBatch batch(&collect);
+        thread_write_watch_stats(&calls1, &bytes1);
+        CHECK(calls1 - calls0 == 2);
+        CHECK(bytes1 - bytes0 == 8 * kWrittenPageSize);
+        std::vector<uintptr_t> taken;
+        std::vector<uint8_t> ok;
+        take_written_pages_ranges(ranges, &x, &taken, &ok);
+        CHECK(ok == (std::vector<uint8_t>{1, 1}));
+        std::sort(taken.begin(), taken.end());
+        CHECK(taken == (std::vector<uintptr_t>{base + 1 * kWrittenPageSize, r2 + 2 * kWrittenPageSize}));
+    }
+    // The gap write was not consumed by the batch: both readers are told it.
+    const std::vector<uint64_t> gap{(2ull << 20) + 5 * kWrittenPageSize};
+    CHECK(all_pages(&x) == gap);
+    CHECK(all_pages(&y) == (std::vector<uint64_t>{1 * kWrittenPageSize, (2ull << 20) + 5 * kWrittenPageSize,
+                                                   (r2 - base) + 2 * kWrittenPageSize}));
 }
 
 void test_mem_reset_and_reclaim_telemetry() {
@@ -1147,6 +1271,69 @@ void test_lazy_commit_concurrent_stress() {
     CHECK(arena.committed_bytes() == 0 && arena.host_committed_bytes() == 0 && arena.lazy_deferred_bytes() == 0);
 }
 
+// Differential first-fit model: variable sizes, exact hints, holes and exhaustion.
+void test_first_fit_prefix() {
+    constexpr uint64_t gran = kAllocationGranularity;
+    {
+        VirtualMemoryArena holes(kDefaultArenaBase, 16 * gran);
+        CHECK(holes.reserve(kDefaultArenaBase + gran, gran) == kDefaultArenaBase + gran);
+        CHECK(holes.reserve(0, 2 * gran) == kDefaultArenaBase + 2 * gran);
+        CHECK(holes.reserve(0, gran) == kDefaultArenaBase);
+        CHECK(holes.release(kDefaultArenaBase + gran));
+        CHECK(holes.reserve(0, gran) == kDefaultArenaBase + gran);
+    }
+    {
+        VirtualMemoryArena placeholders(kDefaultArenaBase, 16 * gran);
+        const auto ph = kMemReserve | kMemReservePlaceholder;
+        const auto base = placeholders.virtual_alloc(0, 2 * gran, ph, PageProtect::NoAccess);
+        CHECK(base == kDefaultArenaBase);
+        CHECK(placeholders.virtual_alloc(0, 2 * gran, ph, PageProtect::NoAccess) == base + 2 * gran);
+        // Coalesce over the lazy cursor; the predecessor now contains it.
+        CHECK(placeholders.virtual_free(base, 4 * gran, kMemRelease | kMemCoalescePlaceholders));
+        CHECK(placeholders.reserve(0, gran) == base + 4 * gran);
+        CHECK(placeholders.virtual_free(base, gran, kMemRelease | kMemPreservePlaceholder));
+        CHECK(placeholders.virtual_free(base + gran, gran, kMemRelease | kMemPreservePlaceholder));
+        CHECK(placeholders.virtual_free(base + gran, 0, kMemRelease));
+        CHECK(placeholders.reserve(0, gran) == base + gran);
+    }
+    constexpr size_t slots = 128;
+    VirtualMemoryArena arena(kDefaultArenaBase, slots * gran);
+    std::vector<size_t> occupied(slots, 0);
+    struct Live { size_t start; size_t count; uint64_t va; };
+    std::vector<Live> live;
+    uint32_t seed = 0x195eac31;
+    auto next = [&] { seed ^= seed << 13; seed ^= seed >> 17; seed ^= seed << 5; return seed; };
+    for (size_t step = 0; step < 6000; ++step) {
+        if (!live.empty() && next() % 3 == 0) {
+            const size_t i = next() % live.size();
+            const auto r = live[i];
+            CHECK(arena.release(r.va));
+            for (size_t k = r.start; k < r.start + r.count; ++k) occupied[k] = 0;
+            live.erase(live.begin() + i);
+            continue;
+        }
+        const size_t count = 1 + next() % 8;
+        const bool hinted = next() % 4 == 0;
+        const size_t hint = next() % slots;
+        size_t expected = slots;
+        for (size_t i = hinted ? hint : 0; i + count <= slots; ++i) {
+            bool free = true;
+            for (size_t k = i; k < i + count; ++k) free &= occupied[k] == 0;
+            if (free) { expected = i; break; }
+            if (hinted) break;
+        }
+        const uint64_t va = arena.reserve(hinted ? kDefaultArenaBase + hint * gran : 0,
+                                          count * gran - kPageSize);
+        CHECK(va == (expected == slots ? 0 : kDefaultArenaBase + expected * gran));
+        if (va != 0 && expected != slots) {
+            for (size_t k = expected; k < expected + count; ++k) occupied[k] = 1;
+            live.push_back({expected, count, va});
+        }
+    }
+    for (const auto& r : live) CHECK(arena.release(r.va));
+    CHECK(arena.reserve(0, slots * gran) == kDefaultArenaBase);
+}
+
 int main() {
     std::printf("test_vmem_contiguous\n");
     test_translation_and_contiguity();
@@ -1157,11 +1344,13 @@ int main() {
     test_placeholders();
     test_exhaustion();
     test_many_reservations();
+    test_first_fit_prefix();
     test_concurrent_reservations();
     test_process_arena();
     test_written_pages();
     test_written_pages_fanout();
     test_write_batch();
+    test_write_batch_exact_pages();
     test_mem_reset_and_reclaim_telemetry();
     test_lookup_cache_consistency();
     test_held_pointer_blocks_decommit();

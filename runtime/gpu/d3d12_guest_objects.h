@@ -63,9 +63,11 @@
 #include <cstring>
 #include <deque>
 #include <functional>
+#include <list>
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <set>
 #include <span>
 #include <tuple>
@@ -85,6 +87,7 @@
 #include "gpu/log_rate_limiter.h"
 #include "gpu/pso_cache.h"
 #include "gpu/shader_pack_index.h"
+#include "gpu/storage_reuse_lru.h"
 #include "gpu/small_texture_pool.h"
 #include "gpu/stage_reflection.h"
 #include "gpu/state_bridge.h"
@@ -413,7 +416,9 @@ struct IGraphicsCommandListHost : IDeviceChildHost {
                                        uint64_t rects) = 0;                                          // 48
     virtual void ClearUnorderedAccessView(com::CallContext& ctx) = 0;                                // 49, 50
     virtual void DiscardResource(InterfaceArg<IResourceHost> resource, uint64_t region) = 0;         // 51
-    virtual void QueryOperation(com::CallContext& ctx) = 0;                                          // 52..54
+    virtual void BeginQuery(com::CallContext& ctx) = 0;                                              // 52
+    virtual void EndQuery(com::CallContext& ctx) = 0;                                                // 53
+    virtual void ResolveQueryData(com::CallContext& ctx) = 0;                                        // 54
     virtual void SetPredication(com::CallContext& ctx) = 0;                                          // 55
     virtual void DebugMarker(com::CallContext& ctx) = 0;                                             // 56..58
     // Xbox slots (see d3d12_xs_xbox.h).
@@ -572,6 +577,12 @@ struct TrackedTexture {
     GpuCreateTexture2Payload create{};
     uint32_t host_floor = 0;
     uint64_t host_saved_bytes = 0;
+    // Submissions on their way to the executor that carry packets for this host-reallocatable texture
+    // (has_create): two queues submit in either order, so the allocation is re-created only while none
+    // holds writes for the current one, and `recreate_submission` (in flight with a re-create) keeps
+    // every other submission's writes out until it is submitted (Device::end_submission).
+    uint32_t inflight_writers = 0;
+    uint64_t recreate_submission = 0;
     bool streamable = false;  // created as a reserved (tiled) resource: unmapped levels are not loaded
     // Submission (Device::begin_submission) that last looked at this texture: a texture bound in
     // several bind groups or lists of one ExecuteCommandLists is read and hashed once.
@@ -677,6 +688,53 @@ struct DeviceOptions {
     uint32_t gpu_readback_timeout_ms = 250;
 };
 
+// One PresentX plane of the plain canvas composition (Device::present): its texture and the host
+// texture's format and size as registered when the plane is drawn.
+struct PresentPlaneSource {
+    uint32_t texture_id = 0;
+    pso::WgpuTextureFormat format = pso::WgpuTextureFormat::Undefined;
+    uint32_t width = 0;
+    uint32_t height = 0;
+};
+
+// The composition's objects, created on first use: shader modules, layouts, sampler, one pipeline
+// per (canvas format, blended) and one bind group per (texture, view format). A cached bind group
+// is only reused for the same texture size and format; otherwise it is re-created and the old id
+// is listed in `retired` for the caller to destroy.
+struct PresentBlitCache {
+    uint32_t vs = 0, fs = 0, group_layout = 0, pipeline_layout = 0, sampler = 0;
+    std::unordered_map<uint32_t, uint32_t> pipelines;  // canvas format code << 1 | blended -> pipeline
+    struct Group {
+        uint32_t id = 0;
+        uint32_t texture_id = 0;
+        uint32_t width = 0;
+        uint32_t height = 0;
+        pso::WgpuTextureFormat format = pso::WgpuTextureFormat::Undefined;
+    };
+    std::unordered_map<uint64_t, Group> groups;  // (texture id << 8) | view format -> bind group
+    std::vector<uint32_t> retired;               // replaced bind groups, to destroy
+    std::unordered_set<std::string> logged_layouts;  // compositions logged so far (each once, capped)
+};
+
+// One drawn plane of a composition (for the log and tests).
+struct PresentPlaneDraw {
+    uint32_t texture_id = 0;
+    uint32_t width = 0, height = 0;
+    pso::WgpuTextureFormat format = pso::WgpuTextureFormat::Undefined;
+    uint8_t view_format = 0;  // 0: the texture's own format
+    uint32_t bind_group = 0;
+    bool blended = false;  // premultiplied alpha over the planes below (all but the bottom plane)
+};
+
+// Emits the canvas pass compositing `planes` given top first (PresentX order: plane 0 on top, the
+// last plane at the bottom); planes that are not drawable (id 0, not a filterable colour format)
+// are skipped. The bottom drawable plane is drawn opaque and picks the canvas format, the others
+// are blended over it with premultiplied alpha. Returns the number of planes drawn; `draws`, when
+// given, receives them bottom first.
+uint32_t emit_present_plane_blit(PresentBlitCache& cache, std::span<const PresentPlaneSource> planes,
+                                 const std::function<uint32_t()>& allocate_id, CommandEncoder& enc,
+                                 std::vector<PresentPlaneDraw>* draws = nullptr);
+
 struct DeviceStats {
     uint64_t resources = 0;
     uint64_t heaps = 0;
@@ -706,6 +764,9 @@ struct DeviceStats {
     uint64_t gpu_objects_pending = 0;
     uint64_t gpu_objects_created_on_use = 0;
     uint64_t gpu_objects_never_created = 0;
+    // True when the submit lock stayed held for the whole bounded wait in stats() (a submitter
+    // blocked in a full live pump, ...): the gpu_objects_* fields above are then 0, not read.
+    bool submit_lock_busy = false;
 };
 
 class Resource;
@@ -916,6 +977,10 @@ public:
     size_t relocated_uniform_count() const;
     // O36: textures known only by a view at an address (bounded; least recently used dropped).
     static constexpr size_t kMaxAddressTextures = 2048;
+    // At the cap, this many least recently used are dropped in one pass (one victim scan, one
+    // bind-group invalidation pass): a title whose working set exceeds the cap otherwise paid both
+    // per new texture, seconds per frame in the 3D scene.
+    static constexpr size_t kAddressTextureEvictBatch = 64;
     size_t address_texture_count() const;
     // Storage buffer views at unaligned offsets or address-only GPU VAs (G51): the bytes at
     // [va, va + size) (readable guest/alias memory only) get a 256-byte aligned home (or a
@@ -925,8 +990,28 @@ public:
     bool relocate_storage_buffer(uint64_t va, uint64_t size, uint32_t* buffer_id, uint64_t* offset,
                                  bool require_zero_offset = false);
     size_t relocated_storage_count() const;
+    // Bounds of the storage relocation cache. Past kStorageRelocationSoftEntries a home unused for
+    // three presents is handed to the new range; the cache grows otherwise, up to
+    // kStorageRelocationHardEntries entries or kStorageRelocationHardBytes of homes, where the least
+    // recently used home is evicted even if it is recent. A world frame binds thousands of unaligned
+    // read-only storage views: a hard bound below that working set makes every bind a miss (each one
+    // a fresh copy of up to 16 MiB, and each eviction forces every list that binds a home to resolve
+    // its relocations again), which took 20 s per frame in the in-game load (stall after ~66 s).
+    static constexpr size_t kStorageRelocationSoftEntries = 512;
+    static constexpr size_t kStorageRelocationHardEntries = 65536;
+    static constexpr uint64_t kStorageRelocationHardBytes = uint64_t{1} << 30;
+    // Settled homes a miss looks at for reuse, oldest first, before the least recently used one is dropped.
+    static constexpr size_t kStorageReuseScan = 1024;
+    uint64_t relocated_storage_bytes() const;
+    // Shared (non-dedicated) 4 MiB chunks allocated for small storage relocations (test hook, #2093).
+    size_t relocated_storage_chunk_count() const;
     // #663: true for a buffer that holds storage relocation homes (BridgeOptions::relocation_home).
     bool storage_relocation_home(uint32_t buffer_id) const;
+    // BridgeOptions::storage_homes_unmoved: true when every storage home in `homes` (buffer id,
+    // offset) is still the live home it was when relocation_epoch() read `since_epoch` (not handed
+    // to another range or destroyed since); each one is then marked used, as a relocate_storage_buffer
+    // hit would. False when any of them moved (the caller resolves the bind group again).
+    bool storage_homes_unmoved(const std::pair<uint32_t, uint64_t>* homes, size_t count, uint64_t since_epoch);
     // Index / vertex buffer views at address-only GPU VAs (G58: dynamic guest-RAM ring buffers
     // with no ID3D12Resource): the bytes at [va, va + size) (readable guest/alias memory only, at
     // most 16 MiB) get a dedicated Vertex|Index|CopyDst buffer at offset 0, uploaded immediately
@@ -955,6 +1040,9 @@ public:
     bridge::PrewarmPipelineResult prewarm_pipeline(uint32_t task_id, uint32_t kind, uint64_t key0, uint64_t key1,
                                                    const std::vector<uint8_t>& detail);
     uint32_t pack_module_locked(uint64_t key, GpuShaderStage stage);  // pack_mutex_ held
+    // The @group(0) renumbering of a pack stage (StageReflection::group0_binding_shift; 0 = none): its
+    // modules are created as pack_key_code(key, shift) so they match the joined layouts.
+    uint32_t pack_binding_shift(uint64_t key) const;
     // Module for a pack key (deterministic id, built once) or, for a non-pack key, a sequential id. pack_mutex_ held.
     uint32_t module_locked(uint64_t key, GpuShaderStage stage, const std::string& code);
     // Reflection join failures reported so far (once per pipeline: stage keys + root signature).
@@ -982,7 +1070,10 @@ public:
     // ExecuteCommandLists (changed 4 KiB pages become WriteBuffer packets).
     void track_cpu_buffer(Resource* resource);
     void untrack_cpu_buffer(Resource* resource);
-    void flush_cpu_buffers(CommandEncoder& encoder);
+    // #663: with `submission_batch`, the flush's collect of the OS write bits (os::WriteBatch) is handed
+    // to the caller and lasts for the rest of the submission (the bound-texture takes of the append
+    // phase are then served from it, see texture_watch_index_).
+    void flush_cpu_buffers(CommandEncoder& encoder, std::optional<os::WriteBatch>* submission_batch = nullptr);
     // Dirty-tracked guest texture memory upload (G49b, G64): tracks FNV-1a 64 hashes of the whole
     // source surface and of each subresource, plus layout metadata, for guest-memory-backed GPU
     // textures, and emits one WriteTexture per changed subresource (every mip and array slice of a
@@ -993,7 +1084,8 @@ public:
     void set_detile_fn(DetileFn fn);
     bool sync_bound_texture_memory(uint32_t resource_id, CommandEncoder& encoder);
     // Brackets one ExecuteCommandLists on the calling thread: inside it each tracked texture is
-    // synced at most once (TrackedTexture::synced_submission).
+    // synced at most once (TrackedTexture::synced_submission). end_submission follows the submit
+    // of its packets (TrackedTexture::inflight_writers).
     void begin_submission();
     void end_submission();
     // Marks a texture as the destination of a recorded copy (CopyTextureRegion). The copy writes
@@ -1073,6 +1165,13 @@ public:
     void submit(const CommandEncoder& encoder) { submit(encoder.data(), encoder.size()); }
     // Several byte ranges as one submission (no other submission in between).
     void submit_parts(const std::vector<std::pair<const uint8_t*, size_t>>& parts);
+    // Queues `encoder`'s packets for the start of the next submission (submit_parts / present) instead of
+    // writing them now: never blocks on the sink (the live pump's backpressure), so it may be called
+    // with a device lock held. Every submission that can reference what the packets create or write
+    // (a command list binding a new storage home) is emitted after them.
+    void submit_with_next(const CommandEncoder& encoder);
+    // presents_ without stats()'s bounded wait for the submit lock (hot paths).
+    uint64_t presents() const { return presents_.load(std::memory_order_relaxed); }
     // Present packet (and BeginFrame before the next frame's first submission). `plane_textures`
     // (PresentX planes, plane 0 on top; 0 = no texture) are first drawn into the canvas texture
     // (kGpuSwapchainTextureId) by one pass, each scaled to the full canvas: the last drawable plane
@@ -1106,6 +1205,10 @@ public:
     // True while `id`'s create packet is held.
     bool gpu_object_pending(uint32_t id) const;
 
+    // Never blocks for long: the fields guarded by the submit lock are read only when the lock is
+    // free within kStatsLockWait (fault/stop reports call this while a submitter may sit in a full
+    // live pump holding it); presents/submissions are atomics and always read.
+    static constexpr std::chrono::milliseconds kStatsLockWait{100};
     DeviceStats stats() const;
     void note_bad_argument(const std::string& message);
     // CheckFeatureSupport ids the device does not answer (E_NOTIMPL): id -> times asked; logged once each.
@@ -1138,16 +1241,16 @@ private:
     uint64_t gpu_objects_created_on_use_ = 0;                              // under submit_mutex_
     uint64_t gpu_objects_never_created_ = 0;                               // under submit_mutex_
     bool frame_open_ = false;
-    uint64_t presents_ = 0;
-    uint64_t submissions_ = 0;
-    // Present composition objects (under submit_mutex_), created on first use: shader modules,
-    // layouts, sampler, one pipeline per (canvas format, blended), one bind group per texture.
+    std::atomic<uint64_t> presents_{0};     // written under submit_mutex_, read lock-free by stats()
+    std::atomic<uint64_t> submissions_{0};  // written under submit_mutex_, read lock-free by stats()
+    // submit_with_next: packets for the start of the next submission. A leaf lock (taken under
+    // submit_mutex_ or a device lock, never the other way round).
+    std::mutex next_submission_mutex_;
+    std::vector<uint8_t> next_submission_;
+    void emit_next_submission_locked();  // with submit_mutex_ held
+    // Present composition objects (under submit_mutex_), created on first use (PresentBlitCache).
     uint32_t emit_present_planes(std::span<const uint32_t> plane_textures, CommandEncoder& enc);
-    struct PresentBlit {
-        uint32_t vs = 0, fs = 0, group_layout = 0, pipeline_layout = 0, sampler = 0;
-        std::unordered_map<uint32_t, uint32_t> pipelines;  // canvas format code << 1 | blended -> pipeline
-        std::unordered_map<uint64_t, uint32_t> groups;     // (texture id << 8) | view format -> bind group
-    } present_blit_;
+    PresentBlitCache present_blit_;
     // G79: MSAA resolve pipelines (color float/unorm/srgb & depth), created lazily once per device.
     mutable std::mutex resolve_mutex_;
     struct MsaaResolve {
@@ -1202,13 +1305,15 @@ private:
     mutable std::once_flag mesh_possible_once_;
     mutable bool mesh_possible_ = false;
     std::unique_ptr<PipelineDump> dump_;
+    // (va, size, home bytes)
+    using RelocatedUniformKey = std::tuple<uint64_t, uint64_t, uint64_t>;
     struct RelocatedUniform {
         uint64_t va = 0;
         uint64_t size = 0;  // guest bytes copied; the home is align_up(max(size, binding), 256), zero past them
         uint32_t buffer_id = 0;
         uint64_t offset = 0;
         std::vector<uint8_t> shadow;  // bytes last written (empty: never written)
-        uint64_t last_used_seq = 0;
+        std::list<RelocatedUniformKey>::iterator lru_pos;  // this entry's place in relocation_lru_
         // #1963 page index (under relocation_mutex_): primed = compared after a successful flush
         // take covering its host range, so only compared again when a take reports it written.
         bool primed = false;
@@ -1218,9 +1323,12 @@ private:
     // O36: homes of evicted entries, reused by the next entry of the same (size, home bytes) so the
     // zero tail past `size` stays zero. Bounds relocations_ and the chunks behind it.
     std::map<std::pair<uint64_t, uint64_t>, std::vector<std::pair<uint32_t, uint64_t>>> relocation_free_;
-    uint64_t relocation_seq_ = 0;
-    // (va, size, home bytes)
-    std::map<std::tuple<uint64_t, uint64_t, uint64_t>, RelocatedUniform> relocations_;
+    std::map<RelocatedUniformKey, RelocatedUniform> relocations_;
+    // relocations_ keys, least recently bound first (under relocation_mutex_): a bind moves its key to
+    // the back, so the entry evicted at the cap is the front one (O(1) instead of a scan of the map).
+    std::list<RelocatedUniformKey> relocation_lru_;
+    struct RelocatedStorage;
+    using StorageLru = StorageReuseLru<RelocatedStorage>;
     struct RelocatedStorage {
         uint64_t va = 0;
         uint64_t size = 0;
@@ -1228,14 +1336,21 @@ private:
         uint64_t offset = 0;
         uint64_t slot_capacity = 0;
         uint64_t last_hash = 0;
-        uint64_t last_used_seq = 0;
-        uint64_t last_used_present = 0;  // present_epoch() at the last bind (reuse guard, #663)
+        StorageLru::Node lru_node;  // in storage_relocation_lru_ (bind present, home shape)
+        uint64_t created_epoch = 0;      // relocation_evictions_ when this home took the range
         bool ever_uploaded = false;
         bool dedicated = false;
+        // Placed from bytes read while a flush ran (relocate_storage_buffer reads outside the lock): the
+        // write marks cannot vouch for it, so the next flush hashes it whatever the marks say.
+        bool hash_next_flush = false;
         // Native write tracking of the guest range: with a primed cursor and no page written since the last
         // flush the range is not hashed again (flush_cpu_buffers). Unprimed = hash and arm.
         os::WriteCursor write_cursor;
         bool write_primed = false;
+        // Page index (storage_page_index_, as RelocatedUniform): compared after a successful flush take
+        // covering its host range, so an indexed flush only looks at it again when a take reports it written.
+        bool index_primed = false;
+        uint64_t visit_seq = 0;
     };
     struct RelocatedStorageKey {
         uint64_t va = 0;
@@ -1249,22 +1364,63 @@ private:
     };
     mutable std::mutex storage_relocation_mutex_;
     std::map<RelocatedStorageKey, RelocatedStorage> storage_relocations_;
+    // Host pages -> relocated storage ranges (under storage_relocation_mutex_), for indexed native
+    // flushes; and the skipped entries that uploaded anyway under --flush-crosscheck.
+    HostPageIndex storage_page_index_;
+    std::unordered_set<const void*> crosscheck_storage_;
+    // The storage_relocations_ entries with index_primed == false: with the ones a take reported, the
+    // only storage ranges an indexed flush visits (as uniform_unprimed_).
+    std::unordered_set<RelocatedStorage*> storage_unprimed_;
+    // Live homes by (buffer id << 32 | offset), for storage_homes_unmoved.
+    std::unordered_map<uint64_t, std::map<RelocatedStorageKey, RelocatedStorage>::iterator> storage_home_index_;
+    static uint64_t storage_home_key(uint32_t buffer_id, uint64_t offset) noexcept {
+        return (uint64_t{buffer_id} << 32) | (offset & 0xffffffffull);
+    }
     std::vector<uint32_t> storage_relocation_buffers_;
+    // The ids in storage_relocation_buffers_, under their own lock: storage_relocation_home is asked
+    // per bound buffer while recording and must not wait behind flushes or relocation misses.
+    mutable std::mutex storage_home_ids_mutex_;
+    std::unordered_set<uint32_t> storage_home_ids_;
+    void note_storage_home_buffer(uint32_t buffer_id, bool live);
+    // Slots of evicted small (non-dedicated) homes inside the shared chunks, by capacity: a new small
+    // home takes one (capacity in [need, 2 * need]) before the chunk bump pointer advances, so evicting
+    // and re-creating relocations does not grow the chunks without bound (#2093).
+    std::multimap<uint64_t, std::pair<uint32_t, uint64_t>> storage_relocation_free_;
+    std::map<uint32_t, uint32_t> storage_relocation_chunk_live_;  // shared chunk -> live homes; 0 = destroyed
     uint32_t storage_relocation_buffer_ = 0;
     uint64_t storage_relocation_used_ = 0;
-    uint64_t storage_relocation_seq_ = 0;
+    // storage_relocations_ entries, least recently bound first: a bind moves its node to the back (O(1),
+    // no allocation), eviction takes the front, and the miss path's reuse lookup is indexed (the same
+    // home as a scan of the first kStorageReuseScan nodes). And the bytes of their homes (slot capacities).
+    StorageLru storage_relocation_lru_{kStorageReuseScan};
+    // A bind of `r` (under storage_relocation_mutex_): its node goes to the back with this present.
+    void touch_storage_lru(RelocatedStorage& r, uint64_t present);
+    uint64_t storage_relocation_bytes_ = 0;
     // G66 (#691): uniform / storage relocation homes handed to another range (BridgeOptions::relocation_epoch).
     std::atomic<uint64_t> relocation_evictions_{0};
     struct RelocatedIa {
+        uint64_t va = 0;
+        uint64_t size = 0;
         uint64_t buffer_bytes = 0;   // WebGPU buffer size (guest size rounded up to 4)
         uint32_t buffer_id = 0;
         uint64_t last_hash = 0;
         uint64_t last_used_seq = 0;
         os::WriteCursor write_cursor;  // as RelocatedStorage
         bool write_primed = false;
+        // Page index (ia_page_index_, as RelocatedStorage): compared after a successful flush take
+        // covering its host range, so an indexed flush only looks at it again when a take reports it written.
+        bool index_primed = false;
+        uint64_t visit_seq = 0;
     };
     mutable std::mutex ia_relocation_mutex_;
     std::map<std::pair<uint64_t, uint64_t>, RelocatedIa> ia_relocations_;  // (base GPU VA, size)
+    // Host pages -> relocated IA ranges (under ia_relocation_mutex_), for indexed native flushes;
+    // and the skipped entries that uploaded anyway under --flush-crosscheck.
+    HostPageIndex ia_page_index_;
+    std::unordered_set<const void*> crosscheck_ia_;
+    // The ia_relocations_ entries with index_primed == false: with the ones a take reported, the
+    // only IA ranges an indexed flush visits (as uniform_unprimed_ / storage_unprimed_).
+    std::unordered_set<RelocatedIa*> ia_unprimed_;
     uint64_t ia_relocation_bytes_ = 0;
     uint64_t ia_relocation_seq_ = 0;
     mutable std::mutex pack_mutex_;
@@ -1293,6 +1449,9 @@ private:
     HostPageIndex uniform_page_index_;
     // --flush-crosscheck: skipped entries that uploaded anyway (each must be reported at the next flush).
     std::unordered_set<const void*> crosscheck_buffers_;   // under tracked_mutex_
+    // The tracked_ entries with flush_primed == false (under tracked_mutex_): with the ones a take
+    // reported, the only buffers an indexed flush visits (as uniform_unprimed_ / storage_unprimed_).
+    std::unordered_set<Resource*> tracked_unprimed_;
     std::unordered_set<const void*> crosscheck_uniforms_;  // under relocation_mutex_
     // The relocations_ entries with primed == false (under relocation_mutex_): with the ones a take
     // reported, the only uniform ranges an indexed flush visits.
@@ -1301,19 +1460,77 @@ private:
     os::WriteCursor flush_cursor_{};
     uint64_t flush_seq_ = 0;
     bool page_index_live_ = false;
+    // Bumped when a flush begins and when it ends (odd while one runs; read without flush_mutex_):
+    // relocate_storage_buffer reads a new range's bytes outside its lock and needs to know whether a
+    // flush could have taken the write marks meanwhile.
+    std::atomic<uint64_t> flush_epoch_{0};
     // O36: one pass over the translated window's write marks per flush_cpu_buffers, shared by the
     // tracked buffers and the relocated ranges (under flush_mutex_).
     std::mutex flush_mutex_;
     os::guest_window::MarkPass mark_pass_;
+    // Reusable scratch buffers for flush_cpu_buffers (under flush_mutex_) to avoid per-submission
+    // heap allocations in steady state.
+    std::vector<uint64_t> flush_marked_;
+    std::vector<uint64_t> flush_native_written_;
+    std::vector<uint64_t> flush_dirty_slots_;
+    std::vector<HostPageIndex::Range> flush_take_ranges_;
+    std::vector<HostPageIndex::Range> flush_taken_ok_;
+    std::vector<HostPageIndex::Range> flush_taken_failed_;
+    std::vector<uintptr_t> flush_dirty_pages_;
+    std::vector<std::pair<uintptr_t, uintptr_t>> flush_host_ranges_;
+    std::vector<uint8_t> flush_take_ok_flags_;
+    std::vector<const void*> flush_visit_keys_;
+    std::vector<Resource*> flush_buffer_candidates_;
+    std::vector<RelocatedUniform*> flush_uniform_candidates_;
+    std::vector<RelocatedStorage*> flush_storage_candidates_;
+    // A relocated storage range an indexed flush hashes without storage_relocation_mutex_: taken under
+    // the lock (write marks, cursor), hashed after letting go (and, when changed, encoded straight from
+    // the guest view into the flush's encoder: one copy), applied under it again if the entry is still
+    // the same one (key, address and created_epoch); a stale entry's packets are patched to Nops.
+    struct StorageHashJob {
+        RelocatedStorage* entry = nullptr;
+        uint64_t va = 0, size = 0;
+        bool dedicated = false;
+        uint64_t created_epoch = 0;
+        uint64_t cpu = 0;
+        uintptr_t taken_host = 0;  // host address the cursor was taken at (0: not mapped in one piece)
+        bool ever_uploaded = false;
+        uint64_t last_hash = 0;
+        bool tracked_written = false;  // the write tracking proved pages of the range written since its last upload
+        // Filled without the lock.
+        uintptr_t host = 0;
+        bool read_ok = false;
+        bool changed = false;
+        uint64_t hash = 0;
+        std::vector<uint8_t> bytes;  // the bytes read when the range is not mapped in one piece
+        uint32_t buffer_id = 0;      // the entry's home (fixed for an entry with this created_epoch)
+        uint64_t offset = 0;
+        size_t packets_begin = 0, packets_end = 0;  // its WriteBuffer packets in the flush encoder
+        // Filled when applied.
+        bool upload = false;
+    };
+    std::vector<StorageHashJob> flush_storage_jobs_;  // reused; the first flush_storage_job_count_ are live
+    size_t flush_storage_job_count_ = 0;
+    std::vector<RelocatedIa*> flush_ia_candidates_;
+    std::vector<uint8_t> flush_bytes_scratch_;
     mutable std::mutex tracked_textures_mutex_;
     std::unordered_map<uint32_t, TrackedTexture> tracked_textures_;
     os::guest_window::SlotIndex texture_slot_index_;    // G68: window slot -> resource_id (under tracked_textures_mutex_)
+    // #663: the native watched host range of each texture (TrackedTexture::view_host / view_size), under
+    // tracked_textures_mutex_. Its hulls join the flush's write-bit collect, so a bound texture's take in
+    // the same submission reads the stamps instead of calling GetWriteWatch once per texture.
+    HostPageIndex texture_watch_index_;
+    std::vector<HostPageIndex::Range> flush_texture_hulls_;
     std::unordered_set<uint32_t> copy_destinations_;  // under tracked_textures_mutex_
     struct ReadbackOwned {
         bool valid = false;  // a re-tile has landed and `hash` is its surface hash
         uint64_t va = 0;
         size_t bytes = 0;
         uint64_t hash = 0;
+        // Write tracking position taken before `hash` was last computed or confirmed: a bind that finds
+        // no page written since then skips the surface hash. primed = that take could tell.
+        os::WriteCursor cursor{};
+        bool cursor_primed = false;
     };
     std::unordered_map<uint32_t, ReadbackOwned> readback_owned_;  // under tracked_textures_mutex_
     std::unordered_set<uint32_t> conversion_skipped_;  // under tracked_textures_mutex_: reported once
@@ -1359,6 +1576,7 @@ private:
         SmallTextureShape shape;    // the small texture pool key (gpu/small_texture_pool.h)
     };
     std::unordered_map<AddressTextureKey, AddressTextureEntry, AddressTextureKeyHash> address_textures_;
+    std::unordered_map<uint32_t, AddressTextureKey> address_texture_keys_;  // by id, as address_textures_
     uint64_t address_texture_tick_ = 0;  // under address_textures_mutex_
     // Key hashes of address textures dropped by the LRU (under address_textures_mutex_; cleared when
     // large): a later miss on one of them counts as a re-creation (small_texture_pool stats).
@@ -1382,6 +1600,8 @@ private:
         bool reads(const d3d::DescriptorHeap& heap) const override;
         bool snapshot(const d3d::DescriptorHeap& heap, uint32_t first, uint32_t count,
                       std::vector<uint8_t>* out) const override;
+        // All windows with one guest memory lock acquisition (com::read_guest_many, #663).
+        void snapshot_batch(d3d::SlotWindowBatch* batch) const override;
         d3d::ViewDescriptor view(const d3d::DescriptorHeap& heap, uint32_t index,
                                  d3d::DescriptorRangeType range) const override;
         bool sampler(const d3d::DescriptorHeap& heap, uint32_t index, d3d::SamplerDesc* out) const override;
@@ -1549,11 +1769,18 @@ private:
 class QueryHeap final : public ChildBase<IQueryHeapHost> {
 public:
     static constexpr const char* kComClassName = "ID3D12QueryHeap";
-    QueryHeap(com::Ref<Device> device, const GuestQueryHeapDesc& desc) : ChildBase(std::move(device)), desc_(desc) {}
+    QueryHeap(com::Ref<Device> device, const GuestQueryHeapDesc& desc);
+    ~QueryHeap() override;
     const GuestQueryHeapDesc& desc() const { return desc_; }
+    // The consumer's query set (kGpuOpcodeCreateQuerySet); 0: none (no consumer support or an
+    // unsupported heap type), the heap's queries are then counted and never written.
+    uint32_t query_set_id() const { return query_set_id_; }
+    uint32_t query_set_kind() const { return query_set_kind_; }
 
 private:
     GuestQueryHeapDesc desc_;
+    uint32_t query_set_id_ = 0;
+    uint32_t query_set_kind_ = 0;
 };
 
 class CommandSignature final : public ChildBase<ICommandSignatureHost> {
@@ -1701,12 +1928,26 @@ enum class Work : size_t {
     IndirectExecutionsEmitted,  // G66: draws / indexed draws / dispatches through the clamp pass
     IndirectVertexIndexArgsSkipped,  // ... signatures changing vertex / index buffer views per command (also counted in ...Skipped)
     IndirectRootViewArgsSkipped,     // ... signatures setting root CBV / SRV / UAV addresses per command (also counted in ...Skipped)
+    IndirectMeshSkipped,             // ... mesh dispatch signatures skipped (no emulated mesh PSO bound or bridge rejected; also counted in ...Skipped)
+    IndirectType105Skipped,          // ... Xbox type 105 signatures skipped (no resolved mesh or compute PSO bound or bridge rejected; also counted in ...Skipped)
+    IndirectOtherSkipped,            // ... ExecuteIndirect skipped for any other reason (null/unsupported signature, bad args/stride/alignment, unresolved PSO, rect list, bridge rejected; also counted in ...Skipped)
     TextureUploads,
     TextureSyncViewSkips,    // sync skipped: view-backed range, no page written since the last full check
     TextureSyncViewTracked,  // sync of a wholly view-backed range (skipped or not)
     TextureSyncUntracked,    // sync of a range with a host pointer but no view coverage
+    TextureSyncOwnedChecks,  // binds of a texture whose texels our read-back re-tile wrote
+    TextureSyncOwnedHashSkips,  // ... where no page was written since the last check (no surface hash)
     BufferUploads,
     CopiesSkipped,
+    // Texture-to-texture copies skipped, by reason (each is also counted in CopiesSkipped).
+    CopySkipGateOff,       // CopyTexture packet disabled (gpu_texture_copy() off, e.g. a GPU capture)
+    CopySkipNoGpuTexture,  // source or destination has no GPU texture object
+    CopySkipMsaa,          // multisampled source or destination
+    CopySkipSwapchain,     // swapchain / canvas texture
+    CopySkipDimension,     // different or unsupported dimensions (1D, 2D vs 3D)
+    CopySkipFormat,        // formats not copy-compatible
+    CopySkipOverlap,       // overlapping same-subresource copy
+    CopySkipEmitFailed,    // planned, but the emit step refused it
     ResourcesCreated,
     ResourcesDestroyed,
     // Reflected descriptor-table bindings joined by table slot because the root signature does not
@@ -1727,6 +1968,23 @@ enum class Work : size_t {
     BindGroupCacheHits,
     BindGroupCacheMisses,
     BindGroupsCreated,
+    // #663: why (BridgeStats::bg_miss_* / bind_groups_*; see d3d::BindGroupCache::MissReasons).
+    BindGroupMissFirst,
+    BindGroupMissPlan,
+    BindGroupMissTable,
+    BindGroupMissRootView,
+    BindGroupMissHeapIndex,
+    BindGroupMissOnlyTable,
+    BindGroupMissOnlyRootView,
+    BindGroupMissContent,
+    BindGroupsEmptyCreated,
+    BindGroupsRefreshCreated,
+    BindGroupsSameAsPrev,
+    BindGroupsOffsetsOnly,
+    BindGroupsOffsetsOnlyRoot,
+    BindGroupsMemoryCreated,
+    BindGroupsShared,  // cache misses bound to a live group of the same content (no create)
+    BindGroupsRecreated,  // cache hits re-created: a bound resource retired, a relocation home moved, residency
     PipelinesCreated,
     // Reflected root-descriptor bindings whose user SGPR starts a descriptor table, joined as a
     // table slot (stage_reflection.h, G62 #482), per pipeline state created.
@@ -1781,6 +2039,17 @@ enum class Work : size_t {
     FlushBuffersUntracked,
     FlushUniformsCompared,
     FlushUniformsSkipped,
+    FlushStorageCompared,  // relocated storage ranges looked at / skipped by an indexed flush
+    FlushStorageSkipped,
+    // Storage ranges the tracking proved written since their last upload, by what their hash found.
+    FlushStorageTrackedIdentical,
+    FlushStorageTrackedChanged,
+    // relocate_storage_buffer misses that placed a range, and the present groups / capacity buckets / LRU
+    // nodes their indexed reuse lookups looked at (gpu/storage_reuse_lru.h).
+    StorageRelocationMisses,
+    StorageReuseScanSteps,
+    FlushIaCompared,       // relocated IA (vertex / index) ranges looked at / skipped by an indexed flush
+    FlushIaSkipped,
     FlushCrosscheckLate,
     FlushCrosscheckMisses,
     // Indexed flushes that were not cross-checked: calls and wall time (ns) in flush_cpu_buffers.
@@ -1788,6 +2057,23 @@ enum class Work : size_t {
     FlushIndexedNs,
     FlushBufferNs,   // indexed flush time spent on buffers (take included) / on uniform ranges
     FlushUniformNs,
+    // The flush's up-front collect of the OS write bits (os::WriteBatch): resetting GetWriteWatch calls,
+    // the bytes of range they walked, and its wall time (ns).
+    FlushPrecollectCalls,
+    FlushPrecollectBytes,
+    FlushPrecollectNs,
+    // Query heaps (BeginQuery / EndQuery / ResolveQueryData): calls are counted by D3D12_QUERY_TYPE group.
+    // Occlusion and timestamp heaps run on the consumer's query sets (gpu_queries()); every other result
+    // is left unwritten (never faked), so a title reading it sees whatever the buffer held before.
+    QueryBegins,
+    QueryEnds,
+    QueryResolves,
+    QueryOcclusionOps,  // OCCLUSION (0) and BINARY_OCCLUSION (1)
+    QueryTimestampOps,  // TIMESTAMP (2)
+    QueryOtherOps,      // pipeline statistics, stream output, anything else
+    QueryResultsUnwritten,  // query results a resolve was asked for and could not write
+    QueryPackets,           // begin / end / resolve packets for the consumer's query sets
+    QueryResultsWritten,    // query results resolved into a buffer by the consumer
     Count
 };
 // #1963: how flush_cpu_buffers picks what to compare on native builds. Index (default): only the
@@ -1800,6 +2086,8 @@ FlushMode flush_mode();
 // CrossCheck: only every n-th flush compares everything (default 1: all); the others run as Index.
 void set_flush_crosscheck_every(uint32_t n);
 void count_work(Work w, uint64_t n = 1);
+// The object-reuse counters (bind groups, pipelines, twins) between two snapshots of one bridge's stats.
+void count_object_reuse(const bridge::BridgeStats& a, const bridge::BridgeStats& b);
 uint64_t work_total(Work w);
 const char* work_name(Work w);
 // Bytes the console's D3D12 allocates for a committed resource: the 64 KiB-block surface size

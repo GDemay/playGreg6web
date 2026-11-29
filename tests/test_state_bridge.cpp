@@ -95,11 +95,12 @@ std::vector<GpuOpcode> opcodes(const std::vector<Packet>& packets) {
     return ops;
 }
 
-bridge::BridgeOptions counting_options(uint32_t first_id) {
+bridge::BridgeOptions counting_options(uint32_t first_id, bool share_bind_groups = true) {
     bridge::BridgeOptions o;
     // Atomic: the concurrent-recording case calls the allocator from several threads.
     auto next = std::make_shared<std::atomic<uint32_t>>(first_id);
     o.id_allocator = [next] { return next->fetch_add(1); };
+    o.share_bind_groups = share_bind_groups;
     return o;
 }
 
@@ -159,7 +160,8 @@ struct Scene {
     d3d::RootSignature root_signature;
     std::unique_ptr<bridge::GraphicsPipelineState> pso;
 
-    explicit Scene(uint32_t first_id = 1000) : device(heaps, counting_options(first_id), &states) {
+    explicit Scene(uint32_t first_id = 1000, bool share_bind_groups = true)
+        : device(heaps, counting_options(first_id, share_bind_groups), &states) {
         rtv_heap = make_heap(heaps, d3d::DescriptorHeapType::Rtv, 4, false);
         dsv_heap = make_heap(heaps, d3d::DescriptorHeapType::Dsv, 2, false);
         srv_heap = make_heap(heaps, d3d::DescriptorHeapType::CbvSrvUav, 8, true);
@@ -567,6 +569,33 @@ void test_bind_group_rebuild_and_retire() {
     }
     CHECK((list.diagnostics() & bridge::BridgeDiag::NullBinding) != 0);
     list.Close();
+}
+
+// unregister_resources: a batch (an LRU dropping many textures at once) retires every id and drops
+// the cached groups over any of them, like one unregister_resource per id.
+void test_unregister_resources_batch() {
+    Scene scene;
+    gpu::CommandEncoder enc;
+    bridge::CommandListBridge list(scene.device, enc);
+    scene.bind_root(list);
+    const d3d::CpuDescriptorHandle rtv0 = scene.rtv(0);
+    list.OMSetRenderTargets(1, &rtv0, false, nullptr);
+    list.DrawInstanced(3, 1, 0, 0);
+    list.Close();
+
+    const uint32_t ids[] = {Scene::kAlbedo2, 0u, Scene::kAlbedo};
+    scene.device.unregister_resources(ids);
+    CHECK(scene.device.retired(Scene::kAlbedo2));
+    CHECK(scene.device.retired(Scene::kAlbedo));
+    const size_t mark = enc.size();
+    list.Reset(nullptr);
+    scene.bind_root(list);
+    list.OMSetRenderTargets(1, &rtv0, false, nullptr);
+    list.DrawInstanced(3, 1, 0, 0);
+    list.Close();
+    const std::vector<Packet> p = decode(enc, mark);
+    CHECK(std::any_of(p.begin(), p.end(), [](const Packet& x) { return x.opcode == GpuOpcode::CreateBindGroup2; }));
+    CHECK(list.stats().bind_groups_resource_retired == 1);
 }
 
 // G66 (#691): the title releases a texture and leaves its descriptor in the heap. The descriptor
@@ -1894,6 +1923,98 @@ void test_identical_draws_create_no_new_objects() {
     CHECK(many.stats.bind_group_cache_hits == one.stats.bind_group_cache_hits + 63);
 }
 
+// #663: a descriptor table moved to another heap slot holding the same descriptor (a ring-allocated
+// table) misses the cache under its new key but builds the same entries: it binds the live group
+// instead of creating another. The group is destroyed once, with the last cache entry naming it.
+void test_identical_tables_share_one_bind_group() {
+    const auto bind_groups = [](const std::vector<Packet>& p, GpuOpcode op) {
+        std::vector<uint32_t> ids;
+        for (const Packet& pk : p) {
+            if (pk.opcode == op) {
+                ids.push_back(op == GpuOpcode::CreateBindGroup2 ? pod<GpuCreateBindGroup2Payload>(pk).id
+                              : op == GpuOpcode::SetBindGroup2  ? pod<GpuSetBindGroup2Payload>(pk).bind_group_id
+                                                                : pod<GpuDestroyResourcePayload>(pk).id);
+            }
+        }
+        return ids;
+    };
+    for (const bool share : {true, false}) {
+        Scene scene(1000, share);
+        scene.write_albedo_srv(Scene::kAlbedo, 1);  // slot 1: the same descriptor as slot 0
+        scene.write_albedo_srv(Scene::kAlbedo2, 2);
+        gpu::CommandEncoder enc;
+        bridge::CommandListBridge list(scene.device, enc);
+        scene.bind_root(list);
+        const d3d::CpuDescriptorHandle rtv0 = scene.rtv(0);
+        list.OMSetRenderTargets(1, &rtv0, false, nullptr);
+        for (const uint32_t slot : {0u, 1u, 0u, 1u}) {
+            CHECK(list.SetGraphicsRootDescriptorTable(0, scene.srv_heap->gpu_handle(slot)) == d3d::Status::Ok);
+            list.DrawInstanced(3, 1, 0, 0);
+        }
+        std::vector<Packet> p = decode(enc);
+        const std::vector<uint32_t> created = bind_groups(p, GpuOpcode::CreateBindGroup2);
+        CHECK(list.stats().draws == 4);
+        CHECK(list.stats().bind_group_cache_misses == 2);  // slots 0 and 1: two keys either way
+        if (share) {
+            CHECK(created.size() == 1);
+            CHECK(list.stats().bind_groups_created == 1 && list.stats().bind_groups_shared == 1);
+            // One SetBindGroup: every draw binds the same group (not over descriptor memory: the
+            // entries are not told apart).
+            CHECK(bind_groups(p, GpuOpcode::SetBindGroup2).size() == 1);
+        } else {
+            CHECK(created.size() == 2);
+            CHECK(list.stats().bind_groups_created == 2 && list.stats().bind_groups_shared == 0);
+        }
+        CHECK(list.cached_bind_group_count() == 2);
+
+        // Slot 1 rewritten to another texture: its entry rebuilds to new entries (a new group); the
+        // shared group stays for slot 0, which still hits.
+        scene.write_albedo_srv(Scene::kAlbedo2, 1);
+        size_t mark = enc.size();
+        CHECK(list.SetGraphicsRootDescriptorTable(0, scene.srv_heap->gpu_handle(1)) == d3d::Status::Ok);
+        list.DrawInstanced(3, 1, 0, 0);
+        p = decode(enc, mark);
+        const std::vector<uint32_t> rebuilt = bind_groups(p, GpuOpcode::CreateBindGroup2);
+        CHECK(rebuilt.size() == 1);
+        CHECK(bind_groups(p, GpuOpcode::DestroyResource).size() == (share ? 0u : 1u));
+        mark = enc.size();
+        CHECK(list.SetGraphicsRootDescriptorTable(0, scene.srv_heap->gpu_handle(0)) == d3d::Status::Ok);
+        list.DrawInstanced(3, 1, 0, 0);
+        p = decode(enc, mark);
+        CHECK(bind_groups(p, GpuOpcode::CreateBindGroup2).empty());
+        CHECK(bind_groups(p, GpuOpcode::SetBindGroup2) == std::vector<uint32_t>{created[0]});
+        // Slot 2 holds kAlbedo2 as slot 1 does now: shares the rebuilt group.
+        mark = enc.size();
+        CHECK(list.SetGraphicsRootDescriptorTable(0, scene.srv_heap->gpu_handle(2)) == d3d::Status::Ok);
+        list.DrawInstanced(3, 1, 0, 0);
+        p = decode(enc, mark);
+        CHECK(bind_groups(p, GpuOpcode::CreateBindGroup2).size() == (share ? 0u : 1u));
+        list.Close();
+
+        // Retiring kAlbedo evicts the one entry over it: the first group is destroyed exactly once.
+        // Retiring kAlbedo2 evicts both entries naming the rebuilt group: destroyed once too.
+        const size_t deferred = scene.device.deferred_destroy_count();
+        scene.device.unregister_resource(Scene::kAlbedo);
+        CHECK(scene.device.deferred_destroy_count() == deferred + 1);
+        scene.device.unregister_resource(Scene::kAlbedo2);
+        CHECK(scene.device.deferred_destroy_count() == deferred + (share ? 2u : 3u));
+        CHECK(list.cached_bind_group_count() == 0);
+
+        // A new recording re-creates what it needs (the retired ids are never bound again).
+        mark = enc.size();
+        list.Reset(nullptr);
+        scene.write_albedo_srv(Scene::kAlbedo, 0);
+        scene.bind_root(list);
+        list.OMSetRenderTargets(1, &rtv0, false, nullptr);
+        list.DrawInstanced(3, 1, 0, 0);
+        list.Close();
+        p = decode(enc, mark);
+        const std::vector<uint32_t> fresh = bind_groups(p, GpuOpcode::CreateBindGroup2);
+        CHECK(fresh.size() == 1 && std::find(created.begin(), created.end(), fresh[0]) == created.end() &&
+              fresh[0] != rebuilt[0]);
+    }
+}
+
 // Several recording threads share one device: pipelines, layouts, samplers and the root constant ring
 // are created exactly once across all streams.
 void test_concurrent_command_lists() {
@@ -2634,6 +2755,15 @@ void test_memory_backed_tables() {
     uint64_t relocation_epoch = 0;
     options.relocation_epoch = [&relocation_epoch] { return relocation_epoch; };
     options.relocation_home = [](uint32_t buffer_id) { return buffer_id == kCb; };
+    // The per-home check: told which homes the group binds and since which epoch.
+    bool homes_moved = true;
+    std::vector<std::pair<uint32_t, uint64_t>> homes_asked;
+    uint64_t homes_since = ~uint64_t{0};
+    options.storage_homes_unmoved = [&](const std::pair<uint32_t, uint64_t>* homes, size_t count, uint64_t since) {
+        homes_asked.assign(homes, homes + count);
+        homes_since = since;
+        return !homes_moved;
+    };
     bridge::StateBridgeDevice device(heaps, options, &states);
     constexpr uint64_t kVs = 0xD1, kPs = 0xD2, kCbVa = 0x10000, kTextureVa = 0x7E00'0001'0000ull;
     device.register_texture(kTarget, {pso::DxgiFormat::B8G8R8A8_UNORM, 64, 64, 1, 1, 1, GpuTextureDimension::Dim2D, false});
@@ -2777,7 +2907,19 @@ void test_memory_backed_tables() {
     // #663: same words, but a relocation home was handed to another range: resolved again once.
     ++relocation_epoch;
     CHECK(list.refresh_memory_bind_groups(prelude) == 1);
+    CHECK(homes_since == relocation_epoch - 1 && homes_asked.size() == 1 && homes_asked[0].first == kCb &&
+          homes_asked[0].second == 0x100);
     CHECK(list.refresh_memory_bind_groups(prelude) == 0);
+    // Another range's home was handed on, the group's own homes were not: nothing to rebuild.
+    homes_moved = false;
+    homes_asked.clear();
+    ++relocation_epoch;
+    CHECK(list.refresh_memory_bind_groups(prelude) == 0);
+    CHECK(homes_asked.size() == 1 && homes_since == relocation_epoch - 1);
+    homes_asked.clear();
+    CHECK(list.refresh_memory_bind_groups(prelude) == 0);
+    CHECK(homes_asked.empty());  // epoch unchanged: not asked
+    homes_moved = true;
 
     // Words the runtime cannot read as a descriptor bind null.
     const uint32_t link[8] = {9, 0, 0, 0, 0, 0, 0, 0};
@@ -2806,6 +2948,66 @@ void test_memory_backed_tables() {
     CHECK(list2.stats().bind_groups_created == 2 && list2.stats().memory_bind_groups == 2);
     e = last_bind_group_entry(enc2);
     CHECK(e.offset == 0x300);
+
+    // #663: two table slots holding the same words build one group (shared), each entry bound by a
+    // SetBindGroup2 of its own. One slot's words change before execution: that entry gets a group of
+    // its own, the other keeps the shared one.
+    bridge::constant_buffer_words(kCbVa + 0x500, 16, cb);
+    memory.write(5, cb, sizeof(cb));
+    memory.write(6, cb, sizeof(cb));
+    gpu::CommandEncoder enc3;
+    bridge::CommandListBridge list3(device, enc3);
+    CHECK(list3.SetDescriptorHeaps(1, visible) == d3d::Status::Ok);
+    CHECK(list3.SetGraphicsRootSignature(&root) == d3d::Status::Ok);
+    list3.SetPipelineState(state.get());
+    list3.IASetPrimitiveTopology(pso::D3DPrimitiveTopology::TriangleList);
+    list3.IASetVertexBuffers(0, 1, &vb);
+    list3.OMSetRenderTargets(1, &rtv0, false, nullptr);
+    for (const uint32_t slot : {5u, 6u, 6u}) {
+        CHECK(list3.SetGraphicsRootDescriptorTable(0, heap->gpu_handle(slot)) == d3d::Status::Ok);
+        list3.DrawInstanced(3, 1, 0, 0);
+    }
+    list3.Close();
+    CHECK(list3.stats().bind_groups_created == 1 && list3.stats().bind_groups_shared == 1);
+    CHECK(list3.stats().memory_bind_groups == 2);
+    const auto set_ids = [](const gpu::CommandEncoder& encoder) {
+        std::vector<uint32_t> ids;
+        for (const Packet& pk : decode(encoder)) {
+            if (pk.opcode == GpuOpcode::SetBindGroup2) {
+                ids.push_back(pod<GpuSetBindGroup2Payload>(pk).bind_group_id);
+            }
+        }
+        return ids;
+    };
+    uint32_t shared_id = 0;
+    last_bind_group_entry(enc3, &shared_id);
+    CHECK(set_ids(enc3) == (std::vector<uint32_t>{shared_id, shared_id}));  // slot 5, slot 6 (third draw: bound)
+    gpu::CommandEncoder prelude3;
+    CHECK(list3.refresh_memory_bind_groups(prelude3) == 0);
+    bridge::constant_buffer_words(kCbVa + 0x600, 16, cb);
+    memory.write(6, cb, sizeof(cb));
+    CHECK(list3.refresh_memory_bind_groups(prelude3) == 1);
+    CHECK(list3.stats().bind_groups_refresh_split == 1);
+    uint32_t own_id = 0;
+    e = last_bind_group_entry(prelude3, &own_id);
+    CHECK(own_id != 0 && own_id != shared_id && e.offset == 0x600);
+    CHECK(set_ids(enc3) == (std::vector<uint32_t>{shared_id, own_id}));
+    e = last_bind_group_entry(enc3);
+    CHECK(e.offset == 0x500);  // the shared group is left as it was
+    // Executed again with slot 6 changed once more: its own group is now unshared, rewritten in place
+    // (created again under its id in the prelude).
+    bridge::constant_buffer_words(kCbVa + 0x700, 16, cb);
+    memory.write(6, cb, sizeof(cb));
+    gpu::CommandEncoder prelude4;
+    CHECK(list3.refresh_memory_bind_groups(prelude4) == 1);
+    uint32_t again_id = 0;
+    e = last_bind_group_entry(prelude4, &again_id);
+    CHECK(again_id == own_id && e.offset == 0x700);
+    CHECK(list3.stats().bind_groups_refresh_split == 1);
+    // Reset destroys the entry's own group (deferred past the frame that used it).
+    const size_t deferred = device.deferred_destroy_count();
+    list3.Reset(nullptr);
+    CHECK(device.deferred_destroy_count() >= deferred);
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -3510,6 +3712,7 @@ void test_norm16_address_texture_upload() {
             const uint32_t id = device->ensure_address_texture(mem, 56, 4, 2, 1, 1, 0x100,
                                                                GpuTextureDimension::Dim2D, false);
             CHECK(id != 0);
+            device->submit(gpu::CommandEncoder{});  // the create goes out with the next submission
             bool created = false;
             for (const Packet& pk : decode_bytes(submitted)) {
                 if (pk.opcode == GpuOpcode::CreateTexture2) {
@@ -4783,6 +4986,16 @@ void test_unregister_texture_invalidates_cached_bind_groups() {
         CHECK(last_bind_group_entry(enc, &bg1).resource_id == kTex1);
         CHECK(list.cached_bind_group_count() == 1);
 
+        // A retire of ids no group references (the invalidation id filters skip the scans) changes nothing.
+        for (uint32_t unrelated = kTex2 + 1000; unrelated < kTex2 + 1064; ++unrelated) {
+            device.unregister_resource(unrelated);
+        }
+        CHECK(list.cached_bind_group_count() == 1);
+        {
+            gpu::CommandEncoder unchanged;
+            CHECK(list.refresh_memory_bind_groups(unchanged) == 0);
+        }
+
         // Evict kTex1 and re-create a replacement kTex2 at the same GPU VA (descriptor words unchanged).
         device.unregister_resource(kTex1);
         CHECK(list.cached_bind_group_count() == 0);
@@ -4942,7 +5155,8 @@ void test_evicted_texture_destroy_deferred_until_after_present() {
             // lut_id must NOT be evicted while cold non-in-frame candidates exist.
             std::vector<uint32_t> others;
             others.reserve(dg::Device::kMaxAddressTextures);
-            for (size_t i = 1; i <= dg::Device::kMaxAddressTextures; ++i) {
+            // (to exactly the cap: reaching it would drop a batch of the cold ones)
+            for (size_t i = 1; device->address_texture_count() < dg::Device::kMaxAddressTextures; ++i) {
                 const uint32_t id = device->ensure_address_texture(kBaseVa + i * 0x10000ull, 2u, 256u, 1u, 1u, 1u,
                                                                    0x100u, GpuTextureDimension::Dim2D, false);
                 CHECK(id != 0);
@@ -7584,8 +7798,10 @@ void test_srgb_uav_hdr_storage_and_cpu_wideners() {
             CHECK(list.stats().storage_views_format_mismatch == 0);
             CHECK(list.stats().storage_views_converted == 0);
 
+            stream.clear();
+            device->submit(cs_enc);
             bool saw_bg = false;
-            for (const Packet& pk : decode(cs_enc)) {
+            for (const Packet& pk : decode_raw_stream(stream)) {
                 if (pk.opcode == GpuOpcode::CreateBindGroup2 &&
                     pk.payload.size() >= sizeof(GpuCreateBindGroup2Payload) + 3 * sizeof(GpuBindGroupEntry2)) {
                     const auto e0 = pod<GpuBindGroupEntry2>(pk, sizeof(GpuCreateBindGroup2Payload));
@@ -7967,6 +8183,146 @@ void test_srgb_uav_hdr_storage_and_cpu_wideners() {
     }
 }
 
+// #2383 (Refs #663): Depth-only (null PS) mesh PSOs register an RS-independent empty draw_layout
+// for {draw_vs, 0}, so two depth-only mesh PSOs sharing a MeshOutputLayout with different root
+// signatures both resolve and dispatch cleanly without binding stale RS descriptors.
+void test_depth_only_mesh_pso_across_root_signatures() {
+    namespace com = playgta6::guest::com;
+    namespace dg = playgta6::gpu::d3d12_guest;
+
+    os::VirtualMemoryArena arena;
+    com::reset_com_bridge();
+    com::set_guest_memory(&arena);
+    {
+        const uint64_t mem =
+            arena.virtual_alloc(0, 64u << 10, os::kMemReserve | os::kMemCommit, os::PageProtect::ReadWrite);
+        CHECK(mem != 0);
+        const uint64_t out_slot = mem;
+        const std::array<uint8_t, 16> ms_bytes = {'M', 'S', 'D', 'Z', 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12};
+        const uint64_t ms_va = mem + 0x1000;
+        CHECK(com::write_guest(ms_va, ms_bytes.data(), ms_bytes.size()));
+
+        const uint64_t ms_id = dg::shader_identity(ms_bytes.data(), ms_bytes.size());
+        const uint64_t ms_key = bridge::mesh_compute_pack_key(ms_id);
+
+        auto pack = std::make_shared<gpu::ShaderPackIndex>();
+        pack->emplace(ms_key, gpu::PackStage::Compute);
+        auto refl = std::make_shared<gpu::StageReflectionIndex>();
+        gpu::StageReflection mr{};
+        mr.has_mesh_output = true;
+        mr.mesh_output = bridge::MeshOutputLayout{64, 64, 8};
+        refl->emplace(ms_key, mr);
+
+        dg::DeviceOptions opts;
+        opts.shader_pack = pack;
+        opts.stage_reflection = refl;
+        opts.sink = [](const uint8_t*, size_t) {};
+        auto device = com::create_object<dg::Device>(com::implements(dg::kID3D12Device), opts);
+        CHECK(device);
+        device->initialize_guest_payload();
+        CHECK(device->mesh_pipelines_possible());
+
+        // Root signature 1: CBV at b0.
+        d3d::RootSignatureDesc rsd1{};
+        d3d::RootParameterDesc p1{};
+        p1.parameter_type = d3d::RootParameterType::Cbv;
+        p1.shader_register = 0;
+        rsd1.parameters.push_back(p1);
+        auto rs1_obj = std::make_unique<d3d::RootSignature>();
+        CHECK(d3d::RootSignature::build(rsd1, rs1_obj.get()).ok());
+        auto rs1 = com::create_object<dg::RootSignature>(com::implements(dg::kID3D12RootSignature),
+                                                         dg::device_ref(device.get()), std::move(rs1_obj));
+
+        // Root signature 2: SRV at t3 + UAV at u1 (no b0!).
+        d3d::RootSignatureDesc rsd2{};
+        d3d::RootParameterDesc p2a{};
+        p2a.parameter_type = d3d::RootParameterType::Srv;
+        p2a.shader_register = 3;
+        d3d::RootParameterDesc p2b{};
+        p2b.parameter_type = d3d::RootParameterType::Uav;
+        p2b.shader_register = 1;
+        rsd2.parameters.push_back(p2a);
+        rsd2.parameters.push_back(p2b);
+        auto rs2_obj = std::make_unique<d3d::RootSignature>();
+        CHECK(d3d::RootSignature::build(rsd2, rs2_obj.get()).ok());
+        auto rs2 = com::create_object<dg::RootSignature>(com::implements(dg::kID3D12RootSignature),
+                                                         dg::device_ref(device.get()), std::move(rs2_obj));
+        CHECK(rs1 && rs2);
+
+        dg::GuestGraphicsPipelineStateDesc g{};
+        g.NumRenderTargets = 0;
+        g.DSVFormat = static_cast<uint32_t>(pso::DxgiFormat::D32_FLOAT);
+        g.SampleMask = 0xFFFFFFFFu;
+        g.SampleCount = 1;
+        g.RasterizerState.FillMode = 3;  // SOLID
+        g.RasterizerState.CullMode = 3;  // BACK
+        g.RasterizerState.DepthClipEnable = 1;
+        g.DepthStencilState.DepthEnable = 1;
+        g.DepthStencilState.DepthWriteMask = 1;
+        g.DepthStencilState.DepthFunc = 2;
+        g.DepthStencilState.FrontFace = {1, 1, 1, 8};
+        g.DepthStencilState.BackFace = {1, 1, 1, 8};
+        g.PS = {0, 0};  // depth-only / shadow mesh pass
+        dg::GuestShaderBytecode ms{ms_va, ms_bytes.size()};
+
+        // PSO 1 on rs1.
+        g.pRootSignature = rs1->identity();
+        uint64_t pso1_ptr = 0;
+        CHECK(device->create_mesh_pso(g, ms, false, dg::IID_ID3D12PipelineState, com::OutPtr{out_slot}) == dg::kSOk);
+        CHECK(com::read_guest(out_slot, pso1_ptr) && pso1_ptr != 0);
+        com::detail::Resolved res1{};
+        CHECK(com::detail::lookup_interface(pso1_ptr, &res1));
+        auto* ps1 = static_cast<dg::PipelineState*>(res1.object.get());
+        CHECK(ps1->mesh() != nullptr && ps1->resolved());
+
+        // PSO 2 on rs2 (reuses {draw_vs, 0} layout, must still resolve and dispatch with zero errors).
+        g.pRootSignature = rs2->identity();
+        uint64_t pso2_ptr = 0;
+        CHECK(device->create_mesh_pso(g, ms, false, dg::IID_ID3D12PipelineState, com::OutPtr{out_slot}) == dg::kSOk);
+        CHECK(com::read_guest(out_slot, pso2_ptr) && pso2_ptr != 0);
+        com::detail::Resolved res2{};
+        CHECK(com::detail::lookup_interface(pso2_ptr, &res2));
+        auto* ps2 = static_cast<dg::PipelineState*>(res2.object.get());
+        CHECK(ps2->mesh() != nullptr && ps2->resolved());
+        CHECK(device->counter(dg::xbox::Counter::MeshPipelineStates) == 2);
+        CHECK(device->counter(dg::xbox::Counter::PlaceholderPipelineStates) == 0);
+
+        // Dispatch PSO 2 into a depth-only render target using rs2: must succeed with zero null bindings.
+        constexpr uint32_t kDepthTex = 9001;
+        device->state_bridge().register_texture(
+            kDepthTex, {pso::DxgiFormat::D32_FLOAT, 64, 64, 1, 1, 1, GpuTextureDimension::Dim2D, false});
+        d3d::DescriptorHeap* dsv_heap = make_heap(device->heaps(), d3d::DescriptorHeapType::Dsv, 1, false);
+        d3d::ViewDesc dsv_desc;
+        dsv_desc.format = static_cast<uint32_t>(pso::DxgiFormat::D32_FLOAT);
+        dsv_desc.dimension = d3d::DsvDimension::Texture2D;
+        CHECK(device->heaps().create_depth_stencil_view(kDepthTex, &dsv_desc, dsv_heap->cpu_handle(0)) ==
+              d3d::Status::Ok);
+
+        {
+            gpu::CommandEncoder enc;
+            bridge::CommandListBridge list(device->state_bridge(), enc);
+            CHECK(list.SetGraphicsRootSignature(&rs2->signature()) == d3d::Status::Ok);
+            const d3d::CpuDescriptorHandle dsv = dsv_heap->cpu_handle(0);
+            list.OMSetRenderTargets(0, nullptr, false, &dsv);
+            list.SetMeshPipelineState(ps2->mesh());
+            const size_t mark = enc.size();
+            CHECK(list.DispatchMesh(2, 1, 1));
+            CHECK(list.stats().mesh_dispatches == 1);
+            CHECK(list.stats().null_bound_empty == 0);
+            CHECK(list.diagnostics() == 0);
+            CHECK(list.pipeline_diagnostics() == 0);
+            const std::vector<Packet> pkts = decode(enc, mark);
+            CHECK(find_op(pkts, GpuOpcode::DispatchCompute) < pkts.size());
+            CHECK(find_op(pkts, GpuOpcode::Draw) < pkts.size());
+        }
+
+        res1.object->release();
+        res2.object->release();
+    }
+    com::reset_com_bridge();
+    com::set_guest_memory(nullptr);
+}
+
 int main() {
     test_ui_a8_blend_fidelity();
     test_g81_depth_bias_and_shadow_map_parity();
@@ -8003,6 +8359,7 @@ int main() {
     test_reflected_uniform_min_size();
     test_bind_group_rebuild_and_retire();
     test_cached_bind_group_drops_destroyed_texture();
+    test_unregister_resources_batch();
     test_usage_conflict_is_diagnosed();
     test_barrier_flushes_pending_clears();
     test_partial_clear_is_reported();
@@ -8016,6 +8373,7 @@ int main() {
     test_diagnostics_and_closed_list();
     test_indexed_draw_and_layout_dedup();
     test_identical_draws_create_no_new_objects();
+    test_identical_tables_share_one_bind_group();
     test_released_list_retires_bind_groups();
     test_concurrent_command_lists();
     test_dirty_texture_memory_upload();
@@ -8032,6 +8390,7 @@ int main() {
     test_msaa_resolve_pins_resources_across_unexecuted_frame_advance();
     test_view_format_color_fidelity_and_bc_subresource_extents();
     test_srgb_uav_hdr_storage_and_cpu_wideners();
+    test_depth_only_mesh_pso_across_root_signatures();
     if (g_failures != 0) {
         std::fprintf(stderr, "%d check(s) failed\n", g_failures);
         return 1;

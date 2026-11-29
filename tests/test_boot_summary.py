@@ -57,10 +57,26 @@ def browser_report():
 
 
 class BootSummaryTest(unittest.TestCase):
+    def test_device_error_kinds(self):
+        b = base()
+        b["native_executor"]["device_error_kinds"] = {"total": 2, "other": 0, "kinds": [
+            {"count": 2, "opcode": 31, "text": "[Invalid BindGroupLayout (unlabeled)] is invalid"}]}
+        out = bs.summarize(b)
+        self.assertIn("gpu error kind: 2 x op 31: [Invalid BindGroupLayout (unlabeled)] is invalid", out)
+
+    def test_folded_screen_segment(self):
+        b = base()
+        b["screen_timeline"].append({"start_time": 27904, "end_time": 888918, "presents": 1169,
+                                     "draws_per_frame": 219, "folded": True, "draws_min": 0, "draws_max": 486})
+        out = bs.summarize(b)
+        self.assertIn("1,169 presents folded past the segment cap, 0-486 draws/frame (last 219)", out)
+        self.assertNotIn("1,169 presents, 219 draws/frame", out)
+
     def test_limit_run(self):
         out = bs.summarize(base())
         self.assertIn("ended: limit", out)
         self.assertIn("device_errors=2", out)
+        self.assertNotIn("gpu error kind:", out)
         self.assertIn("10 hits, 3 misses", out)
         self.assertIn("0x2=50, 0x5=9, 0x3=7, 0x1=5, 0x6=3", out)
         self.assertNotIn("0x7", out)
@@ -295,7 +311,57 @@ class BootSummaryTest(unittest.TestCase):
         self.assertRegex(reg_diff, r"first_visible_frame_s.*REGRESSION")
 
 
+class LaterFieldsTests(unittest.TestCase):
+    @staticmethod
+    def rep(root=4, cascade=10, unwritten=0, evict=3, waited=1.5, unpaired=0, scene_start=0):
+        r = base()
+        r["native_executor"].update({
+            "device_error_kinds": {"total": root + cascade, "root_total": root, "cascade_total": cascade, "other": 0,
+                                   "kinds": [{"count": cascade, "opcode": 7, "cascade": True, "text": "invalid cmd"},
+                                             {"count": root, "opcode": 9, "cascade": False, "text": "bad bind group"}]},
+            "command_buffers": 50, "usage_scope_splits": 6, "usage_buffer_snapshots": 2, "usage_texture_snapshots": 1,
+            "storage_alias_copies": 4, "storage_alias_unfixable": 1, "bind_group_unfilterable_dummies": 0})
+        r["gpu_work"].update({"query_begins": 5, "query_ends": 5, "query_resolves": 2, "query_occlusion_ops": 4,
+                              "query_timestamp_ops": 3, "query_other_ops": 0, "query_results_unwritten": unwritten})
+        r["small_texture_pool"] = {"address_misses": 9, "address_evictions": evict, "address_recreates": 1}
+        r["boot_lock"] = {"enabled": True, "waited_s": waited}
+        r["guest_probes"] = {"enabled": True, "lines": 7, "probes": [
+            {"name": "f", "addr": "0x1000", "calls": 12, "entry_calls": 6, "exit_calls": 6, "exit_unpaired": unpaired}]}
+        r["present_samples"] = [{"wall_ms": scene_start + i * 100, "draws": 60} for i in range(40)]
+        return r
+
+    def test_summary_lines(self):
+        out = bs.summarize(self.rep())
+        for frag in ("device errors: 4 root, 10 cascade, 0 other (14 total)", "root kind: 4 x op 9: bad bind group",
+                     "queries: 5 begins, 5 ends, 2 resolves (occlusion 4, timestamp 3, other 0), 0 results unwritten",
+                     "usage scopes: 6 splits, 2 buffer + 1 texture copies; storage alias: 4 copies, 1 unfixable",
+                     "command buffers: 50", "bind group unfilterable dummies: 0",
+                     "address textures: 3 evictions, 1 recreates, 9 misses", "boot lock: on, waited 1.5 s",
+                     "guest probes: 1 probes, 12 calls", "probe f 0x1000: 12 calls", "screen flow flow: scene"):
+            self.assertIn(frag, out)
+        self.assertNotIn("invalid cmd", out.split("root kind")[1])
+
+    def test_absent_fields_skipped(self):
+        out = bs.summarize(base())
+        for frag in ("queries:", "usage scopes:", "command buffers:", "address textures:", "boot lock:",
+                     "guest probes:", "device errors:"):
+            self.assertNotIn(frag, out)
+
+    def test_compare_directions(self):
+        a = self.rep()
+        b = self.rep(root=9, cascade=20, unwritten=3, evict=8, waited=30.0, unpaired=2, scene_start=5000)
+        out = bs.compare(a, b)
+        rows = {ln.split()[0]: ln for ln in out.splitlines() if "." in ln.split()[0]}
+        for k in ("device_error_kinds.root_total", "device_error_kinds.cascade_total", "gpu_work.query_results_unwritten",
+                  "small_texture_pool.address_evictions", "boot_lock.waited_s", "guest_probes.exit_unpaired",
+                  "screen_flow.scene_ms"):
+            self.assertIn("REGRESSION", rows[k], k)
+        better = bs.compare(b, a)
+        self.assertIn("improvement", [ln for ln in better.splitlines() if ln.startswith("boot_lock.waited_s")][0])
+
+
 if __name__ == "__main__":
+
     unittest.main()
 
 
@@ -351,6 +417,15 @@ class StopRowTests(unittest.TestCase):
             info = bs.stop_info(self.slot_fault("xgameruntime.XStore", 3, "QueryLicense"), self.HS)
             self.assertIsNone(bs.feed_stop(run, info, self.HS))
             self.assertIsNone(bs.feed_stop(run, None))
+            self.assertFalse((Path(t) / "stops_seen.json").exists())
+
+    def test_feed_skips_harness_requested_stop(self):
+        with tempfile.TemporaryDirectory() as t:
+            run = Path(t) / "run1"
+            run.mkdir()
+            info = {"key": "stop_requested@0x1443a46c0", "name": "x", "hard_stop": "", "kind": "stop_requested",
+                    "elapsed_ms": 1.0, "present_index": 1}
+            self.assertIsNone(bs.feed_stop(run, info))
             self.assertFalse((Path(t) / "stops_seen.json").exists())
 
 

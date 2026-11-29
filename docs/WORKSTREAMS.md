@@ -89,6 +89,8 @@ Work is split into **5 independent tracks** so many contributors (and AI agents)
 
 ---
 
+- [ ] **Performance #2155 — Module emission buffer capacity** — `IN PROGRESS` (@GDemay; synthetic inputs, no game assets). Reserve known function text after the actual header/helper prefix, including symbol lengths and decimal-index/linkage bounds for default dispatch. Complete byte-output oracles cover dispatch, tiny-function batches, long symbols, raw IR and no-dispatch controls; fresh requested allocation/capacity evidence and required checks pending. No LLVM compilation, RSS, browser, or FPS improvement claimed.
+
 ## Track 2: Xbox / Win32 OS Shims (`runtime/os/`, C++20 + Emscripten)
 **Goal:** Reimplement console OS APIs backed by browser workers, pthreads, and HTTPFS.
 
@@ -98,6 +100,8 @@ Work is split into **5 independent tracks** so many contributors (and AI agents)
   - Implement synchronous worker-to-worker `Atomics.wait` range reads over a `SharedArrayBuffer` so `host_httpfs_open`/`read`/`close` work from pthreads.
 - [x] **O3 — Virtual Memory & Threading/TLS Shims** — `DONE` (PR #12, closes #3) *(no game files required)*
   - Implement Win32/Xbox `VirtualAlloc`/`VirtualProtect` arena mapping, `TlsAlloc`, SRW locks, and `XTaskQueue` on top of Emscripten pthreads.
+- [x] **OS-PERF2052 — Preserve first-fit while skipping occupied VA prefixes** — `DONE` (#2052, @GDemay). Scope: `runtime/os/vmem.{h,cpp}`, focused differential tests and synthetic reserve-only benchmark. Native allocation-search measurements only; game/browser boot impact unmeasured.
+
 - [x] **O4 — `GameInput` & `/userdata` Shims** — `DONE` (PR #12, closes #3) *(no game files required)*
   - Read `playgta6::InputState` from the input `SharedArrayBuffer` and map save paths to IndexedDB `/userdata`.
 - [x] **O5 — Xbox GDK `xgameruntime` & Win32 Kernel/File/Sync C-ABI Shims** — `DONE` (PR #36, closes #16) *(no game files required)*
@@ -177,6 +181,12 @@ Work is split into **5 independent tracks** so many contributors (and AI agents)
   - Since #1415: `?opfsL2=0` bypasses the OPFS hot-file cache (#1427); faster wasm64 release build defaults (#1437).
 
 ---
+
+- [x] **Performance #2090 — Selected non-tail XG mip snapshots** — `READY FOR REVIEW` (@GDemay; no game files required).
+  - Public XG CopyFromSubresource slot 9 snapshots validated small non-tail 2D mip spans: synthetic 4K RGBA call median 77.506 -> 1.401 ms, exact output/padding parity; unchanged mip0/large/tail/translated controls within 0.56%. Full-chain readability validation and fallback lanes retained. Browser/game FPS and call frequency unmeasured. GitHub assignment permission unavailable; ownership claimed on #2090.
+
+- [ ] **Performance #2151 — XMA decoder twiddles and multi-bit field extraction** — `IN PROGRESS` (@GDemay; no game assets required).
+  - Reuse immutable exact IMDCT twiddles and group fully available bit reads by byte, retaining original bounds/error guards. Local M5 effects were smaller/inconclusive; clean Linux independent probes support combining both mechanisms, pending matched combined evidence and public decoder PCM/state validation. Browser/FPS and real active-XMA frequency remain unmeasured.
 
 ## Track 3: GPU Command Bridge (`runtime/gpu/` + `web/workers/wgpu_worker.js`, C++20 + JS)
 **Goal:** Translate `d3d12_xs` command lists to binary packets executed on WebGPU.
@@ -261,10 +271,14 @@ Work is split into **5 independent tracks** so many contributors (and AI agents)
   - Since #1415: writable bindings joined over declared CBV table slots as UAVs (#1438).
   - Since #1466: root_descriptor sources joined on descriptor-table SGPRs as table slots (#1471); contained SGPRs and f32/u32 vertex reinterpretation in the reflection join (#1505).
   - Since #1506: default-read vertex inputs joined by reflection (#1513).
+- [ ] **GPU-PERF2067 — Copy contiguous tiled-texture runs** — `READY FOR REVIEW` (#2067, @GDemay). Performance-only scope: `gfx10_detile.cpp`, scalar-oracle tests and a synthetic production detiler benchmark; no texture-streaming or reflection-contract changes. Real-game FPS unmeasured.
+- [ ] **GPU-PERF2152 — Skip impossible cross-heap descriptor overlap scans** — `IN PROGRESS` (#2152, @GDemay). Scope: descriptor heap CPU bookkeeping, snapshot/generation tests and synthetic public-method benchmark. Game batch distributions and FPS unmeasured.
 - [x] **G64 — Upload Every Mip and Array Slice of Console-Layout Textures, Including Linear Multi-Mip Chains (`runtime/gpu`)** — `DONE` (PR #676, closes #665) *(G49 follow-up)*
   - Upload all mips and slices through the dirty-tracked path with GFX10 placement; model linear multi-mip chains from measured footprints.
 - [x] **G65 — One Linear Layout Rule for Allocation Size, XG Layout and Upload (`runtime/gpu`, XG)** — `DONE` (PR #689, closes #678) *(G64 follow-up)*
   - Settle the linear multi-mip rule with a boot probe and make allocation info, XG GetResourceLayout and uploads agree.
+- [ ] **GPU-PERF2083 — Measure page-sized lazy CPU buffer shadows** — `READY FOR REVIEW` (#2083, @GDemay). Scope: lazy shadow chunk size, focused tests and actual Device flush benchmark with sparse/dense first-upload and resident controls; no write-tracking protocol, streaming destination or reflection changes. Synthetic native memory/CPU measurements only; real-game FPS unmeasured.
+  - [Sanitized native measurements](performance/buffer-shadows-2026-11-27.json): sparse-first allocated shadow payload 136.5 → 18.25 MiB; partial-resident sparse timing regresses 0.101 ms/flush while retaining less payload. Dense-first and fully resident controls retained; full Linux validation and independent review pass; dense 4,096-buffer teardown costs an additional 4.6924 ms (+18.0%) in a separate native control (see `performance/buffer-shadow-teardown-2026-11-27.json`).
 - [ ] **G66 — Where Streamed Texture Data Lands: DirectStorage Destinations, Decompression and the Textures the Steady-State Passes Sample** — `IN PROGRESS` (#691, @Timon-ok)
   - Trace DirectStorage requests to their destinations and the textures the steady-state draws bind; fix runtime gaps, report formats that need a decoder.
   - Landed: inline S# samplers bound from stage reflection, table-slot joins counted, compute stages writing through a declared SRV slot, every PresentX plane composed into the canvas, queue fence values published a frame late and PRESENT waits completing on present.
@@ -276,6 +290,16 @@ Work is split into **5 independent tracks** so many contributors (and AI agents)
   - Since #1506: mesh pipelines, ExecuteIndirect, read-back, DXIL XDAT native code, mip-chain view clamps (#1507-#1542).
 
 ---
+
+- [x] **GPU correctness — Preserve native shader metadata after pack changes** — `DONE` (#2087, @GDemay) *(synthetic data; no shared ABI changes)*
+  - Preserve WGSL-derived entry-point and fragment-output decisions when a shader's pack changes, without retaining the full text.
+
+- [ ] **GPU-PERF2150 — Stage only dirty pages of fragmented CPU-visible buffers** — `READY FOR REVIEW` (#2150, @GDemay). Scope: fragmented translated-window shadow staging, allocation-free scanned-mark eligibility, focused tests and a synthetic actual Device submission-flush benchmark. At most half marked bytes use sparse staging; first/verified/direct/denser flushes preserve bulk ordering. Native 64 MiB sparse control: 38.028603 → 0.115659 ms/flush; [all densities and rejected controls](performance/fragmented-buffer-flush.md). Full Linux validation passes; browser/Wasm, affected game frequency and FPS unmeasured. No streaming destination changes.
+
+- [x] **GPU performance — Linear-time Dawn blob-cache eviction selection** — `DONE` (#2050, @GDemay) *(no game files required; scoped to `runtime/gpu/native_exec/blob_cache.h`, its tests and synthetic benchmark)*
+  - Preserve disk format, checksum validation and least-recently-used eviction while avoiding a full-index sort on each capped-cache store.
+
+- [ ] **GPU performance #2068 — Browser pooled-texture GPU clear activation** — `IN PROGRESS` (#2068, @GDemay) *(no game files; producer flag and browser consumer validation)*
 
 ## Track 4: Shader Pipeline (`shaders/`, Rust)
 **Goal:** Convert Xbox RDNA2 shaders (`--mesh-compute`, `--wave64-emulate`) → SPIR-V → WGSL packs.
@@ -309,8 +333,16 @@ Work is split into **5 independent tracks** so many contributors (and AI agents)
 
 ---
 
+- [ ] **Web performance #2081 — Nonchunked shared texture sources** — `IN PROGRESS` (#2081, @GDemay). Native WebGPU shared-source writes avoid application snapshots when supported; cached legacy fallback and huge-upload chunking preserved. No game FPS claim.
+
+- [ ] **Performance #2185 — Dense expression visitation in live-local analysis** — `READY FOR REVIEW` (@GDemay; no game assets). Bitmap-only bookkeeping in `collect_live_locals`, preserving transformation/output semantics; public optimizer live-local4096 median34.9769→29.8283ms(−14.72%) on isolatedLinux; exactWGSL/stats/validation pass across18cases, sparse/dead/no-local controls retained, fullLinuxgates green. Browser/GPU/gameFPS unmeasured. Coordinated distinct function scope on #2178.
+
 ## Track 5: Browser Shell, Streaming I/O & Audio (`web/`, `server/`, `tools/`, JS + Python + Rust)
+
 **Goal:** Fast, resilient browser loading, streaming, caching, and audio playback.
+
+- [x] **Web performance — WGSL metadata binding scans** — `DONE` (#2149, @GDemay) *(synthetic data; no game FPS claim)*
+  - Batch bounded reference matching during shader metadata compaction, preserving identifier and comment semantics.
 
 - [x] **W1 — OPFS + LRU Range Cache in `io_worker.js`** — `DONE` (PR #15, closes #2) *(no game files required)*
   - Cache fetched HTTP `206` byte chunks in Origin Private File System (OPFS) with a configurable budget + `bootset.json` prefetch on startup.
@@ -340,6 +372,8 @@ Work is split into **5 independent tracks** so many contributors (and AI agents)
   - Single-command `python tools/preflight.py [--json]` verifying toolchains, `.env` / `GTA6_GAME_DIR`, COOP/COEP server sanity, `web/dist/runtime.wasm`, `data-manifest.json`, `bootset.json`, and `.wgsl.pack` readiness.
 - [x] **W14 — OPFS Cache Quota Inspector & Browser Storage Manager** — `DONE` (PR #70, closes #63) *(no game files required — disjoint files `web/storage/storage_manager.js`, `tests/test_storage_manager.mjs`)*
   - Query `navigator.storage.estimate()`, request persistent storage, inspect/clear OPFS range cache and IndexedDB `/userdata` slots cleanly from the browser HUD.
+- [x] **Performance #2048 — FNV64 streaming verification arithmetic** — `DONE` (#2048, @GDemay) *(synthetic validation; no game files required)*
+
 - [x] **W15 — Frame Telemetry Ring & Performance Profiler (`web/telemetry/perf_monitor.js`)** — `DONE` (PR #71, closes #64) *(no game files required — disjoint files `web/telemetry/perf_monitor.js`, `tests/test_perf_monitor.mjs`)*
   - Lock-free rolling frame-time, p95/p99 latency, HTTP Range throughput, GPU packet rate, and audio underrun aggregator feeding `window.playgta6Hud.updateMetrics()`.
 - [x] **W16 — Browser WebGPU Smoke Demo & Built-in Intro Splash Test Scene (`web/demo/smoke_scene.js`)** — `DONE` (PR #79, closes #68) *(no game files required — disjoint files `web/demo/smoke_scene.js`, `tests/test_smoke_scene.mjs`)*
@@ -394,6 +428,8 @@ Work is split into **5 independent tracks** so many contributors (and AI agents)
   - Tracks real guest boot milestones (`PGIM_LOAD` → `TLS_INIT` → `CRT_INITTERM` → `D3D12_CREATE_DEVICE` → `FIRST_PRESENT`) and deduplicates `__playgta6_unimplemented` / unresolved-import traps for HUD & CrashReporter.
 - [x] **W41 — Streaming `PGIM` v1 Guest Image & Shader Bundle Preloader (`web/runtime/pgim_preloader.js`)** — `DONE` (PR #213, closes #195) *(no game files required — disjoint files `web/runtime/pgim_preloader.js`, `tests/test_pgim_preloader.mjs`)*
   - Streams and validates `PGIM` v1 guest images (`R6`/`O10`), `.wgsl.pack` bundles, and S6 reflection manifests via HTTP `206` Range with progress reporting before guest entry.
+- [x] **Performance #2051 — PGIM relocation validation cursor** — `DONE` (#2051, @GDemay) *(synthetic validation; no game files required)*
+
 - [x] **W42 — Browser Local Splash Screen & Live Boot Stage Overlay (`web/ui/splash_overlay.js`)** — `DONE` (PR #223, closes #201) *(no game files required — disjoint files `web/ui/splash_overlay.js`, `tests/test_splash_overlay.mjs`)*
   - Displays the user's own local `ShellVisuals` splash image (`/game/xbs_splash.png`) with live `BootTracer` milestone progress and cross-fades cleanly to WebGPU on `FIRST_PRESENT`.
 - [x] **W43 — Local Server Splash, Shader Pack & PGIM Boot-Bundle Endpoints (`server/serve_local.py`)** — `DONE` (PR #229, closes #216) *(no game files required — disjoint files `server/serve_local.py`, `tests/test_serve_local_boot.py`)*
@@ -438,3 +474,6 @@ Work is split into **5 independent tracks** so many contributors (and AI agents)
   - Handles Emscripten 7.0.1 `em-pthread` worker bootstrap and forwards `env.host_*` host-import bindings across worker threads inside `web/loader.js`.
 - [x] **W63 — Fix Inline `detectWasm64` (`address: 'i64'` + `index: 'i64'`) in `web/index.html`** — `DONE` (PR #385, closes #384) *(no game files required — disjoint files `web/index.html`, `tests/test_index_html_wiring.mjs`)*
   - Updates the inline HUD `detectWasm64` probe in `web/index.html` to check `address: 'i64'` with `index: 'i64'` fallback consistently across all browser entrypoints.
+
+- [x] **Bootset coalescing-accounting CPU cost (#2049)** — `DONE` (GDemay; no game files required).
+  - Bound per-span containment accounting to entries starting inside that span, preserving coalescing output and byte-savings counters. Scope: `web/workers/range_cache.js`, focused planner test and synthetic benchmark only; does not change HTTPFS cache-refetch policy or mailbox parallelism tracked by #1015.

@@ -950,6 +950,10 @@ void test_v2_opcodes_and_payload_layouts() {
     CHECK(static_cast<uint16_t>(GpuOpcode::ReadbackBuffer) == 39);
     CHECK(static_cast<uint16_t>(GpuOpcode::ReadbackTexture) == 40);
     CHECK(static_cast<uint16_t>(kGpuOpcodeClearTexture) == 63);
+    CHECK(static_cast<uint16_t>(kGpuOpcodeCopyTexture) == 62);
+    CHECK(static_cast<uint16_t>(kGpuOpcodeCreateQuerySet) == 61);
+    CHECK(static_cast<uint16_t>(kGpuOpcodeQuery) == 60);
+    CHECK(static_cast<uint16_t>(kGpuOpcodeResolveQuery) == 59);
 
     CHECK(sizeof(GpuTextureViewDesc) == 16);
     CHECK(sizeof(GpuBindGroupLayoutEntry) == 24);
@@ -1023,6 +1027,8 @@ void test_v2_opcodes_and_payload_layouts() {
     CHECK(offsetof(GpuReadbackTexturePayload, done_addr) == 56);
     CHECK(offsetof(GpuReadbackTexturePayload, dst_size) == 64);
     CHECK(sizeof(GpuClearTexturePayload) == 8);
+    CHECK(sizeof(GpuCopyTexturePayload) == 56);
+    CHECK(offsetof(GpuCopyTexturePayload, width) == 40);
     CHECK(kGpuMaxTextureViewFormats == 8);
 
     // GpuBindGroupEntry2 starts with the exact v1 entry.

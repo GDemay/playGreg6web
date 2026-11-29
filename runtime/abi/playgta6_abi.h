@@ -82,6 +82,18 @@ enum class GpuOpcode : uint16_t {
 // Zero every texel of every subresource of a texture on the GPU (GpuClearTexturePayload): a
 // recycled texture then reads as a freshly created one (gpu/small_texture_pool.h gpu_texture_clear).
 inline constexpr GpuOpcode kGpuOpcodeClearTexture = static_cast<GpuOpcode>(63);
+//
+// Copy a texture region to another texture on the GPU (GpuCopyTexturePayload): WebGPU's
+// copyTextureToTexture, for the D3D12 CopyTextureRegion / CopyResource cases the render-blit and
+// compute-storage routes cannot serve (a destination that is neither a render target nor a UAV).
+inline constexpr GpuOpcode kGpuOpcodeCopyTexture = static_cast<GpuOpcode>(62);
+//
+// Guest query heaps (D3D12 BeginQuery / EndQuery / ResolveQueryData) on WebGPU query sets: create a
+// heap's query storage (GpuCreateQuerySetPayload), begin / end one query in stream order
+// (GpuQueryPayload), and write resolved results into a buffer (GpuResolveQueryPayload).
+inline constexpr GpuOpcode kGpuOpcodeCreateQuerySet = static_cast<GpuOpcode>(61);
+inline constexpr GpuOpcode kGpuOpcodeQuery = static_cast<GpuOpcode>(60);
+inline constexpr GpuOpcode kGpuOpcodeResolveQuery = static_cast<GpuOpcode>(59);
 
 // WebGPU-compatible GPUBufferUsage bitmask values for GpuCreateBufferPayload::usage_flags.
 namespace GpuBufferUsage {
@@ -944,6 +956,75 @@ struct GpuClearTexturePayload {
     uint32_t reserved;
 };
 static_assert(sizeof(GpuClearTexturePayload) == 8, "GpuClearTexturePayload layout must stay 8 bytes");
+
+// CopyTexture (kGpuOpcodeCopyTexture, 62): copy `width` x `height` x `depth_or_layers` texels from
+// (`src_x`, `src_y`, `src_z`) of mip `src_mip` of `src_id` to (`dst_x`, `dst_y`, `dst_z`) of mip `dst_mip` of
+// `dst_id`. `*_z` is the array layer of a 2D texture and the depth slice of a 3D one, and `depth_or_layers` counts
+// the same. Both textures have the same dimension and a copy-compatible format (equal up to sRGB-ness), origins
+// and extents are block aligned for compressed formats, and a depth/stencil or multisampled texture is copied
+// whole. Runs in stream order with the frame's passes (any open pass ends first).
+// `reserved` = kCopyTextureTranscode (native executor only): one texture is block-compressed and the other is
+// not, with the same bytes per block (D3D12 CopyTextureRegion between e.g. a BC3 and an RGBA32_UINT texture);
+// `width` / `height` count texels of the source, origins are in each texture's own texels, and the destination
+// extent is derived (a compressed source: width / block_w blocks to as many texels; an uncompressed source:
+// width * block_w texels). Only single-sample 2D / array color textures; the executor copies through a buffer.
+inline constexpr uint32_t kCopyTextureTranscode = 1;
+struct GpuCopyTexturePayload {
+    uint32_t dst_id;
+    uint32_t src_id;
+    uint32_t dst_mip;
+    uint32_t src_mip;
+    uint32_t dst_x;
+    uint32_t dst_y;
+    uint32_t dst_z;
+    uint32_t src_x;
+    uint32_t src_y;
+    uint32_t src_z;
+    uint32_t width;
+    uint32_t height;
+    uint32_t depth_or_layers;
+    uint32_t reserved;
+};
+static_assert(sizeof(GpuCopyTexturePayload) == 56, "GpuCopyTexturePayload layout must stay 56 bytes");
+
+// CreateQuerySet (kGpuOpcodeCreateQuerySet, 61): `count` queries of `kind` under resource id `id`
+// (DestroyResource releases them). Occlusion results start at zero.
+namespace GpuQuerySetKind {
+inline constexpr uint32_t Occlusion = 0u;  // D3D12_QUERY_HEAP_TYPE_OCCLUSION: OCCLUSION and BINARY_OCCLUSION
+inline constexpr uint32_t Timestamp = 1u;  // D3D12_QUERY_HEAP_TYPE_TIMESTAMP (nanoseconds)
+}  // namespace GpuQuerySetKind
+struct GpuCreateQuerySetPayload {
+    uint32_t id;
+    uint32_t kind;
+    uint32_t count;
+    uint32_t reserved;
+};
+static_assert(sizeof(GpuCreateQuerySetPayload) == 16, "GpuCreateQuerySetPayload layout must stay 16 bytes");
+
+// Query (kGpuOpcodeQuery, 60): `op` 0 begins, 1 ends query `index` of set `set_id`; `type` is the
+// D3D12_QUERY_TYPE (0 OCCLUSION, 1 BINARY_OCCLUSION, 2 TIMESTAMP; a timestamp only ends). An occlusion
+// query counts the samples of the draws between its begin and end (BINARY_OCCLUSION: 0 or 1).
+struct GpuQueryPayload {
+    uint32_t set_id;
+    uint32_t index;
+    uint32_t op;
+    uint32_t type;
+};
+static_assert(sizeof(GpuQueryPayload) == 16, "GpuQueryPayload layout must stay 16 bytes");
+
+// ResolveQuery (kGpuOpcodeResolveQuery, 59): the results of queries `first` .. `first + count - 1` of
+// `set_id` as 64-bit values (D3D12 layout) into buffer `buffer_id` at `dst_offset` (a multiple of 8).
+// Runs in stream order with the frame's passes (any open pass ends first).
+struct GpuResolveQueryPayload {
+    uint32_t set_id;
+    uint32_t type;
+    uint32_t first;
+    uint32_t count;
+    uint32_t buffer_id;
+    uint32_t reserved;
+    uint64_t dst_offset;
+};
+static_assert(sizeof(GpuResolveQueryPayload) == 32, "GpuResolveQueryPayload layout must stay 32 bytes");
 
 }  // namespace playgta6
 
