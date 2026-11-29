@@ -614,6 +614,97 @@ class ChromeDiscoveryTests(unittest.TestCase):
 
 
 class ReportAndBaselineTests(unittest.TestCase):
+    def test_smoke_raw_presents_and_partial_or_error_reports(self):
+        with tempfile.TemporaryDirectory() as d:
+            fx = RepoFixture(Path(d))
+            # A sampled present remains evidence even if the final probe is partial.
+            raw_present = make_fake_session_result(probe={"readyState": "complete"})
+            code, _, _, _, _ = fx.run_cli("--smoke", "--name", "raw-present",
+                                          session_runner=lambda **kw: raw_present)
+            self.assertEqual(code, 0)
+            report = json.loads((fx.build / "runs" / "raw-present" / "boot-report.json").read_text())
+            self.assertEqual(report["status"], "ok")
+            self.assertEqual(report["counters"]["presents"], 1)
+
+            # A failed session that still has diagnostic data must emit a report
+            # and return failure rather than discarding the partial evidence.
+            for status in ("error", "timeout"):
+                session = make_fake_session_result(ok=False, status=status, exit_code=1,
+                                                   probe=make_sample_probe(presents=1), presents=[])
+                if status == "timeout":
+                    session.crashed = False
+                code, _, _, _, _ = fx.run_cli("--smoke", "--name", status,
+                                              session_runner=lambda **kw: session)
+                self.assertEqual(code, 1)
+                report = json.loads((fx.build / "runs" / status / "boot-report.json").read_text())
+                self.assertEqual(report["status"], status)
+                self.assertEqual(report["counters"]["presents"], 1)
+
+    def test_smoke_final_probe_fault_after_presents_fails_cold_and_warm(self):
+        trap = {"kind": "INDIRECT_CALL_MISS", "guestVa": "0x1", "message": "synthetic miss", "fatal": True}
+        with tempfile.TemporaryDirectory() as d:
+            fx = RepoFixture(Path(d))
+            for warm_run in (False, True):
+                for has_page_error in (False, True):
+                    name = f"{'warm' if warm_run else 'cold'}-{'page' if has_page_error else 'fault'}"
+                    faulted = make_fake_session_result(probe=make_sample_probe(presents=5, last_trap=trap),
+                                                       page_errors=["TypeError: fixture"] if has_page_error else [])
+                    sessions = iter((make_fake_session_result(), faulted) if warm_run else (faulted,))
+                    args = ["--smoke", "--name", name]
+                    if warm_run:
+                        args.append("--warm-boot-check")
+                    code, out, _, _, _ = fx.run_cli(*args, session_runner=lambda **kw: next(sessions))
+                    self.assertEqual(code, 1)
+                    run_dir = fx.build / "runs" / name
+                    report_name = "warm-boot-report.json" if warm_run else "boot-report.json"
+                    report = json.loads((run_dir / report_name).read_text())
+                    self.assertEqual(report["status"], "fault")
+                    self.assertEqual(report["exit_code"], 1)
+                    self.assertEqual(report["fault"]["kind"], "INDIRECT_CALL_MISS")
+                    self.assertEqual(report["counters"]["presents"], 5)
+                    self.assertEqual(report["counters"]["page_errors"], int(has_page_error))
+                    if warm_run:
+                        self.assertEqual(json.loads((run_dir / "boot-report.json").read_text())["status"], "ok")
+                    else:
+                        self.assertIn("runner exit 1", out)
+
+            trap = {"kind": "WASM_TRAP", "message": "INDIRECT_CALL_MISS", "fatal": True}
+            session = make_fake_session_result(probe=make_sample_probe(presents=5, last_trap=trap))
+            code, _, _, _, _ = fx.run_cli("--smoke", "--name", "wasm-trap",
+                                          session_runner=lambda **kw: session)
+            self.assertEqual(code, 1)
+            report = json.loads((fx.build / "runs" / "wasm-trap" / "boot-report.json").read_text())
+            self.assertEqual(report["status"], "fault")
+            self.assertEqual(report["fault"]["kind"], "WASM_TRAP")
+            self.assertEqual(report["fault"]["detail"], "INDIRECT_CALL_MISS")
+
+    def test_smoke_page_errors_and_missing_presents_are_reported_as_failures(self):
+        with tempfile.TemporaryDirectory() as d:
+            fx = RepoFixture(Path(d))
+            for name, errors, present_count in (("page-error", ["TypeError: fixture"], 1), ("no-present", [], 0)):
+                probe = make_sample_probe(stage="BOOTING", presents=present_count, milestones=[])
+                session = make_fake_session_result(probe=probe, page_errors=errors, presents=[], first_present_ms=None)
+                code, _, _, _, _ = fx.run_cli("--smoke", "--name", name, session_runner=lambda **kw: session)
+                self.assertEqual(code, 1)
+                report = json.loads((fx.build / "runs" / name / "boot-report.json").read_text())
+                self.assertEqual(report["status"], "error")
+                self.assertEqual(report["counters"]["page_errors"], len(errors))
+                self.assertEqual(report["counters"]["presents"], present_count)
+
+    def test_warm_smoke_failure_is_reported_without_hiding_cold_success(self):
+        with tempfile.TemporaryDirectory() as d:
+            fx = RepoFixture(Path(d))
+            cold = make_fake_session_result()
+            warm = make_fake_session_result(probe=make_sample_probe(stage="BOOTING", presents=0, milestones=[]),
+                                            presents=[], first_present_ms=None)
+            sessions = iter((cold, warm))
+            code, _, _, _, _ = fx.run_cli("--smoke", "--name", "warm", "--warm-boot-check",
+                                          session_runner=lambda **kw: next(sessions))
+            self.assertEqual(code, 1)
+            run_dir = fx.build / "runs" / "warm"
+            self.assertEqual(json.loads((run_dir / "boot-report.json").read_text())["status"], "ok")
+            self.assertEqual(json.loads((run_dir / "warm-boot-report.json").read_text())["status"], "error")
+
     def test_run_artifacts_sanitization_and_compare_boot_reports_parity(self):
         with tempfile.TemporaryDirectory() as d:
             fx = RepoFixture(Path(d))
