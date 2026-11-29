@@ -614,6 +614,33 @@ class ChromeDiscoveryTests(unittest.TestCase):
 
 
 class ReportAndBaselineTests(unittest.TestCase):
+    def test_smoke_page_errors_and_missing_presents_are_reported_as_failures(self):
+        with tempfile.TemporaryDirectory() as d:
+            fx = RepoFixture(Path(d))
+            for name, errors, present_count in (("page-error", ["TypeError: fixture"], 1), ("no-present", [], 0)):
+                probe = make_sample_probe(stage="BOOTING", presents=present_count, milestones=[])
+                session = make_fake_session_result(probe=probe, page_errors=errors, presents=[], first_present_ms=None)
+                code, _, _, _, _ = fx.run_cli("--smoke", "--name", name, session_runner=lambda **kw: session)
+                self.assertEqual(code, 1)
+                report = json.loads((fx.build / "runs" / name / "boot-report.json").read_text())
+                self.assertEqual(report["status"], "error")
+                self.assertEqual(report["counters"]["page_errors"], len(errors))
+                self.assertEqual(report["counters"]["presents"], present_count)
+
+    def test_warm_smoke_failure_is_reported_without_hiding_cold_success(self):
+        with tempfile.TemporaryDirectory() as d:
+            fx = RepoFixture(Path(d))
+            cold = make_fake_session_result()
+            warm = make_fake_session_result(probe=make_sample_probe(stage="BOOTING", presents=0, milestones=[]),
+                                            presents=[], first_present_ms=None)
+            sessions = iter((cold, warm))
+            code, _, _, _, _ = fx.run_cli("--smoke", "--name", "warm", "--warm-boot-check",
+                                          session_runner=lambda **kw: next(sessions))
+            self.assertEqual(code, 1)
+            run_dir = fx.build / "runs" / "warm"
+            self.assertEqual(json.loads((run_dir / "boot-report.json").read_text())["status"], "ok")
+            self.assertEqual(json.loads((run_dir / "warm-boot-report.json").read_text())["status"], "error")
+
     def test_run_artifacts_sanitization_and_compare_boot_reports_parity(self):
         with tempfile.TemporaryDirectory() as d:
             fx = RepoFixture(Path(d))
