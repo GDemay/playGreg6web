@@ -2920,6 +2920,19 @@ def _extract_present_count(probe: Mapping[str, Any]) -> int:
 
 def _classify_smoke_session(session: BrowserSessionResult) -> None:
     """Fail an otherwise successful synthetic smoke run that never started cleanly."""
+    probe = session.final_probe or {}
+    tracer = probe.get("tracerSummary")
+    trap = tracer.get("lastTrap") if isinstance(tracer, Mapping) else None
+    if isinstance(trap, Mapping) and trap.get("fatal") is True:
+        session.status = "fault"
+        session.ok = False
+        session.exit_code = 1
+        session.message = sanitize_text(str(trap.get("message") or trap.get("kind") or "fatal trap"))
+        return
+    if session.status == "fault":
+        session.ok = False
+        session.exit_code = 1
+        return
     if not session.ok or session.status != "ok":
         return
     if session.page_errors:
@@ -7904,8 +7917,12 @@ def _run(
         comparison = compare_with_baseline(args, run_dir, runs_dir)
         if comparison != 0:
             return comparison
-    if args.smoke and (not session.ok or session.status != "ok" or
-                       (warm_session and (not warm_session.ok or warm_session.status != "ok"))):
+    # The report incorporates traps first seen in the final probe, after the
+    # polling loop's last chance to set session.status. Preserve that fault
+    # classification even if the raw session still says "ok".
+    if args.smoke and (not session.ok or loaded_report.get("status") != "ok" or
+                       (warm_session and (not warm_session.ok or not warm_report or
+                                          warm_report.get("status") != "ok"))):
         return 1
     return 0
 
