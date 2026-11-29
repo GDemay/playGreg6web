@@ -448,9 +448,10 @@ public:
     // the list is executed (work completes at submission in this runtime, as fences do).
     void apply_immediate_writes();
     size_t immediate_write_count() const { return immediate_writes_.size(); }
-    // G66: numbers this list's read-back packets for one execution (ReadbackGate::issue) and patches
-    // the numbers into the recorded payloads. Runs before the list's packets are submitted.
-    void issue_readbacks();
+    // Prepare per-execution scratch before submission. Number and patch each occurrence only at
+    // the serialized packet-emission point (the same closed list may occur more than once).
+    void prepare_readbacks(std::vector<ReadbackGate::SubmissionIssue>& issues);
+    void patch_readbacks(const std::vector<ReadbackGate::SubmissionIssue>& issues, size_t& cursor);
     size_t readback_count() const { return readbacks_.size(); }
 
     // ---- Runtime side ----

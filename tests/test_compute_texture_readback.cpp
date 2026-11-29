@@ -5,9 +5,11 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <thread>
 #include <vector>
 
 #include "gpu/compute_texture_readback.h"
+#include "gpu/d3d12_guest_objects.h"
 #include "gpu/d3d12_readback.h"
 #include "gpu/gfx10_detile.h"
 
@@ -23,6 +25,15 @@ void check_impl(bool cond, const char* expr, int line) {
 
 using namespace playgta6::gpu;
 namespace cr = playgta6::gpu::compute_readback;
+
+bool issue_submission(d3d12_guest::ReadbackGate& gate,
+                      const std::shared_ptr<d3d12_guest::ReadbackGate::SubmissionTicket>& ticket,
+                      std::vector<d3d12_guest::ReadbackGate::SubmissionIssue>& issues,
+                      std::vector<std::function<void()>>& retired) {
+    while (!gate.try_issue_submission(ticket, issues, retired)) gate.wait_for_registration();
+    gate.finish_submission(ticket);
+    return true;
+}
 
 std::vector<uint8_t> synth(size_t n, uint32_t seed) {
     std::vector<uint8_t> v(n);
@@ -158,6 +169,218 @@ void test_gate_completion_callback() {
     gate.poll();
     CHECK(order.size() == 2);  // never run twice
 }
+
+void test_gate_reserves_preparing_submissions() {
+    d3d12_guest::ReadbackGate gate(/*hold=*/true, std::chrono::milliseconds(5000));
+    const auto first = gate.reserve_submission();
+    std::atomic<bool> signalled{false};
+    CHECK(gate.park([&] { signalled.store(true); }));
+    const auto second = gate.reserve_submission();
+    std::vector<d3d12_guest::ReadbackGate::SubmissionIssue> short_issue(1), long_issue(1);
+    std::vector<std::function<void()>> retired;
+    CHECK(issue_submission(gate, second, short_issue, retired));
+    CHECK(short_issue[0].seq == 1);
+    auto* done = reinterpret_cast<std::atomic<uint32_t>*>(gate.done_address());
+    done->fetch_add(1);
+    gate.poll();
+    CHECK(!signalled.load()); // The earlier submission has not been emitted yet.
+    CHECK(issue_submission(gate, first, long_issue, retired));
+    CHECK(long_issue[0].seq == 2);
+    gate.poll();
+    CHECK(!signalled.load());
+    done->fetch_add(1);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (!signalled.load() && std::chrono::steady_clock::now() < deadline) {
+        gate.poll();
+        std::this_thread::yield();
+    }
+    CHECK(signalled.load());
+}
+
+void test_gate_cancels_only_failed_preparations() {
+    std::atomic<unsigned> signals{0};
+    std::weak_ptr<d3d12_guest::ReadbackGate::SubmissionTicket> first_weak;
+    {
+        d3d12_guest::ReadbackGate gate(/*hold=*/true, std::chrono::milliseconds(5000));
+        CHECK(gate.issue(0, 0) == 1);
+        CHECK(gate.park([&] { signals.fetch_or(1); })); // Earlier signal excludes the ticket.
+        auto first = gate.reserve_submission();
+        first_weak = first;
+        auto retained = std::shared_ptr<int>(new int(0), [&gate](int* p) { delete p; (void)gate.stats(); });
+        std::weak_ptr<int> retained_weak = retained;
+        CHECK(gate.park([&, retained] { signals.fetch_or(2); }));
+        retained.reset();
+        auto second = gate.reserve_submission();
+        CHECK(gate.cancel_submission(first));
+        CHECK(retained_weak.expired()); // Capture destruction may re-enter the gate.
+        CHECK(!gate.cancel_submission(first));
+        CHECK(gate.stats().preparation_failures == 1);
+        auto* done = reinterpret_cast<std::atomic<uint32_t>*>(gate.done_address());
+        done->fetch_add(1);
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (signals.load() != 1 && std::chrono::steady_clock::now() < deadline) {
+            gate.poll();
+            std::this_thread::yield();
+        }
+        CHECK(signals.load() == 1); // Earlier signal can complete; dependent signal cannot.
+        std::vector<d3d12_guest::ReadbackGate::SubmissionIssue> issues(1);
+        std::vector<std::function<void()>> retired;
+        CHECK(issue_submission(gate, second, issues, retired));
+        CHECK(issues[0].seq == 2);
+        done->fetch_add(1);
+        gate.poll();
+        CHECK(gate.park([&] { signals.fetch_or(4); })); // Later signal also depends on failure.
+        gate.poll();
+        CHECK(signals.load() == 1);
+        first.reset();
+        CHECK(first_weak.expired()); // Failed signals release their captures without firing.
+    }
+    CHECK(first_weak.expired());
+    CHECK(signals.load() == 1);
+}
+
+void test_gate_batch_failure_is_atomic() {
+    std::atomic<bool> signalled{false};
+    std::atomic<bool> later_signalled{false};
+    std::atomic<unsigned> callback_mask{0};
+    std::atomic<unsigned> callback_count{0};
+    d3d12_guest::ReadbackGate gate(/*hold=*/true, std::chrono::milliseconds(5000));
+    CHECK(gate.issue(0, 0) == 1);
+    const auto ticket = gate.reserve_submission();
+    CHECK(gate.park([&] { signalled.store(true); }));
+    std::vector<d3d12_guest::ReadbackGate::SubmissionIssue> issues(2);
+    issues[0].on_complete = [&] { callback_mask.fetch_or(1); callback_count.fetch_add(1); };
+    issues[1].on_complete = [&] { callback_mask.fetch_or(2); callback_count.fetch_add(1); };
+    std::vector<std::function<void()>> retired;
+    const auto issued_before = gate.stats().issued;
+    const auto work_before = d3d12_guest::work_total(d3d12_guest::Work::ReadbacksIssued);
+    gate.fail_submission_after_for_testing(1);
+    bool threw = false;
+    try { issue_submission(gate, ticket, issues, retired); } catch (const std::bad_alloc&) { threw = true; }
+    CHECK(threw);
+    CHECK(gate.stats().issued == issued_before && gate.pending_count() == 1);
+    CHECK(d3d12_guest::work_total(d3d12_guest::Work::ReadbacksIssued) == work_before);
+    CHECK(issues[0].seq == 0 && issues[1].seq == 0 && issues[0].on_complete && issues[1].on_complete);
+    CHECK(callback_count.load() == 0 && !signalled.load());
+    CHECK(gate.cancel_submission(ticket));
+    CHECK(gate.stats().preparation_failures == 1);
+    auto* done = reinterpret_cast<std::atomic<uint32_t>*>(gate.done_address());
+    done->fetch_add(1);
+    gate.poll();
+    CHECK(!signalled.load());
+    const auto next = gate.reserve_submission();
+    CHECK(issue_submission(gate, next, issues, retired));
+    CHECK(issues[0].seq == 2 && issues[1].seq == 3); // No hole from the failed batch.
+    done->fetch_add(2);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (callback_count.load() != 2 && std::chrono::steady_clock::now() < deadline) {
+        gate.poll();
+        std::this_thread::yield();
+    }
+    CHECK(callback_count.load() == 2 && callback_mask.load() == 3);
+    CHECK(gate.park([&] { later_signalled.store(true); }));
+    gate.poll();
+    CHECK(!signalled.load() && !later_signalled.load());
+}
+
+void test_gate_reservation_failure_barrier_is_bounded() {
+    std::atomic<unsigned> signals{0};
+    d3d12_guest::ReadbackGate gate(/*hold=*/true, std::chrono::milliseconds(5000));
+    CHECK(gate.issue(0, 0) == 1);
+    CHECK(gate.park([&] { signals.fetch_or(1); })); // Before the failed reservation.
+    gate.fail_reservation_for_testing();
+    bool threw = false;
+    try { (void)gate.reserve_submission(); } catch (const std::bad_alloc&) { threw = true; }
+    CHECK(threw && gate.stats().preparation_failures == 1);
+    for (int i = 0; i < 1000; ++i) {
+        auto ticket = gate.reserve_submission();
+        std::weak_ptr<d3d12_guest::ReadbackGate::SubmissionTicket> weak = ticket;
+        CHECK(gate.cancel_submission(ticket));
+        ticket.reset();
+        CHECK(weak.expired()); // Canceled reservations do not accumulate in the gate.
+        auto token = std::make_shared<int>(0);
+        std::weak_ptr<int> callback_weak = token;
+        CHECK(gate.park([token, &signals] { signals.fetch_or(2); }));
+        token.reset();
+        CHECK(callback_weak.expired()); // Suppressed later signals are not retained either.
+    }
+    CHECK(gate.stats().signals_pending == 1 && gate.stats().preparation_failures == 1001);
+    reinterpret_cast<std::atomic<uint32_t>*>(gate.done_address())->fetch_add(1);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (signals.load() != 1 && std::chrono::steady_clock::now() < deadline) {
+        gate.poll();
+        std::this_thread::yield();
+    }
+    CHECK(signals.load() == 1);
+}
+
+void test_gate_reservation_failure_without_consumer() {
+    d3d12_guest::ReadbackGate gate(/*hold=*/false, std::chrono::milliseconds(5000));
+    gate.fail_reservation_for_testing();
+    bool threw = false;
+    try { (void)gate.reserve_submission(); } catch (const std::bad_alloc&) { threw = true; }
+    CHECK(threw && gate.stats().preparation_failures == 1);
+    for (int i = 0; i < 1000; ++i) {
+        auto ticket = gate.reserve_submission();
+        std::weak_ptr<d3d12_guest::ReadbackGate::SubmissionTicket> weak = ticket;
+        CHECK(gate.cancel_submission(ticket));
+        ticket.reset();
+        CHECK(weak.expired());
+        CHECK(!gate.park([] {})); // No-consumer mode keeps its documented no-hold contract.
+    }
+    CHECK(gate.stats().signals_pending == 0 && gate.stats().preparation_failures == 1001);
+}
+
+void test_gate_failed_handoff_does_not_retire_missing_readbacks() {
+    std::atomic<unsigned> callbacks{0};
+    std::atomic<bool> signalled{false};
+    d3d12_guest::ReadbackGate gate(/*hold=*/true, std::chrono::milliseconds(5000));
+    auto ticket = gate.reserve_submission();
+    std::vector<d3d12_guest::ReadbackGate::SubmissionIssue> issues(1);
+    std::vector<std::function<void()>> retired;
+    issues[0].on_complete = [&] { callbacks.fetch_add(1); };
+    while (!gate.try_issue_submission(ticket, issues, retired)) gate.wait_for_registration();
+    CHECK(gate.park([&] { signalled.store(true); }));
+    gate.fail_handoff(ticket);
+    gate.retire_failed_handoff(ticket);
+    reinterpret_cast<std::atomic<uint32_t>*>(gate.done_address())->fetch_add(1);
+    gate.poll();
+    CHECK(!signalled.load() && callbacks.load() == 0 && !gate.is_complete(1));
+    d3d12_guest::ReadbackSlot slot;
+    CHECK(!gate.try_poll_slot(1, &slot) && !slot.completed);
+    std::vector<d3d12_guest::ReadbackSlot> drained;
+    CHECK(gate.drain_completed_slots(&drained) == 0 && drained.empty());
+    CHECK(gate.stats().completed == 0 && gate.stats().pending == 1);
+    auto next = gate.reserve_submission();
+    bool rejected = false;
+    try { (void)issue_submission(gate, next, issues, retired); }
+    catch (const std::runtime_error&) { rejected = true; }
+    CHECK(rejected && gate.cancel_submission(next));
+}
+
+void test_gate_submission_wraps_32_bit_sequence() {
+    d3d12_guest::ReadbackGate gate(/*hold=*/true, std::chrono::milliseconds(5000));
+    CHECK(gate.seed_sequence_for_testing(0xfffffffeULL));
+    const auto ticket = gate.reserve_submission();
+    std::atomic<bool> signalled{false};
+    CHECK(gate.park([&] { signalled.store(true); }));
+    std::vector<d3d12_guest::ReadbackGate::SubmissionIssue> issues(2);
+    std::vector<std::function<void()>> retired;
+    CHECK(issue_submission(gate, ticket, issues, retired));
+    CHECK(issues[0].seq == 0xffffffffu && issues[1].seq == 0u);
+    auto* done = reinterpret_cast<std::atomic<uint32_t>*>(gate.done_address());
+    done->fetch_add(1);
+    gate.poll();
+    CHECK(!signalled.load());
+    done->fetch_add(1);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (!signalled.load() && std::chrono::steady_clock::now() < deadline) {
+        gate.poll();
+        std::this_thread::yield();
+    }
+    CHECK(signalled.load());
+    CHECK(gate.completed_count() == 0x100000000ULL);
+}
 }  // namespace
 
 int main() {
@@ -165,6 +388,13 @@ int main() {
     test_plan_rejects();
     test_never_fabricated();
     test_gate_completion_callback();
+    test_gate_reserves_preparing_submissions();
+    test_gate_cancels_only_failed_preparations();
+    test_gate_batch_failure_is_atomic();
+    test_gate_reservation_failure_barrier_is_bounded();
+    test_gate_reservation_failure_without_consumer();
+    test_gate_failed_handoff_does_not_retire_missing_readbacks();
+    test_gate_submission_wraps_32_bit_sequence();
     if (g_failures != 0) {
         std::fprintf(stderr, "%d failure(s)\n", g_failures);
         return 1;

@@ -1165,6 +1165,10 @@ public:
     void submit(const CommandEncoder& encoder) { submit(encoder.data(), encoder.size()); }
     // Several byte ranges as one submission (no other submission in between).
     void submit_parts(const std::vector<std::pair<const uint8_t*, size_t>>& parts);
+    // A command-list submission containing readbacks: sequence allocation and packet emission
+    // share the same serialization point. Per-list scratch is prepared before taking the lock.
+    void submit_readback_lists(const std::vector<CommandEncoder>& parts, const std::vector<CommandList*>& lists,
+                               const std::shared_ptr<ReadbackGate::SubmissionTicket>& ticket);
     // Queues `encoder`'s packets for the start of the next submission (submit_parts / present) instead of
     // writing them now: never blocks on the sink (the live pump's backpressure), so it may be called
     // with a device lock held. Every submission that can reference what the packets create or write
@@ -2074,6 +2078,7 @@ enum class Work : size_t {
     QueryResultsUnwritten,  // query results a resolve was asked for and could not write
     QueryPackets,           // begin / end / resolve packets for the consumer's query sets
     QueryResultsWritten,    // query results resolved into a buffer by the consumer
+    ReadbackPreparationFailures,
     Count
 };
 // #1963: how flush_cpu_buffers picks what to compare on native builds. Index (default): only the
