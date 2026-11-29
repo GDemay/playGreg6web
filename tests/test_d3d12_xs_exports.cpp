@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -17,6 +18,7 @@
 #include <iterator>
 #include <limits>
 #include <set>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -2335,6 +2337,398 @@ void test_gpu_readback() {
         CHECK(wait_for([&] { return load64(word) == 2; }));
         scene.release_all({list, gpu_buf, readback, fence});
     }
+}
+
+void test_readback_submission_callback_reentry() {
+    Fixture fx;
+    dg::DeviceOptions options;
+    options.gpu_readback_hold = true;
+    options.sink = [](const uint8_t*, size_t) {};
+    dx::set_device_options(options);
+    Scene scene(fx);
+    auto* dev = host_device(scene.device);
+    auto* queue = object_of<dg::CommandQueue>(scene.queue);
+    const uint64_t list = scene.new_list();
+    const uint64_t gpu = committed(fx, scene.device, 1, buffer_desc(256), 0x800);
+    const uint64_t rb = committed(fx, scene.device, 3, buffer_desc(256), 0x400);
+    CHECK(hr(fx.vcall(list, Slot2::Reset, {I(scene.allocator), I(0)})) == 0);
+    fx.vcall(list, Slot2::CopyBufferRegion, {I(rb), I(0), I(gpu), I(0), I(4)});
+    CHECK(hr(fx.vcall(list, Slot2::Close)) == 0);
+    std::atomic<bool> entered{false}, proceed{false}, callback_finished{false}, submitted{false};
+    auto& gate = dev->readbacks();
+    const auto blocked_ticket = gate.reserve_submission();
+    gate.issue_with_completion(0, 0, dg::ReadbackKind::Buffer, 0, [&] {
+        entered.store(true, std::memory_order_release);
+        while (!proceed.load(std::memory_order_acquire)) std::this_thread::yield();
+        gpu::CommandEncoder packet;
+        packet.nop();
+        dev->submit(packet); // May acquire submit_mutex; it must not deadlock the issuing thread.
+        callback_finished.store(true, std::memory_order_release);
+    });
+    auto* done = reinterpret_cast<std::atomic<uint32_t>*>(static_cast<uintptr_t>(gate.done_address()));
+    done->fetch_add(1);
+    std::thread callback([&] { gate.poll(); });
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (!entered.load(std::memory_order_acquire) && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::yield();
+    }
+    CHECK(entered.load(std::memory_order_acquire));
+    std::vector<dg::ReadbackGate::SubmissionIssue> blocked(1);
+    std::vector<std::function<void()>> retired;
+    CHECK(!gate.try_issue_submission(blocked_ticket, blocked, retired)); // Must not wait with submit locked.
+    std::thread submitter([&] { queue->execute({list}); submitted.store(true, std::memory_order_release); });
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    proceed.store(true, std::memory_order_release);
+    callback.join();
+    submitter.join();
+    CHECK(callback_finished.load(std::memory_order_acquire));
+    CHECK(submitted.load(std::memory_order_acquire));
+    while (!gate.try_issue_submission(blocked_ticket, blocked, retired)) gate.wait_for_registration();
+    gate.finish_submission(blocked_ticket);
+    scene.release_all({list, gpu, rb});
+}
+
+// A sink can block while a different thread queues a fence signal. The gate lock must already be
+// free, but the readback must already be registered before its packet is handed to the sink.
+void test_readback_submission_signal_during_sink() {
+    Fixture fx;
+    std::atomic<bool> active{false}, entered{false}, release{false};
+    GpuReadbackBufferPayload packet{};
+    dg::DeviceOptions options;
+    options.gpu_readback_hold = true;
+    options.fence_publish_lag = false;
+    options.sink = [&](const uint8_t* data, size_t size) {
+        if (!active.load(std::memory_order_acquire)) return;
+        for (size_t off = 0; off + sizeof(GpuPacketHeader) <= size;) {
+            GpuPacketHeader h{};
+            std::memcpy(&h, data + off, sizeof(h));
+            if (h.payload_bytes > size - off - sizeof(h)) break;
+            if (h.opcode == static_cast<uint16_t>(GpuOpcode::ReadbackBuffer) &&
+                h.payload_bytes >= sizeof(packet)) {
+                std::memcpy(&packet, data + off + sizeof(h), sizeof(packet));
+                entered.store(true, std::memory_order_release);
+                while (!release.load(std::memory_order_acquire)) std::this_thread::yield();
+            }
+            off += sizeof(h) + h.payload_bytes;
+        }
+    };
+    dx::set_device_options(options);
+    Scene scene(fx);
+    auto* dev = host_device(scene.device);
+    auto* queue = object_of<dg::CommandQueue>(scene.queue);
+    const uint64_t list = scene.new_list();
+    const uint64_t gpu = committed(fx, scene.device, 1, buffer_desc(256), 0x800);
+    const uint64_t rb = committed(fx, scene.device, 3, buffer_desc(256), 0x400);
+    CHECK(hr(fx.vcall(list, Slot2::Reset, {I(scene.allocator), I(0)})) == 0);
+    fx.vcall(list, Slot2::CopyBufferRegion, {I(rb), I(0), I(gpu), I(0), I(4)});
+    CHECK(hr(fx.vcall(list, Slot2::Close)) == 0);
+    int32_t result = -1;
+    const uint64_t fence = fx.create(scene.device, Slot::CreateFence, {I(0), I(0)}, dg::IID_ID3D12Fence, &result);
+    const uint64_t word = fx.vcall(fence, 12);
+    active.store(true, std::memory_order_release);
+    std::thread submitter([&] { queue->execute({list}); });
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (!entered.load(std::memory_order_acquire) && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::yield();
+    }
+    CHECK(entered.load(std::memory_order_acquire));
+    CHECK(hr(fx.vcall(scene.queue, Slot::QueueSignal, {I(fence), I(1)})) == 0);
+    CHECK(load64(word) == 0 && dev->readbacks().stats().signals_pending == 1);
+    std::memset(reinterpret_cast<void*>(static_cast<uintptr_t>(packet.dst_addr)), 0x72, 4);
+    auto* done = reinterpret_cast<std::atomic<uint32_t>*>(static_cast<uintptr_t>(packet.done_addr));
+    done->fetch_add(1); // Consumer can complete before the sink call returns.
+    dev->readbacks().poll();
+    CHECK(load64(word) == 0); // The entire submission handoff is still in progress.
+    release.store(true, std::memory_order_release);
+    submitter.join();
+    dev->readbacks().poll();
+    while (load64(word) != 1 && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::yield();
+    }
+    CHECK(load64(word) == 1);
+    active.store(false, std::memory_order_release);
+    scene.release_all({list, gpu, rb, fence});
+}
+
+void test_readback_submission_throwing_sink_is_visible() {
+    Fixture fx;
+    bool inject_failure = false;
+    dg::DeviceOptions options;
+    options.gpu_readback_hold = true;
+    options.fence_publish_lag = false;
+    options.sink = [&](const uint8_t* data, size_t size) {
+        if (!inject_failure) return;
+        for (size_t off = 0; off + sizeof(GpuPacketHeader) <= size;) {
+            GpuPacketHeader h{};
+            std::memcpy(&h, data + off, sizeof(h));
+            if (h.payload_bytes > size - off - sizeof(h)) break;
+            if (h.opcode == static_cast<uint16_t>(GpuOpcode::ReadbackBuffer)) {
+                throw std::runtime_error("synthetic readback sink failure");
+            }
+            off += sizeof(h) + h.payload_bytes;
+        }
+    };
+    dx::set_device_options(options);
+    Scene scene(fx);
+    auto* dev = host_device(scene.device);
+    auto* queue = object_of<dg::CommandQueue>(scene.queue);
+    const uint64_t list = scene.new_list();
+    const uint64_t gpu = committed(fx, scene.device, 1, buffer_desc(256), 0x800);
+    const uint64_t rb = committed(fx, scene.device, 3, buffer_desc(256), 0x400);
+    CHECK(hr(fx.vcall(list, Slot2::Reset, {I(scene.allocator), I(0)})) == 0);
+    fx.vcall(list, Slot2::CopyBufferRegion, {I(rb), I(0), I(gpu), I(0), I(4)});
+    CHECK(hr(fx.vcall(list, Slot2::Close)) == 0);
+    inject_failure = true;
+    bool caught = false;
+    try { queue->execute({list}); } catch (const std::runtime_error&) { caught = true; }
+    CHECK(caught);
+    CHECK(contains(dev->diagnostics(), "readback submission failed after registration"));
+    CHECK(dev->readbacks().stats().issued == 1 && dev->readbacks().stats().preparation_failures == 0);
+    int32_t result = -1;
+    const uint64_t fence = fx.create(scene.device, Slot::CreateFence, {I(0), I(0)}, dg::IID_ID3D12Fence, &result);
+    const uint64_t word = fx.vcall(fence, 12);
+    CHECK(hr(fx.vcall(scene.queue, Slot::QueueSignal, {I(fence), I(1)})) == 0);
+    CHECK(load64(word) == 0);
+    // Even an erroneously advanced completion counter cannot release a failed handoff.
+    auto* done = reinterpret_cast<std::atomic<uint32_t>*>(static_cast<uintptr_t>(dev->readbacks().done_address()));
+    done->fetch_add(1);
+    dev->readbacks().poll();
+    CHECK(load64(word) == 0);
+    // No later readback is admitted: otherwise its completion could fill the missing sequence.
+    bool rejected = false;
+    try { queue->execute({list}); } catch (const std::runtime_error&) { rejected = true; }
+    CHECK(rejected && dev->readbacks().stats().issued == 1);
+    inject_failure = false;
+    scene.release_all({list, gpu, rb, fence});
+}
+
+void test_readback_partial_handoff_failure_keeps_prior_signal() {
+    Fixture fx;
+    std::atomic<bool> active{false}, second_entered{false}, release{false}, caught{false};
+    unsigned seen = 0;
+    GpuReadbackBufferPayload first{};
+    dg::DeviceOptions options;
+    options.gpu_readback_hold = true;
+    options.fence_publish_lag = false;
+    options.sink = [&](const uint8_t* data, size_t size) {
+        if (!active.load(std::memory_order_acquire)) return;
+        for (size_t off = 0; off + sizeof(GpuPacketHeader) <= size;) {
+            GpuPacketHeader h{};
+            std::memcpy(&h, data + off, sizeof(h));
+            if (h.payload_bytes > size - off - sizeof(h)) break;
+            if (h.opcode == static_cast<uint16_t>(GpuOpcode::ReadbackBuffer)) {
+                ++seen;
+                if (seen == 1) std::memcpy(&first, data + off + sizeof(h), sizeof(first));
+                if (seen == 2) {
+                    second_entered.store(true, std::memory_order_release);
+                    while (!release.load(std::memory_order_acquire)) std::this_thread::yield();
+                    throw std::runtime_error("synthetic later sink failure");
+                }
+            }
+            off += sizeof(h) + h.payload_bytes;
+        }
+    };
+    dx::set_device_options(options);
+    Scene scene(fx);
+    auto* dev = host_device(scene.device);
+    auto* queue = object_of<dg::CommandQueue>(scene.queue);
+    const uint64_t list = scene.new_list();
+    const uint64_t gpu = committed(fx, scene.device, 1, buffer_desc(256), 0x800);
+    const uint64_t rb = committed(fx, scene.device, 3, buffer_desc(256), 0x400);
+    CHECK(hr(fx.vcall(list, Slot2::Reset, {I(scene.allocator), I(0)})) == 0);
+    fx.vcall(list, Slot2::CopyBufferRegion, {I(rb), I(0), I(gpu), I(0), I(4)});
+    CHECK(hr(fx.vcall(list, Slot2::Close)) == 0);
+    int32_t result = -1;
+    const uint64_t fence = fx.create(scene.device, Slot::CreateFence, {I(0), I(0)}, dg::IID_ID3D12Fence, &result);
+    const uint64_t word = fx.vcall(fence, 12);
+    active.store(true, std::memory_order_release);
+    std::thread submitter([&] {
+        try { queue->execute({list, list}); } catch (const std::runtime_error&) { caught.store(true); }
+    });
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (!second_entered.load(std::memory_order_acquire) && std::chrono::steady_clock::now() < deadline)
+        std::this_thread::yield();
+    CHECK(second_entered.load(std::memory_order_acquire));
+    CHECK(hr(fx.vcall(scene.queue, Slot::QueueSignal, {I(fence), I(1)})) == 0);
+    auto* done = reinterpret_cast<std::atomic<uint32_t>*>(static_cast<uintptr_t>(first.done_addr));
+    std::memset(reinterpret_cast<void*>(static_cast<uintptr_t>(first.dst_addr)), 0x72, 4);
+    done->fetch_add(1); // Only the first packet was accepted and completed.
+    dev->readbacks().poll();
+    CHECK(load64(word) == 0);
+    release.store(true, std::memory_order_release);
+    submitter.join();
+    CHECK(caught.load());
+    active.store(false, std::memory_order_release);
+    bool rejected = false;
+    try { queue->execute({list}); } catch (const std::runtime_error&) { rejected = true; }
+    CHECK(rejected && dev->readbacks().stats().issued == 2);
+    done->fetch_add(1); // Defensive: even a false prefix advance must not release this fence.
+    dev->readbacks().poll();
+    CHECK(load64(word) == 0);
+    scene.release_all({list, gpu, rb, fence});
+}
+
+void test_readback_submission_mid_batch_failure_is_atomic() {
+    std::atomic<bool> signalled{false};
+    Fixture fx;
+    dg::DeviceOptions options;
+    options.gpu_readback_hold = true;
+    options.fence_publish_lag = false;
+    options.sink = [&fx](const uint8_t* data, size_t size) { fx.captured.emplace_back(data, data + size); };
+    dx::set_device_options(options);
+    Scene scene(fx);
+    auto* dev = host_device(scene.device);
+    auto* queue = object_of<dg::CommandQueue>(scene.queue);
+    const uint64_t list = scene.new_list();
+    const uint64_t gpu = committed(fx, scene.device, 1, buffer_desc(256), 0x800);
+    const uint64_t rb = committed(fx, scene.device, 3, buffer_desc(256), 0x400);
+    CHECK(hr(fx.vcall(list, Slot2::Reset, {I(scene.allocator), I(0)})) == 0);
+    fx.vcall(list, Slot2::CopyBufferRegion, {I(rb), I(0), I(gpu), I(0), I(4)});
+    fx.vcall(list, Slot2::CopyBufferRegion, {I(rb), I(4), I(gpu), I(4), I(4)});
+    CHECK(hr(fx.vcall(list, Slot2::Close)) == 0);
+    const uint64_t failures_before = dg::work_total(dg::Work::ReadbackPreparationFailures);
+    const uint64_t issued_before = dg::work_total(dg::Work::ReadbacksIssued);
+    const size_t before = fx.captured.size();
+    dev->readbacks().fail_submission_after_for_testing(1);
+    bool caught = false;
+    try { queue->execute({list}); } catch (const std::bad_alloc&) { caught = true; }
+    CHECK(caught);
+    CHECK(dev->readbacks().stats().issued == 0 && dev->readbacks().stats().preparation_failures == 1);
+    CHECK(dg::work_total(dg::Work::ReadbacksIssued) == issued_before);
+    CHECK(dg::work_total(dg::Work::ReadbackPreparationFailures) == failures_before + 1);
+    CHECK(contains(dev->diagnostics(), "readback submission preparation failed; no readback packet was issued"));
+    CHECK(count_op(packets_since(fx, before), GpuOpcode::ReadbackBuffer) == 0);
+    const uint64_t rb_cpu = object_of<dg::Resource>(rb)->cpu_address();
+    uint64_t unchanged = ~uint64_t{0};
+    CHECK(com::read_guest(rb_cpu, &unchanged, sizeof(unchanged)) && unchanged == 0);
+    CHECK(dev->readbacks().park([&] { signalled.store(true); }));
+    const size_t retry_mark = fx.captured.size();
+    queue->execute({list});
+    std::vector<uint32_t> seqs;
+    for (const auto& p : packets_since(fx, retry_mark)) {
+        if (p.opcode == GpuOpcode::ReadbackBuffer) seqs.push_back(payload_as<GpuReadbackBufferPayload>(p).seq);
+    }
+    CHECK(seqs.size() == 2 && seqs[0] == 1 && seqs[1] == 2);
+    reinterpret_cast<std::atomic<uint32_t>*>(dev->readbacks().done_address())->fetch_add(2);
+    dev->readbacks().poll();
+    CHECK(!signalled.load()); // A successful later submission cannot hide the failed copy.
+    scene.release_all({list, gpu, rb});
+}
+
+void test_readback_reservation_failure_blocks_later_signal() {
+    std::atomic<bool> signalled{false};
+    Fixture fx;
+    dg::DeviceOptions options;
+    options.gpu_readback_hold = true;
+    options.sink = [&fx](const uint8_t* data, size_t size) { fx.captured.emplace_back(data, data + size); };
+    dx::set_device_options(options);
+    Scene scene(fx);
+    auto* dev = host_device(scene.device);
+    auto* queue = object_of<dg::CommandQueue>(scene.queue);
+    const uint64_t list = scene.new_list();
+    const uint64_t gpu = committed(fx, scene.device, 1, buffer_desc(256), 0x800);
+    const uint64_t rb = committed(fx, scene.device, 3, buffer_desc(256), 0x400);
+    CHECK(hr(fx.vcall(list, Slot2::Reset, {I(scene.allocator), I(0)})) == 0);
+    fx.vcall(list, Slot2::CopyBufferRegion, {I(rb), I(0), I(gpu), I(0), I(4)});
+    CHECK(hr(fx.vcall(list, Slot2::Close)) == 0);
+    const auto failures_before = dg::work_total(dg::Work::ReadbackPreparationFailures);
+    const auto before = fx.captured.size();
+    dev->readbacks().fail_reservation_for_testing();
+    bool caught = false;
+    try { queue->execute({list}); } catch (const std::bad_alloc&) { caught = true; }
+    CHECK(caught && dev->readbacks().stats().preparation_failures == 1);
+    CHECK(dg::work_total(dg::Work::ReadbackPreparationFailures) == failures_before + 1);
+    CHECK(count_op(packets_since(fx, before), GpuOpcode::ReadbackBuffer) == 0);
+    CHECK(contains(dev->diagnostics(), "readback submission preparation failed; no readback packet was issued"));
+    CHECK(dev->readbacks().park([&] { signalled.store(true); }));
+    queue->execute({list});
+    reinterpret_cast<std::atomic<uint32_t>*>(dev->readbacks().done_address())->fetch_add(1);
+    dev->readbacks().poll();
+    CHECK(!signalled.load());
+    scene.release_all({list, gpu, rb});
+}
+
+void test_readback_list_array_failure_blocks_later_signal() {
+    std::atomic<bool> signalled{false};
+    Fixture fx;
+    dg::DeviceOptions options;
+    options.gpu_readback_hold = true;
+    options.sink = [&fx](const uint8_t* data, size_t size) { fx.captured.emplace_back(data, data + size); };
+    dx::set_device_options(options);
+    Scene scene(fx);
+    auto* dev = host_device(scene.device);
+    const uint64_t list = scene.new_list();
+    const uint64_t gpu = committed(fx, scene.device, 1, buffer_desc(256), 0x800);
+    const uint64_t rb = committed(fx, scene.device, 3, buffer_desc(256), 0x400);
+    CHECK(hr(fx.vcall(list, Slot2::Reset, {I(scene.allocator), I(0)})) == 0);
+    fx.vcall(list, Slot2::CopyBufferRegion, {I(rb), I(0), I(gpu), I(0), I(4)});
+    CHECK(hr(fx.vcall(list, Slot2::Close)) == 0);
+    const uint64_t list_array = put_bytes(&list, sizeof(list));
+    const auto failures_before = dg::work_total(dg::Work::ReadbackPreparationFailures);
+    const auto before = fx.captured.size();
+    dev->readbacks().fail_list_array_for_testing();
+    bool caught = false;
+    try { fx.vcall(scene.queue, Slot2::ExecuteCommandLists, {I(1), I(list_array), I(0), I(3)}); }
+    catch (const std::bad_alloc&) { caught = true; }
+    CHECK(caught && dev->readbacks().stats().preparation_failures == 1);
+    CHECK(dg::work_total(dg::Work::ReadbackPreparationFailures) == failures_before + 1);
+    CHECK(count_op(packets_since(fx, before), GpuOpcode::ReadbackBuffer) == 0);
+    CHECK(contains(dev->diagnostics(), "GPU submission failed before readback classification"));
+    CHECK(dev->readbacks().park([&] { signalled.store(true); }));
+    fx.vcall(scene.queue, Slot2::ExecuteCommandLists, {I(1), I(list_array), I(0), I(3)});
+    reinterpret_cast<std::atomic<uint32_t>*>(dev->readbacks().done_address())->fetch_add(1);
+    dev->readbacks().poll();
+    CHECK(!signalled.load());
+    scene.release_all({list, gpu, rb});
+}
+
+// A completed readback's retile callback may be the last writer of a later copy source. The
+// callback has to run before ExecuteCommandLists snapshots any CPU-sourced writes for the GPU.
+void test_readback_completion_before_submission_snapshot() {
+    Fixture fx;
+    dg::DeviceOptions options;
+    options.gpu_readback_hold = true;
+    options.sink = [&fx](const uint8_t* data, size_t size) { fx.captured.emplace_back(data, data + size); };
+    dx::set_device_options(options);
+    Scene scene(fx);
+    auto* dev = host_device(scene.device);
+    const uint64_t list = scene.new_list();
+    const uint64_t upload = committed(fx, scene.device, 2, buffer_desc(256), 0xAC3);
+    const uint64_t gpu = committed(fx, scene.device, 1, buffer_desc(256), 0x800);
+    const uint64_t rb = committed(fx, scene.device, 3, buffer_desc(256), 0x400);
+    const uint64_t upload_cpu = object_of<dg::Resource>(upload)->cpu_address();
+    constexpr uint32_t old_value = 0x11223344u, new_value = 0x55667788u;
+    CHECK(com::write_guest(upload_cpu, old_value));
+    CHECK(hr(fx.vcall(list, Slot2::Reset, {I(scene.allocator), I(0)})) == 0);
+    fx.vcall(list, Slot2::CopyBufferRegion, {I(gpu), I(8), I(upload), I(0), I(4)});
+    fx.vcall(list, Slot2::CopyBufferRegion, {I(rb), I(0), I(gpu), I(8), I(4)});
+    CHECK(hr(fx.vcall(list, Slot2::Close)) == 0);
+
+    bool callback_ran = false;
+    const uint32_t seq = dev->readbacks().issue_with_completion(
+        0, 0, dg::ReadbackKind::Texture, 0, [&] {
+            callback_ran = com::write_guest(upload_cpu, new_value);
+        });
+    CHECK(seq == 1);
+    auto* done = reinterpret_cast<std::atomic<uint32_t>*>(
+        static_cast<uintptr_t>(dev->readbacks().done_address()));
+    done->fetch_add(1); // Consumer completed, but no caller has polled the callback yet.
+    CHECK(!callback_ran);
+    const size_t mark = fx.captured.size();
+    scene.execute({list});
+    CHECK(callback_ran);
+    bool copied = false;
+    for (const Packet& p : packets_since(fx, mark)) {
+        if (p.opcode != GpuOpcode::WriteBuffer) continue;
+        const auto w = payload_as<GpuWriteBufferPayload>(p);
+        if (w.id == object_of<dg::Resource>(gpu)->id() && w.dst_offset == 8 && w.data_len == 4) {
+            uint32_t copied_value = 0;
+            std::memcpy(&copied_value, p.payload.data() + sizeof(w), sizeof(copied_value));
+            copied = copied_value == new_value;
+        }
+    }
+    CHECK(copied);
+    scene.release_all({list, upload, gpu, rb});
 }
 
 void test_concurrent_recording() {
@@ -5203,6 +5597,126 @@ struct TexturedDrawHarness {
         fx.vcall(tex_rs, Slot::Release);
     }
 };
+
+// Force one real ExecuteCommandLists to pause in the production detile callback after its
+// readback has been reserved, while a second queue completes submission. No timing guess is used.
+void test_readback_submission_sequence_order() {
+    std::vector<std::pair<uint32_t, uint64_t>> observed;
+    std::atomic<bool> armed{false}, entered{false}, release{false}, short_emitted{false};
+    uint64_t dst_b = 0;
+    Fixture fx;
+    dg::DeviceOptions options;
+    options.gpu_readback_hold = true;
+    options.fence_publish_lag = false;
+    options.detile_texture = [&](const dg::TextureDetileRequest&, const uint8_t*, size_t, uint8_t* dst,
+                                 size_t bytes) {
+        std::memset(dst, 0x42, bytes);
+        if (armed.exchange(false, std::memory_order_acq_rel)) {
+            entered.store(true, std::memory_order_release);
+            while (!release.load(std::memory_order_acquire)) std::this_thread::yield();
+        }
+        return true;
+    };
+    options.sink = [&](const uint8_t* data, size_t size) {
+        for (size_t off = 0; off + sizeof(GpuPacketHeader) <= size;) {
+            GpuPacketHeader h{};
+            std::memcpy(&h, data + off, sizeof(h));
+            if (h.payload_bytes > size - off - sizeof(h)) break;
+            if (h.opcode == static_cast<uint16_t>(GpuOpcode::ReadbackBuffer) &&
+                h.payload_bytes >= sizeof(GpuReadbackBufferPayload)) {
+                GpuReadbackBufferPayload p{};
+                std::memcpy(&p, data + off + sizeof(h), sizeof(p));
+                observed.emplace_back(p.seq, p.dst_addr);
+                if (p.dst_addr == dst_b) short_emitted.store(true, std::memory_order_release);
+            }
+            off += sizeof(h) + h.payload_bytes;
+        }
+    };
+    dx::set_device_options(options);
+    Scene scene(fx);
+    TexturedDrawHarness harness(fx, scene);
+    auto* queue = object_of<dg::CommandQueue>(scene.queue);
+    const uint64_t queue2 = fx.create(scene.device, Slot::CreateCommandQueue,
+                                     {I(put(dg::GuestCommandQueueDesc{}))}, dg::IID_ID3D12CommandQueue);
+    auto* other_queue = object_of<dg::CommandQueue>(queue2);
+    const uint64_t a = scene.new_list(), b = scene.new_list();
+    const uint64_t texmem = put_aligned(std::vector<uint8_t>(65536, 0x21), 256);
+    dg::GuestResourceDesc desc = texture_desc(8, 8, 28, 0, 1);
+    desc.Layout = 0x102; // Console-tiled, so the real detile hook runs.
+    int32_t result = -1;
+    const uint64_t tex = fx.create(scene.device, Slot2::CreatePlacedResourceX,
+                                   {I(texmem), I(put(desc)), I(0), I(0)}, dg::IID_ID3D12Resource, &result);
+    CHECK(result == 0 && tex != 0);
+    dg::GuestShaderResourceViewDesc srv{};
+    srv.Format = 28;
+    srv.ViewDimension = 4;
+    srv.Shader4ComponentMapping = 0x1688;
+    srv.u[1] = 1;
+    fx.vcall(scene.device, Slot2::CreateShaderResourceView, {I(tex), I(put(srv)), I(harness.heap_cpu0)});
+    const uint64_t gpu = committed(fx, scene.device, 1, buffer_desc(256), 0x800);
+    const uint64_t rb = committed(fx, scene.device, 3, buffer_desc(256), 0x400);
+    const uint64_t rb_cpu = object_of<dg::Resource>(rb)->cpu_address();
+    const uint64_t dst_a = reinterpret_cast<uintptr_t>(com::guest_to_host(rb_cpu, 4));
+    dst_b = reinterpret_cast<uintptr_t>(com::guest_to_host(rb_cpu + 4, 4));
+    const uint64_t fence = fx.create(scene.device, Slot::CreateFence, {I(0), I(0)}, dg::IID_ID3D12Fence, &result);
+    const uint64_t fence_word = fx.vcall(fence, 12);
+
+    CHECK(hr(fx.vcall(a, Slot2::Reset, {I(scene.allocator), I(0)})) == 0);
+    const uint64_t heaps = put<uint64_t>(harness.srv_heap);
+    fx.vcall(a, 32, {I(1), I(heaps)});
+    fx.vcall(a, Slot2::SetGraphicsRootSignature, {I(harness.tex_rs)});
+    staged_set_pipeline_state(fx, fx.thread, a, harness.tex_pso);
+    fx.vcall(a, 36, {I(0), I(harness.heap_gpu0)});
+    fx.vcall(a, Slot2::OMSetRenderTargets, {I(1), I(put(scene.rtv)), I(0), I(0)});
+    fx.vcall(a, Slot2::RSSetViewports, {I(1), I(put(dg::GuestViewport{0, 0, 64, 64, 0, 1}))});
+    fx.vcall(a, Slot2::RSSetScissorRects, {I(1), I(put(dg::GuestRect{0, 0, 64, 64}))});
+    fx.vcall(a, Slot2::IASetPrimitiveTopology, {I(4)});
+    fx.vcall(a, Slot2::IASetVertexBuffers, {I(0), I(1), I(put(dg::GuestVertexBufferView{scene.vb_va, 36, 12}))});
+    fx.vcall(a, Slot2::DrawInstanced, {I(3), I(1), I(0), I(0)});
+    fx.vcall(a, Slot2::CopyBufferRegion, {I(rb), I(0), I(gpu), I(0), I(4)});
+    CHECK(hr(fx.vcall(a, Slot2::Close)) == 0);
+    CHECK(hr(fx.vcall(b, Slot2::Reset, {I(scene.allocator), I(0)})) == 0);
+    fx.vcall(b, Slot2::CopyBufferRegion, {I(rb), I(4), I(gpu), I(4), I(4)});
+    CHECK(hr(fx.vcall(b, Slot2::Close)) == 0);
+    CHECK(com::write_guest(texmem, uint32_t{0x12345678})); // Force refresh after recording.
+    armed.store(true, std::memory_order_release);
+    std::thread first([&] { queue->execute({a}); });
+    const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (!entered.load(std::memory_order_acquire) && std::chrono::steady_clock::now() < until) std::this_thread::yield();
+    CHECK(entered.load(std::memory_order_acquire));
+    CHECK(hr(fx.vcall(scene.queue, Slot::QueueSignal, {I(fence), I(1)})) == 0);
+    CHECK(load64(fence_word) == 0); // Reservation holds signals during CPU preparation.
+    std::thread second([&] { other_queue->execute({b}); });
+    while (!short_emitted.load(std::memory_order_acquire) && std::chrono::steady_clock::now() < until) std::this_thread::yield();
+    const bool short_first = short_emitted.load(std::memory_order_acquire);
+    release.store(true, std::memory_order_release);
+    first.join();
+    second.join();
+    CHECK(short_first);
+    CHECK(observed.size() == 2);
+    if (observed.size() == 2) {
+        std::fprintf(stderr, "READBACK_SEQ_ORDER %u %u short_first=%d\n", observed[0].first,
+                     observed[1].first, short_first);
+        CHECK(observed[0].second == dst_b && observed[1].second == dst_a);
+        CHECK(observed[0].first == 1 && observed[1].first == 2);
+    }
+    queue->execute({b, b});
+    CHECK(observed.size() == 4);
+    if (observed.size() == 4) {
+        std::fprintf(stderr, "READBACK_REPEAT_ORDER %u %u\n", observed[2].first, observed[3].first);
+        CHECK(observed[2].first == 3 && observed[3].first == 4);
+    }
+    auto* done = reinterpret_cast<std::atomic<uint32_t>*>(static_cast<uintptr_t>(host_device(scene.device)->readbacks().done_address()));
+    done->fetch_add(4);
+    const auto done_until = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (load64(fence_word) != 1 && std::chrono::steady_clock::now() < done_until) {
+        host_device(scene.device)->readbacks().poll();
+        std::this_thread::yield();
+    }
+    CHECK(load64(fence_word) == 1);
+    harness.release();
+    scene.release_all({a, b, tex, gpu, rb, queue2, fence});
+}
 
 // G49c Test 1: Default Device detiles tiled 0x102 (Sw256BD) and 0x109 (Sw64KBS) RGBA8 and BC7
 // textures automatically on draw with NO manual set_detile_fn, emitting exact 256B-aligned linear
@@ -10848,6 +11362,15 @@ int main() {
     test_unresolved_shaders_and_indexed_draws();
     test_copies_and_barriers();
     test_gpu_readback();
+    test_readback_submission_sequence_order();
+    test_readback_submission_callback_reentry();
+    test_readback_submission_signal_during_sink();
+    test_readback_submission_throwing_sink_is_visible();
+    test_readback_partial_handoff_failure_keeps_prior_signal();
+    test_readback_submission_mid_batch_failure_is_atomic();
+    test_readback_reservation_failure_blocks_later_signal();
+    test_readback_list_array_failure_blocks_later_signal();
+    test_readback_completion_before_submission_snapshot();
     test_a8_upload_widened();
     test_pooled_a8_zero_fill_uses_host_format();
     test_pooled_texture_gpu_clear();

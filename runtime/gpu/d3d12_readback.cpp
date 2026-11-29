@@ -2,6 +2,8 @@
 #include "os/thread_name.h"
 
 #include <limits>
+#include <new>
+#include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
@@ -79,6 +81,26 @@ ReadbackSlot ReadbackGate::issue_slot_impl(uint64_t guest_va, uint64_t bytes, Re
     // Advance completion tracking first so already-completed ring slots are not miscounted as
     // overflows when reusing the ring.
     const uint64_t done = completed_locked(st);
+    ReadbackSlot slot = issue_slot_locked(st, done, guest_va, bytes, kind, tag, std::move(on_complete));
+    // If consumer already ran ahead of seq (rare synthetic case), reconcile immediately.
+    if (done >= slot.seq) {
+        completed_locked(st);
+    }
+    return slot;
+}
+
+ReadbackSlot ReadbackGate::issue_slot_locked(State& st, uint64_t done, uint64_t guest_va, uint64_t bytes,
+                                             ReadbackKind kind, uint32_t tag, std::function<void()> on_complete) {
+    // Allocate before mutating the sequence/counters, so an allocation failure cannot make a
+    // nonexistent request look issued. Moving the completion closure is noexcept.
+    st.ranges_.emplace_back();
+    PendingRange& range = st.ranges_.back();
+    range.seq = st.issued_ + 1;
+    range.va = guest_va;
+    range.bytes = bytes;
+    range.kind = kind;
+    range.tag = tag;
+    range.on_complete = std::move(on_complete);
     const uint64_t seq = ++st.issued_;
     st.bytes_ += bytes;
     const size_t kidx = kind_index(kind);
@@ -105,19 +127,212 @@ ReadbackSlot ReadbackGate::issue_slot_impl(uint64_t guest_va, uint64_t bytes, Re
 
     // In non-holding builds (no active readback consumer), cap ranges_ so long runs cannot leak
     // memory unboundedly while still retaining recent window entries for synthetic/poll callers.
-    if (!st.hold_ && st.ranges_.size() >= st.ring_capacity_ * 2u) {
+    if (!st.hold_ && st.ranges_.size() > st.ring_capacity_ * 2u) {
         st.ranges_.pop_front();
     }
-    st.ranges_.push_back(PendingRange{seq, guest_va, bytes, kind, tag, std::move(on_complete)});
     count_work(Work::ReadbacksIssued);
     if (bytes != 0) {
         count_work(Work::ReadbackBytes, bytes);
     }
-    // If consumer already ran ahead of seq (rare synthetic case), reconcile immediately.
-    if (done >= seq) {
-        completed_locked(st);
-    }
     return slot;
+}
+
+std::shared_ptr<ReadbackGate::SubmissionTicket> ReadbackGate::reserve_submission() {
+    State& st = *state_;
+    std::lock_guard<std::mutex> lock(st.mutex_);
+    try {
+        if (st.fail_reservation_) {
+            st.fail_reservation_ = false;
+            throw std::bad_alloc();
+        }
+        auto ticket = std::make_shared<SubmissionTicket>();
+        st.preparing_.push_back(ticket);
+        return ticket;
+    } catch (...) {
+        // Set the barrier while holding the same lock as park(): no signal may slip between
+        // allocation failure and publication of the fact that this copy cannot complete.
+        st.preparation_failed_ = true;
+        ++st.preparation_failures_;
+        count_work(Work::ReadbackPreparationFailures);
+        ++st.wake_gen_;
+        st.cv_.notify_all();
+        throw;
+    }
+}
+
+void ReadbackGate::fail_unreserved_submission() {
+    State& st = *state_;
+    std::lock_guard<std::mutex> lock(st.mutex_);
+    st.preparation_failed_ = true;
+    ++st.preparation_failures_;
+    count_work(Work::ReadbackPreparationFailures);
+    ++st.wake_gen_;
+    st.cv_.notify_all();
+}
+
+bool ReadbackGate::cancel_submission(const std::shared_ptr<SubmissionTicket>& ticket) {
+    if (!ticket) return false;
+    State& st = *state_;
+    std::unique_lock<std::mutex> lock(st.mutex_);
+    const auto it = std::find(st.preparing_.begin(), st.preparing_.end(), ticket);
+    if (it == st.preparing_.end() || ticket->registered) return false;
+    ticket->failed = true;
+    ticket->registered = true;
+    ticket->last_seq = 0;
+    // Signals already parked own this ticket; later signals hit the sticky barrier.
+    // Neither path can report the missing copy as complete, and failed tickets do not accumulate.
+    st.preparing_.erase(it);
+    st.preparation_failed_ = true;
+    ++st.preparation_failures_;
+    count_work(Work::ReadbackPreparationFailures);
+    ++st.wake_gen_;
+    st.cv_.notify_all();
+    discard_failed_parked(st, lock, ticket);
+    return true;
+}
+
+bool ReadbackGate::try_issue_submission(const std::shared_ptr<SubmissionTicket>& ticket,
+                                         std::vector<SubmissionIssue>& issues,
+                                         std::vector<std::function<void()>>& retired) {
+    State& st = *state_;
+    std::unique_lock<std::mutex> lock(st.mutex_, std::try_to_lock);
+    if (!lock.owns_lock()) return false;
+    const auto ticket_it = std::find(st.preparing_.begin(), st.preparing_.end(), ticket);
+    if (st.handoff_failed_.load(std::memory_order_acquire)) {
+        throw std::runtime_error("readback timeline failed during sink handoff");
+    }
+    if (!ticket || ticket_it == st.preparing_.end() || ticket->registered) {
+        throw std::invalid_argument("readback submission ticket is not pending");
+    }
+    // Observe the counter without reconciling it here: reconciliation invokes callbacks that may
+    // acquire device locks or submit more work. Those callbacks run after the submit lock is free.
+    const uint64_t done = peek_completed_locked(st);
+    const size_t old_size = st.ranges_.size();
+    if (issues.size() > std::numeric_limits<size_t>::max() - old_size) throw std::bad_alloc();
+    const size_t combined = old_size + issues.size();
+    const size_t limit = st.ring_capacity_ * 2u;
+    const size_t drops = !st.hold_ && combined > limit ? combined - limit : 0;
+    if (drops > std::numeric_limits<size_t>::max() - retired.size()) throw std::bad_alloc();
+    // No callback may be destroyed while the submit lock is held. Reserve before touching state.
+    retired.reserve(retired.size() + drops);
+    size_t appended = 0;
+    try {
+        for (SubmissionIssue& issue : issues) {
+            if (st.fail_submission_after_ == appended) {
+                st.fail_submission_after_ = SIZE_MAX;
+                throw std::bad_alloc();
+            }
+            // Allocate the deque node before moving the callback. On allocation failure the
+            // original issue remains intact, and previously appended callbacks can be restored.
+            st.ranges_.emplace_back();
+            auto& range = st.ranges_.back();
+            range.seq = st.issued_ + appended + 1;
+            range.va = issue.guest_va;
+            range.bytes = issue.bytes;
+            range.kind = issue.kind;
+            range.tag = issue.tag;
+            range.on_complete = std::move(issue.on_complete);
+            ++appended;
+        }
+    } catch (...) {
+        while (appended != 0) {
+            --appended;
+            issues[appended].on_complete = std::move(st.ranges_.back().on_complete);
+            st.ranges_.pop_back();
+        }
+        throw;
+    }
+    // All throwing allocations succeeded. Commit counters and ring state only now.
+    for (SubmissionIssue& issue : issues) {
+        const uint64_t seq = ++st.issued_;
+        const size_t kidx = kind_index(issue.kind);
+        st.bytes_ += issue.bytes;
+        ++st.issued_by_kind_[kidx];
+        st.bytes_by_kind_[kidx] += issue.bytes;
+        st.pending_high_water_ = std::max(st.pending_high_water_, seq > done ? seq - done : 0u);
+        const uint32_t ridx = static_cast<uint32_t>(seq % st.ring_capacity_);
+        ReadbackSlot& slot = st.ring_[ridx];
+        if (slot.seq != 0 && !slot.completed && slot.seq > done) ++st.ring_overflows_;
+        slot = {seq, issue.guest_va, issue.bytes, issue.kind, issue.tag, ridx, done >= seq};
+        issue.seq = static_cast<uint32_t>(seq);
+        count_work(Work::ReadbacksIssued);
+        if (issue.bytes != 0) count_work(Work::ReadbackBytes, issue.bytes);
+    }
+    for (size_t i = 0; i < drops; ++i) {
+        if (st.ranges_.front().on_complete) retired.push_back(std::move(st.ranges_.front().on_complete));
+        st.ranges_.pop_front();
+    }
+    ticket->first_seq = st.issued_ - issues.size() + 1;
+    ticket->last_seq = st.issued_;
+    ticket->registered = true;
+    ++st.wake_gen_;
+    st.cv_.notify_all();
+    return true;
+}
+
+void ReadbackGate::finish_submission(const std::shared_ptr<SubmissionTicket>& ticket) {
+    State& st = *state_;
+    std::lock_guard<std::mutex> lock(st.mutex_);
+    ticket->handed_off = true;
+    st.preparing_.erase(std::remove(st.preparing_.begin(), st.preparing_.end(), ticket), st.preparing_.end());
+    ++st.wake_gen_;
+    st.cv_.notify_all();
+}
+
+void ReadbackGate::fail_handoff(const std::shared_ptr<SubmissionTicket>& ticket) noexcept {
+    state_->completion_limit_.store(ticket->first_seq - 1, std::memory_order_release);
+    ticket->failed.store(true, std::memory_order_release);
+    state_->handoff_failed_.store(true, std::memory_order_release);
+}
+
+void ReadbackGate::retire_failed_handoff(const std::shared_ptr<SubmissionTicket>& ticket) {
+    State& st = *state_;
+    std::unique_lock<std::mutex> lock(st.mutex_);
+    st.preparing_.erase(std::remove(st.preparing_.begin(), st.preparing_.end(), ticket), st.preparing_.end());
+    ++st.wake_gen_;
+    st.cv_.notify_all();
+    discard_failed_parked(st, lock, ticket);
+}
+
+void ReadbackGate::discard_failed_parked(State& st, std::unique_lock<std::mutex>& lock,
+                                           const std::shared_ptr<SubmissionTicket>& ticket) {
+    // The failed ticket blocks this signal and every later one permanently. Their callbacks must
+    // never run; destroy each outside the lock so retained guest objects cannot form a device cycle
+    // or re-enter the gate while locked. New signals are suppressed by the sticky failure barrier.
+    for (;;) {
+        const auto first = std::find_if(st.parked_.begin(), st.parked_.end(), [&](const Parked& parked) {
+            return std::find(parked.tickets.begin(), parked.tickets.end(), ticket) != parked.tickets.end();
+        });
+        if (first == st.parked_.end()) break;
+        auto release = std::move(st.parked_.back().release);
+        st.parked_.pop_back();
+        lock.unlock();
+        release = {};
+        lock.lock();
+    }
+}
+
+void ReadbackGate::wait_for_registration() {
+    std::lock_guard<std::mutex> lock(state_->mutex_);
+}
+
+void ReadbackGate::fail_submission_after_for_testing(size_t count) {
+    std::lock_guard<std::mutex> lock(state_->mutex_);
+    state_->fail_submission_after_ = count;
+}
+
+void ReadbackGate::fail_reservation_for_testing() {
+    std::lock_guard<std::mutex> lock(state_->mutex_);
+    state_->fail_reservation_ = true;
+}
+
+void ReadbackGate::fail_list_array_for_testing() {
+    state_->fail_list_array_.store(true, std::memory_order_relaxed);
+}
+
+void ReadbackGate::check_list_array_for_testing() {
+    if (state_->fail_list_array_.load(std::memory_order_relaxed) &&
+        state_->fail_list_array_.exchange(false, std::memory_order_relaxed)) throw std::bad_alloc();
 }
 
 uint32_t ReadbackGate::issue(uint64_t guest_va, uint64_t bytes, ReadbackKind kind, uint32_t tag) {
@@ -149,7 +364,8 @@ uint64_t ReadbackGate::peek_completed_locked(const State& st) {
     const uint32_t v = st.done_.load(std::memory_order_acquire);
     const uint64_t wraps = st.done_wraps_ + (v < st.done_last_ ? 1ull : 0ull);
     const uint64_t raw = (wraps << 32) | static_cast<uint64_t>(v);
-    return std::max(raw, st.reported_seen_);
+    const uint64_t limit = st.completion_limit_.load(std::memory_order_acquire);
+    return std::max(std::min(raw, limit), st.reported_seen_);
 }
 
 uint64_t ReadbackGate::completed_locked(State& st) {
@@ -158,7 +374,9 @@ uint64_t ReadbackGate::completed_locked(State& st) {
         ++st.done_wraps_;
     }
     st.done_last_ = v;
-    const uint64_t reported = std::max((st.done_wraps_ << 32) | static_cast<uint64_t>(v), st.reported_seen_);
+    const uint64_t raw = (st.done_wraps_ << 32) | static_cast<uint64_t>(v);
+    const uint64_t limit = st.completion_limit_.load(std::memory_order_acquire);
+    const uint64_t reported = std::max(std::min(raw, limit), st.reported_seen_);
     if (reported > st.reported_seen_) {
         count_work(Work::ReadbacksCompleted, reported - st.reported_seen_);
         st.reported_seen_ = reported;
@@ -284,19 +502,35 @@ bool ReadbackGate::park(std::function<void()> release) {
     if (!hold_) {
         return false;
     }
-    poll();  // signals already due go first (keeps the order)
     State& st = *state_;
+    {
+        std::lock_guard<std::mutex> lock(st.mutex_);
+        if (st.stop_) return false;
+        if (st.preparation_failed_ || st.handoff_failed_.load(std::memory_order_acquire)) {
+            ++st.signals_held_;
+            count_work(Work::ReadbackSignalsHeld);
+            return true;
+        }
+    }
+    poll();  // signals already due go first (keeps the order)
     std::lock_guard<std::mutex> lock(st.mutex_);
     if (st.stop_) {
         return false;
     }
+    // No outcome ABI exists to recover this timeline. Suppress subsequent signals without
+    // allocating or retaining callbacks; previously parked signals retain their own tickets.
+    if (st.preparation_failed_ || st.handoff_failed_.load(std::memory_order_acquire)) {
+        ++st.signals_held_;
+        count_work(Work::ReadbackSignalsHeld);
+        return true;
+    }
     // Preserve strict global FIFO signal order: if another thread (or an outer frame) is still
     // invoking earlier released callbacks, park behind it so the active drainer runs this signal
     // strictly after the earlier callbacks complete.
-    if (!st.releasing_ && st.parked_.empty() && completed_locked(st) >= st.issued_) {
+    if (!st.releasing_ && st.parked_.empty() && completed_locked(st) >= st.issued_ && st.preparing_.empty()) {
         return false;
     }
-    st.parked_.push_back({st.issued_, std::chrono::steady_clock::now(), std::move(release)});
+    st.parked_.push_back({st.issued_, std::chrono::steady_clock::now(), std::move(release), false, st.preparing_});
     ++st.signals_held_;
     ++st.wake_gen_;
     count_work(Work::ReadbackSignalsHeld);
@@ -325,7 +559,13 @@ size_t ReadbackGate::poll_state(State& st) {
         const auto now = std::chrono::steady_clock::now();
         while (!st.parked_.empty()) {
             Parked& p = st.parked_.front();
-            if (done < p.needed) {
+            uint64_t needed = p.needed;
+            bool preparing = false;
+            for (const auto& ticket : p.tickets) {
+                if (!ticket->handed_off || ticket->failed.load(std::memory_order_acquire)) preparing = true;
+                else needed = std::max(needed, ticket->last_seq);
+            }
+            if (preparing || done < needed) {
                 // Never publish a completion before the bytes arrived: the signal stays held. The
                 // timeout is a diagnostic only (once per held signal, logged loudly outside lock).
                 if (!p.warned && timeout_elapsed(now, p.at, st.timeout_)) {
@@ -457,6 +697,7 @@ ReadbackGate::Stats ReadbackGate::stats() const {
     s.timeouts = st.timeouts_;
     s.signals_held = st.signals_held_;
     s.signals_pending = st.parked_.size();
+    s.preparation_failures = st.preparation_failures_;
     s.holding = st.hold_;
     s.pending = st.issued_ > done ? (st.issued_ - done) : 0u;
     s.pending_high_water = st.pending_high_water_;
@@ -471,7 +712,7 @@ ReadbackGate::Stats ReadbackGate::stats() const {
 bool ReadbackGate::seed_sequence_for_testing(uint64_t base_seq) {
     State& st = *state_;
     std::lock_guard<std::mutex> lock(st.mutex_);
-    if (!st.parked_.empty() || !st.ranges_.empty()) {
+    if (!st.parked_.empty() || !st.ranges_.empty() || !st.preparing_.empty()) {
         return false;
     }
     const uint32_t low = static_cast<uint32_t>(base_seq & 0xFFFFFFFFull);
