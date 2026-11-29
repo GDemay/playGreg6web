@@ -136,7 +136,7 @@ impl Rdna2BlobInput {
         self
     }
 
-    /// Attach additional zero-initialized VS output param locations to this blob input.
+    /// Require VS output locations already backed by guest exports; missing values are rejected.
     pub fn with_extra_vs_output_params(mut self, extra_vs_output_params: BTreeSet<u8>) -> Self {
         self.extra_vs_output_params = extra_vs_output_params;
         self
@@ -205,6 +205,8 @@ pub struct Rdna2PackOptions {
     pub pack_version: PackVersion,
     /// When `true`, skip individual shaders that fail I/O, hash verification, size checks, or
     /// translation/Naga validation and record them in `summary.failures` instead of aborting.
+    /// An unresolved or semantically incompatible paired interface still rejects the entire
+    /// manifest: a stage-keyed pack cannot safely represent that pipeline-specific failure.
     pub best_effort: bool,
     /// Optional per-stage WGSL UTF-8 byte limit. When `Some(limit)`, any translated stage whose
     /// WGSL UTF-8 byte length exceeds `limit` is skipped cleanly instead of packed and counted in

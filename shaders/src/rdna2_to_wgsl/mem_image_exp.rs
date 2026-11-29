@@ -13,7 +13,7 @@ use super::isa_helpers::{
     ResourceKey, StorageDispatch, TexDim, checked_sgpr_reg, checked_vgpr_reg,
     gather_component_from_dmask, mimg_addr_layout,
 };
-use super::types::{MAX_INTER_STAGE_LOCATIONS, MeshOutputLayout, MrtOutputType};
+use super::types::{MeshOutputLayout, MrtOutputType};
 
 impl IrEmitter {
     // -- VINTRP (Fragment attribute interpolation) --
@@ -25,7 +25,7 @@ impl IrEmitter {
         let Some(arg_idx) = self.frag_in_arg else {
             return false;
         };
-        let clamped_attr = attr % MAX_INTER_STAGE_LOCATIONS;
+        let clamped_attr = attr;
         let Some(&member_idx) = self.frag_attr_member_index.get(&clamped_attr) else {
             return false;
         };
@@ -1162,7 +1162,7 @@ impl IrEmitter {
                     true
                 }
                 Rdna2ExportTarget::Param(n) => {
-                    let attr_idx = u32::from(n % MAX_INTER_STAGE_LOCATIONS);
+                    let attr_idx = u32::from(n);
                     if attr_idx >= layout.attribute_count() {
                         return true;
                     }
@@ -1269,7 +1269,7 @@ impl IrEmitter {
                 let Some(out_local) = self.vs_out_local else {
                     return false;
                 };
-                let clamped = n % MAX_INTER_STAGE_LOCATIONS;
+                let clamped = n;
                 let Some(&member_idx) = self.vs_param_member_index.get(&clamped) else {
                     return false;
                 };

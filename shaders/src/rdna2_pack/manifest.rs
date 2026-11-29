@@ -439,13 +439,12 @@ pub(super) fn collect_missing_vs_output_params_from_meta(
     manifest: &PipelineDumpManifest,
     vs_by_id: &HashMap<u64, StageInterstageMeta>,
     ps_by_id: &HashMap<u64, StageInterstageMeta>,
-) -> BTreeMap<u64, BTreeSet<u8>> {
-    const MAX_INTER_STAGE_LOCATIONS: u32 = 15;
+) -> Result<BTreeMap<u64, BTreeSet<u32>>, Rdna2PackError> {
     if manifest.pipelines.is_empty() {
-        return BTreeMap::new();
+        return Ok(BTreeMap::new());
     }
 
-    let mut missing: BTreeMap<u64, BTreeSet<u8>> = BTreeMap::new();
+    let mut missing: BTreeMap<u64, BTreeSet<u32>> = BTreeMap::new();
     for pipe in &manifest.pipelines {
         let Some(vs_id) = pipe.vs.and_then(|s| s.native_code_identity) else {
             continue;
@@ -457,34 +456,80 @@ pub(super) fn collect_missing_vs_output_params_from_meta(
             continue;
         };
 
+        let mut source_by_target = BTreeMap::new();
         for &ps_loc in &ps_meta.locations {
-            // Mirror runtime SPI_PS_INPUT_CNTL remap (`stage_reflection.cpp`):
-            // if FSSM maps this PS input's semantic_reg onto a VS output location, require that
-            // VS output location; otherwise require `ps_loc` directly.
-            let mapped_vs_loc = ps_meta
-                .params
-                .iter()
-                .find(|p| p.location == ps_loc && p.mask != Some(0))
-                .and_then(|p| {
-                    vs_meta
-                        .params
-                        .iter()
-                        .find(|v| v.semantic_reg == p.semantic_reg)
-                        .map(|v| v.location)
+            // Numeric location equality does not prove semantic equality when both FSSM
+            // tables have an entry. Require an unambiguous semantic match; retain the
+            // prior numeric-location fallback when metadata is unavailable for this input.
+            let ps_params: Vec<_> = ps_meta.params.iter()
+                .filter(|p| p.location == ps_loc && p.mask != Some(0)).collect();
+            let mut mapped_vs_loc = None;
+            if !ps_meta.params.is_empty() && !vs_meta.params.is_empty() && ps_params.is_empty() {
+                return Err(Rdna2PackError::ShaderFailed {
+                    code_identity: Some(vs_id),
+                    stage: Some(ShaderStage::Vertex),
+                    reason: format!("paired fragment input location {ps_loc} is absent from its FSSM semantic table"),
                 });
+            }
+            if !ps_params.is_empty() && !vs_meta.params.is_empty() {
+                for p in ps_params {
+                    let matches: BTreeSet<_> = vs_meta.params.iter()
+                        .filter(|v| v.semantic_reg == p.semantic_reg && v.mask != Some(0))
+                        .map(|v| v.location).collect();
+                    if matches.len() != 1 {
+                        return Err(Rdna2PackError::ShaderFailed {
+                            code_identity: Some(vs_id),
+                            stage: Some(ShaderStage::Vertex),
+                            reason: format!("paired fragment input location {ps_loc} semantic {} has no unambiguous vertex semantic match", p.semantic_reg),
+                        });
+                    }
+                    let loc = *matches.first().expect("exactly one match");
+                    if mapped_vs_loc.is_some_and(|previous| previous != loc) {
+                        return Err(Rdna2PackError::ShaderFailed {
+                            code_identity: Some(vs_id),
+                            stage: Some(ShaderStage::Vertex),
+                            reason: format!("paired fragment input location {ps_loc} maps to multiple vertex locations"),
+                        });
+                    }
+                    mapped_vs_loc = Some(loc);
+                }
+            }
             let required_vs_loc = mapped_vs_loc.unwrap_or(ps_loc);
-            if required_vs_loc < MAX_INTER_STAGE_LOCATIONS
-                && !vs_meta.locations.contains(&required_vs_loc)
+            if let Some(previous) = source_by_target.insert(required_vs_loc, ps_loc)
+                && previous != ps_loc
             {
+                return Err(Rdna2PackError::ShaderFailed {
+                    code_identity: Some(vs_id),
+                    stage: Some(ShaderStage::Vertex),
+                    reason: format!("paired fragment input locations {previous} and {ps_loc} both map to vertex location {required_vs_loc}; exact duplication lowering is unavailable"),
+                });
+            }
+            if !vs_meta.locations.contains(&required_vs_loc) {
                 missing
                     .entry(vs_id)
                     .or_default()
-                    .insert(required_vs_loc as u8);
+                    .insert(required_vs_loc);
             }
         }
     }
 
-    missing
+    Ok(missing)
+}
+
+/// A stage-keyed WGPK cannot encode a pipeline-specific replacement for an unknown varying.
+/// Reject even best-effort packs: skipping a shared VS would also break otherwise valid pipelines,
+/// and keeping it would permit a downstream compatibility patcher to fabricate a value.
+pub(super) fn reject_missing_vs_output_params(
+    missing: &BTreeMap<u64, BTreeSet<u32>>,
+) -> Result<(), Rdna2PackError> {
+    if let Some((&code_identity, locations)) = missing.first_key_value() {
+        return Err(Rdna2PackError::ShaderFailed {
+            code_identity: Some(code_identity),
+            stage: Some(ShaderStage::Vertex),
+            reason: format!("paired fragment shader requires missing vertex output locations {locations:?}; exact values are unknown"),
+        });
+    }
+    Ok(())
 }
 
 /// Prepared unique stage extracted from `manifest.native_stages` and `manifest.pipelines`.
@@ -615,9 +660,9 @@ pub(super) fn collect_missing_vs_output_params(
     manifest: &PipelineDumpManifest,
     unique_stages: &[PreparedManifestStage],
     outcomes: &[Option<TranslatedStageOutcome>],
-) -> BTreeMap<u64, BTreeSet<u8>> {
+) -> Result<BTreeMap<u64, BTreeSet<u32>>, Rdna2PackError> {
     if manifest.pipelines.is_empty() {
-        return BTreeMap::new();
+        return Ok(BTreeMap::new());
     }
 
     let mut vs_by_id: HashMap<u64, StageInterstageMeta> = HashMap::new();
@@ -823,5 +868,37 @@ pub(super) fn translate_manifest_stage(
                 format!("RDNA2->WGSL translation failed: {err}")
             },
         ),
+    }
+}
+
+#[cfg(test)]
+mod interstage_tests {
+    use super::*;
+    use crate::rdna2_pack::types::{PipelineDumpGraphicsPipeline, PipelineDumpStageRef};
+
+    #[test]
+    fn missing_location_detection_includes_15_and_respects_fssm_semantics() {
+        let manifest = PipelineDumpManifest {
+            schema: "playgta6-pipeline-dump".to_string(),
+            schema_version: 1,
+            native_stages: vec![], dxil: vec![],
+            pipelines: vec![PipelineDumpGraphicsPipeline {
+                vs: Some(PipelineDumpStageRef { native_code_identity: Some(1), dxil_identity: None }),
+                ps: Some(PipelineDumpStageRef { native_code_identity: Some(2), dxil_identity: None }),
+                ..PipelineDumpGraphicsPipeline::default()
+            }],
+        };
+        let mut vs = HashMap::new();
+        let mut ps = HashMap::new();
+        vs.insert(1, StageInterstageMeta { locations: vec![0], params: vec![] });
+        ps.insert(2, StageInterstageMeta { locations: vec![15], params: vec![] });
+        let missing = collect_missing_vs_output_params_from_meta(&manifest, &vs, &ps).unwrap();
+        assert_eq!(missing.get(&1).unwrap().iter().copied().collect::<Vec<_>>(), vec![15]);
+        assert!(reject_missing_vs_output_params(&missing).is_err());
+
+        // FSSM maps PS location 15 to an existing VS location 0; this is not a missing output.
+        vs.get_mut(&1).unwrap().params.push(WgslStageParamInfo { semantic_reg: 4, location: 0, mask: Some(0xf) });
+        ps.get_mut(&2).unwrap().params.push(WgslStageParamInfo { semantic_reg: 4, location: 15, mask: Some(0xf) });
+        assert!(collect_missing_vs_output_params_from_meta(&manifest, &vs, &ps).unwrap().is_empty());
     }
 }

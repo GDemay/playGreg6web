@@ -512,10 +512,14 @@ fn handles_empty_truncated_misaligned_and_fuzz_inputs_without_panicking() {
                 stage,
                 ..Rdna2TranslateOptions::default()
             };
-            let out = translate_rdna2_to_wgsl(&fuzz, &opts)
-                .expect("arbitrary fuzz bytes must still produce Naga-valid WGSL");
-            assert!(out.naga_validated);
-            assert_naga_wgsl_valid(&out.wgsl);
+            match translate_rdna2_to_wgsl(&fuzz, &opts) {
+                Ok(out) => {
+                    assert!(out.naga_validated);
+                    assert_naga_wgsl_valid(&out.wgsl);
+                }
+                Err(Rdna2TranslateError::UnsupportedInterstage(_)) => {},
+                Err(e) => panic!("unexpected translation failure for fuzz bytes: {e}"),
+            }
         }
     }
 }
