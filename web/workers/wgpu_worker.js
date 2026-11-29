@@ -9683,7 +9683,7 @@ if (typeof module !== 'undefined' && module.exports) {
   module.exports = exportedApi;
 }
 
-if (typeof self !== 'undefined' && typeof self.postMessage === 'function') {
+if (typeof document === 'undefined' && typeof self !== 'undefined' && typeof self.postMessage === 'function') {
   ensureRtBvhPreludeLoaded();
   const workerHandler = createWgpuWorkerHandler({
     postMessage: (data, transfer) =>

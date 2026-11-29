@@ -13,6 +13,14 @@ import { PerfMonitor } from '../telemetry/perf_monitor.js';
 // Side-effect imports register globalThis.PlayGta6* exports in both Browser ESM and Node.js ESM.
 import '../workers/gpu_ring.js';
 import '../workers/wgpu_swapchain.js';
+// The main-thread ESM path cannot use importScripts or CommonJS require. Load
+// the processor's extracted helpers before evaluating wgpu_worker.js.
+import '../workers/wgpu_staging_pool.js';
+import '../workers/wgpu_present_surface.js';
+import '../workers/wgpu_fallback_shaders.js';
+import '../workers/wgpu_device_recovery.js';
+import '../workers/wgpu_resource_ops.js';
+import '../workers/wgpu_pass_dispatch.js';
 import '../workers/wgpu_worker.js';
 import '../workers/gpu_recorder.js';
 

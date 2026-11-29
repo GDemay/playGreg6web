@@ -270,6 +270,16 @@ function buildPacketStreamInVm(vmCtx, packets) {
   return vmBytes;
 }
 
+test('loading the GPU processor on a window preserves the page message handler', () => {
+  const { vmCtx, loadScript } = createClassicWorkerContext(createMockWebGpuEnv());
+  vmCtx.document = {};
+  const pageHandler = () => {};
+  vmCtx.onmessage = pageHandler;
+  loadScript('./wgpu_worker.js');
+  assert.equal(typeof vmCtx.PlayGta6Wgpu.WgpuCommandProcessor, 'function');
+  assert.equal(vmCtx.onmessage, pageHandler);
+});
+
 function makeCreateBindGroupLayoutPayload(id, binding = 0, visibility = 0x3) {
   const buf = new ArrayBuffer(24 + 24);
   const view = new DataView(buf);
