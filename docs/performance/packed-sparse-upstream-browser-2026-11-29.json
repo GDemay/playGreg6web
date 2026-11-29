@@ -1,0 +1,52 @@
+{
+  "scope": "Chrome Wasm64 production Device flush, synthetic fixture, no GPU submission; one run per variant, not timing evidence",
+  "base": "e036c3ac3dc1a7d546782b2cc0faf12d805006db",
+  "runs": [
+    {
+      "variant": "base",
+      "browser": "Chrome/158.0.8127.89",
+      "result": {
+        "bytes": 67108864,
+        "written_bytes_per_flush": 4096,
+        "flushes": 8,
+        "mapping": "fragmented",
+        "compared_bytes": 524288,
+        "new_count": 65,
+        "new_bytes": 536904744,
+        "new_max": 67108864,
+        "linear_before_prime": 15032647680,
+        "linear_after_prime": 15032647680,
+        "linear_max_after_flush": 15032647680,
+        "digest": "a81aff9e06b97d4d",
+        "correct": true
+      },
+      "binary_sha256": {
+        "js": "8066ee1b086446fa3d3c38211d8c1ae04460b6a37815439c9e7468fba6dd05df",
+        "wasm": "899ce0de442c0483ab10905f4aea558f08006613696910fdd2cd9e5945c8a85b"
+      }
+    },
+    {
+      "variant": "candidate",
+      "browser": "Chrome/158.0.8127.89",
+      "result": {
+        "bytes": 67108864,
+        "written_bytes_per_flush": 4096,
+        "flushes": 8,
+        "mapping": "fragmented",
+        "compared_bytes": 524288,
+        "new_count": 65,
+        "new_bytes": 558120,
+        "new_max": 65536,
+        "linear_before_prime": 15032647680,
+        "linear_after_prime": 15032647680,
+        "linear_max_after_flush": 15032647680,
+        "digest": "a81aff9e06b97d4d",
+        "correct": true
+      },
+      "binary_sha256": {
+        "js": "89818ebeeabaef14a3e0701ecd187a5f3da09a3aa2b30ea0d89f3b22654afe81",
+        "wasm": "393dab0537f99a2dd194331dc5228235d4efddd04d2c4f64c540aaa5c62ee9e4"
+      }
+    }
+  ]
+}

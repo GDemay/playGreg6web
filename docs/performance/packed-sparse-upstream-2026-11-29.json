@@ -1,0 +1,1223 @@
+{
+  "base": "e036c3ac3dc1a7d546782b2cc0faf12d805006db",
+  "node": "v24.19.0",
+  "os": "macOS-27.0-arm64-arm-64bit-Mach-O",
+  "processor": "Apple M5",
+  "sampling": "sequential alternating pairs; one warm invocation per binary and case; instrumented C++ scalar/array operator new; timed flush excludes fixture writes and packet checks; competing host work is not controlled",
+  "unmeasured": "browser/GPU/game timing, physical RSS, malloc and aligned allocations",
+  "binaries": {
+    "before": {
+      "js_sha256": "203674ef19e815ef07543c3f53cadc3a9830a7c9c23b9302535a26dbd8884cce",
+      "wasm_sha256": "899ce0de442c0483ab10905f4aea558f08006613696910fdd2cd9e5945c8a85b"
+    },
+    "after": {
+      "js_sha256": "cf9d0249348acd71fb8501d6527724d77c959e0af47abc363faa4a0c8e7ed3f7",
+      "wasm_sha256": "393dab0537f99a2dd194331dc5228235d4efddd04d2c4f64c540aaa5c62ee9e4"
+    }
+  },
+  "cases": [
+    {
+      "mode": "contiguous",
+      "size_mib": 8,
+      "flushes": 32,
+      "before": [
+        {
+          "bytes": 8388608,
+          "written_bytes_per_flush": 4096,
+          "flushes": 32,
+          "mapping": "contiguous",
+          "wall_ms": 3.885056,
+          "compared_bytes": 2097152,
+          "new_count": 225,
+          "new_bytes": 135304,
+          "new_max": 4096,
+          "linear_before_prime": 15032647680,
+          "linear_after_prime": 15032647680,
+          "linear_max_after_flush": 15032647680,
+          "digest": "75578f78511f2685",
+          "correct": true,
+          "host_load_start": [
+            9.115234375,
+            9.529296875,
+            5.7734375
+          ],
+          "host_load_end": [
+            9.115234375,
+            9.529296875,
+            5.7734375
+          ],
+          "process_wall_s": 0.23254987499967683
+        },
+        {
+          "bytes": 8388608,
+          "written_bytes_per_flush": 4096,
+          "flushes": 32,
+          "mapping": "contiguous",
+          "wall_ms": 3.774976,
+          "compared_bytes": 2097152,
+          "new_count": 225,
+          "new_bytes": 135304,
+          "new_max": 4096,
+          "linear_before_prime": 15032647680,
+          "linear_after_prime": 15032647680,
+          "linear_max_after_flush": 15032647680,
+          "digest": "75578f78511f2685",
+          "correct": true,
+          "host_load_start": [
+            9.115234375,
+            9.529296875,
+            5.7734375
+          ],
+          "host_load_end": [
+            9.115234375,
+            9.529296875,
+            5.7734375
+          ],
+          "process_wall_s": 0.240489042000263
+        },
+        {
+          "bytes": 8388608,
+          "written_bytes_per_flush": 4096,
+          "flushes": 32,
+          "mapping": "contiguous",
+          "wall_ms": 3.81056,
+          "compared_bytes": 2097152,
+          "new_count": 225,
+          "new_bytes": 135304,
+          "new_max": 4096,
+          "linear_before_prime": 15032647680,
+          "linear_after_prime": 15032647680,
+          "linear_max_after_flush": 15032647680,
+          "digest": "75578f78511f2685",
+          "correct": true,
+          "host_load_start": [
+            9.115234375,
+            9.529296875,
+            5.7734375
+          ],
+          "host_load_end": [
+            9.115234375,
+            9.529296875,
+            5.7734375
+          ],
+          "process_wall_s": 0.23499558299954515
+        },
+        {
+          "bytes": 8388608,
+          "written_bytes_per_flush": 4096,
+          "flushes": 32,
+          "mapping": "contiguous",
+          "wall_ms": 3.829504,
+          "compared_bytes": 2097152,
+          "new_count": 225,
+          "new_bytes": 135304,
+          "new_max": 4096,
+          "linear_before_prime": 15032647680,
+          "linear_after_prime": 15032647680,
+          "linear_max_after_flush": 15032647680,
+          "digest": "75578f78511f2685",
+          "correct": true,
+          "host_load_start": [
+            9.115234375,
+            9.529296875,
+            5.7734375
+          ],
+          "host_load_end": [
+            9.115234375,
+            9.529296875,
+            5.7734375
+          ],
+          "process_wall_s": 0.22489633400073217
+        },
+        {
+          "bytes": 8388608,
+          "written_bytes_per_flush": 4096,
+          "flushes": 32,
+          "mapping": "contiguous",
+          "wall_ms": 3.763456,
+          "compared_bytes": 2097152,
+          "new_count": 225,
+          "new_bytes": 135304,
+          "new_max": 4096,
+          "linear_before_prime": 15032647680,
+          "linear_after_prime": 15032647680,
+          "linear_max_after_flush": 15032647680,
+          "digest": "75578f78511f2685",
+          "correct": true,
+          "host_load_start": [
+            9.115234375,
+            9.529296875,
+            5.7734375
+          ],
+          "host_load_end": [
+            9.115234375,
+            9.529296875,
+            5.7734375
+          ],
+          "process_wall_s": 0.2397575830000278
+        },
+        {
+          "bytes": 8388608,
+          "written_bytes_per_flush": 4096,
+          "flushes": 32,
+          "mapping": "contiguous",
+          "wall_ms": 3.759872,
+          "compared_bytes": 2097152,
+          "new_count": 225,
+          "new_bytes": 135304,
+          "new_max": 4096,
+          "linear_before_prime": 15032647680,
+          "linear_after_prime": 15032647680,
+          "linear_max_after_flush": 15032647680,
+          "digest": "75578f78511f2685",
+          "correct": true,
+          "host_load_start": [
+            9.115234375,
+            9.529296875,
+            5.7734375
+          ],
+          "host_load_end": [
+            9.115234375,
+            9.529296875,
+            5.7734375
+          ],
+          "process_wall_s": 0.22430758299924491
+        },
+        {
+          "bytes": 8388608,
+          "written_bytes_per_flush": 4096,
+          "flushes": 32,
+          "mapping": "contiguous",
+          "wall_ms": 3.936,
+          "compared_bytes": 2097152,
+          "new_count": 225,
+          "new_bytes": 135304,
+          "new_max": 4096,
+          "linear_before_prime": 15032647680,
+          "linear_after_prime": 15032647680,
+          "linear_max_after_flush": 15032647680,
+          "digest": "75578f78511f2685",
+          "correct": true,
+          "host_load_start": [
+            9.115234375,
+            9.529296875,
+            5.7734375
+          ],
+          "host_load_end": [
+            9.115234375,
+            9.529296875,
+            5.7734375
+          ],
+          "process_wall_s": 0.23542491600164794
+        }
+      ],
+      "after": [
+        {
+          "bytes": 8388608,
+          "written_bytes_per_flush": 4096,
+          "flushes": 32,
+          "mapping": "contiguous",
+          "wall_ms": 3.761152,
+          "compared_bytes": 2097152,
+          "new_count": 225,
+          "new_bytes": 135304,
+          "new_max": 4096,
+          "linear_before_prime": 15032647680,
+          "linear_after_prime": 15032647680,
+          "linear_max_after_flush": 15032647680,
+          "digest": "75578f78511f2685",
+          "correct": true,
+          "host_load_start": [
+            9.115234375,
+            9.529296875,
+            5.7734375
+          ],
+          "host_load_end": [
+            9.115234375,
+            9.529296875,
+            5.7734375
+          ],
+          "process_wall_s": 0.21152374999837775
+        },
+        {
+          "bytes": 8388608,
+          "written_bytes_per_flush": 4096,
+          "flushes": 32,
+          "mapping": "contiguous",
+          "wall_ms": 3.7568,
+          "compared_bytes": 2097152,
+          "new_count": 225,
+          "new_bytes": 135304,
+          "new_max": 4096,
+          "linear_before_prime": 15032647680,
+          "linear_after_prime": 15032647680,
+          "linear_max_after_flush": 15032647680,
+          "digest": "75578f78511f2685",
+          "correct": true,
+          "host_load_start": [
+            9.115234375,
+            9.529296875,
+            5.7734375
+          ],
+          "host_load_end": [
+            9.115234375,
+            9.529296875,
+            5.7734375
+          ],
+          "process_wall_s": 0.22649704199830012
+        },
+        {
+          "bytes": 8388608,
+          "written_bytes_per_flush": 4096,
+          "flushes": 32,
+          "mapping": "contiguous",
+          "wall_ms": 3.824384,
+          "compared_bytes": 2097152,
+          "new_count": 225,
+          "new_bytes": 135304,
+          "new_max": 4096,
+          "linear_before_prime": 15032647680,
+          "linear_after_prime": 15032647680,
+          "linear_max_after_flush": 15032647680,
+          "digest": "75578f78511f2685",
+          "correct": true,
+          "host_load_start": [
+            9.115234375,
+            9.529296875,
+            5.7734375
+          ],
+          "host_load_end": [
+            9.115234375,
+            9.529296875,
+            5.7734375
+          ],
+          "process_wall_s": 0.22942216699993878
+        },
+        {
+          "bytes": 8388608,
+          "written_bytes_per_flush": 4096,
+          "flushes": 32,
+          "mapping": "contiguous",
+          "wall_ms": 3.906816,
+          "compared_bytes": 2097152,
+          "new_count": 225,
+          "new_bytes": 135304,
+          "new_max": 4096,
+          "linear_before_prime": 15032647680,
+          "linear_after_prime": 15032647680,
+          "linear_max_after_flush": 15032647680,
+          "digest": "75578f78511f2685",
+          "correct": true,
+          "host_load_start": [
+            9.115234375,
+            9.529296875,
+            5.7734375
+          ],
+          "host_load_end": [
+            9.115234375,
+            9.529296875,
+            5.7734375
+          ],
+          "process_wall_s": 0.23020633300075133
+        },
+        {
+          "bytes": 8388608,
+          "written_bytes_per_flush": 4096,
+          "flushes": 32,
+          "mapping": "contiguous",
+          "wall_ms": 3.854336,
+          "compared_bytes": 2097152,
+          "new_count": 225,
+          "new_bytes": 135304,
+          "new_max": 4096,
+          "linear_before_prime": 15032647680,
+          "linear_after_prime": 15032647680,
+          "linear_max_after_flush": 15032647680,
+          "digest": "75578f78511f2685",
+          "correct": true,
+          "host_load_start": [
+            9.115234375,
+            9.529296875,
+            5.7734375
+          ],
+          "host_load_end": [
+            9.115234375,
+            9.529296875,
+            5.7734375
+          ],
+          "process_wall_s": 0.2327313330006291
+        },
+        {
+          "bytes": 8388608,
+          "written_bytes_per_flush": 4096,
+          "flushes": 32,
+          "mapping": "contiguous",
+          "wall_ms": 3.803904,
+          "compared_bytes": 2097152,
+          "new_count": 225,
+          "new_bytes": 135304,
+          "new_max": 4096,
+          "linear_before_prime": 15032647680,
+          "linear_after_prime": 15032647680,
+          "linear_max_after_flush": 15032647680,
+          "digest": "75578f78511f2685",
+          "correct": true,
+          "host_load_start": [
+            9.115234375,
+            9.529296875,
+            5.7734375
+          ],
+          "host_load_end": [
+            9.115234375,
+            9.529296875,
+            5.7734375
+          ],
+          "process_wall_s": 0.22564858400073717
+        },
+        {
+          "bytes": 8388608,
+          "written_bytes_per_flush": 4096,
+          "flushes": 32,
+          "mapping": "contiguous",
+          "wall_ms": 3.84384,
+          "compared_bytes": 2097152,
+          "new_count": 225,
+          "new_bytes": 135304,
+          "new_max": 4096,
+          "linear_before_prime": 15032647680,
+          "linear_after_prime": 15032647680,
+          "linear_max_after_flush": 15032647680,
+          "digest": "75578f78511f2685",
+          "correct": true,
+          "host_load_start": [
+            9.115234375,
+            9.529296875,
+            5.7734375
+          ],
+          "host_load_end": [
+            9.115234375,
+            9.529296875,
+            5.7734375
+          ],
+          "process_wall_s": 0.22769766700002947
+        }
+      ],
+      "median_ms_per_flush": {
+        "before": 0.11908,
+        "after": 0.119512
+      },
+      "range_ms_per_flush": {
+        "before": [
+          0.117496,
+          0.123
+        ],
+        "after": [
+          0.1174,
+          0.122088
+        ]
+      }
+    },
+    {
+      "mode": "fragmented",
+      "size_mib": 64,
+      "flushes": 64,
+      "before": [
+        {
+          "bytes": 67108864,
+          "written_bytes_per_flush": 4096,
+          "flushes": 64,
+          "mapping": "fragmented",
+          "wall_ms": 8.03584,
+          "compared_bytes": 4194304,
+          "new_count": 513,
+          "new_bytes": 4295237896,
+          "new_max": 67108864,
+          "linear_before_prime": 15032647680,
+          "linear_after_prime": 15032647680,
+          "linear_max_after_flush": 15032647680,
+          "digest": "b4510a1f94ac6e65",
+          "correct": true,
+          "host_load_start": [
+            10.22705078125,
+            9.7529296875,
+            5.8740234375
+          ],
+          "host_load_end": [
+            10.22705078125,
+            9.7529296875,
+            5.8740234375
+          ],
+          "process_wall_s": 0.2807829170014884
+        },
+        {
+          "bytes": 67108864,
+          "written_bytes_per_flush": 4096,
+          "flushes": 64,
+          "mapping": "fragmented",
+          "wall_ms": 7.894272,
+          "compared_bytes": 4194304,
+          "new_count": 513,
+          "new_bytes": 4295237896,
+          "new_max": 67108864,
+          "linear_before_prime": 15032647680,
+          "linear_after_prime": 15032647680,
+          "linear_max_after_flush": 15032647680,
+          "digest": "b4510a1f94ac6e65",
+          "correct": true,
+          "host_load_start": [
+            10.22705078125,
+            9.7529296875,
+            5.8740234375
+          ],
+          "host_load_end": [
+            10.22705078125,
+            9.7529296875,
+            5.8740234375
+          ],
+          "process_wall_s": 0.26202562500111526
+        },
+        {
+          "bytes": 67108864,
+          "written_bytes_per_flush": 4096,
+          "flushes": 64,
+          "mapping": "fragmented",
+          "wall_ms": 8.194304,
+          "compared_bytes": 4194304,
+          "new_count": 513,
+          "new_bytes": 4295237896,
+          "new_max": 67108864,
+          "linear_before_prime": 15032647680,
+          "linear_after_prime": 15032647680,
+          "linear_max_after_flush": 15032647680,
+          "digest": "b4510a1f94ac6e65",
+          "correct": true,
+          "host_load_start": [
+            10.22705078125,
+            9.7529296875,
+            5.8740234375
+          ],
+          "host_load_end": [
+            10.22705078125,
+            9.7529296875,
+            5.8740234375
+          ],
+          "process_wall_s": 0.26902700000027835
+        },
+        {
+          "bytes": 67108864,
+          "written_bytes_per_flush": 4096,
+          "flushes": 64,
+          "mapping": "fragmented",
+          "wall_ms": 8.050688,
+          "compared_bytes": 4194304,
+          "new_count": 513,
+          "new_bytes": 4295237896,
+          "new_max": 67108864,
+          "linear_before_prime": 15032647680,
+          "linear_after_prime": 15032647680,
+          "linear_max_after_flush": 15032647680,
+          "digest": "b4510a1f94ac6e65",
+          "correct": true,
+          "host_load_start": [
+            10.22705078125,
+            9.7529296875,
+            5.8740234375
+          ],
+          "host_load_end": [
+            10.22705078125,
+            9.7529296875,
+            5.8740234375
+          ],
+          "process_wall_s": 0.2626984589987842
+        },
+        {
+          "bytes": 67108864,
+          "written_bytes_per_flush": 4096,
+          "flushes": 64,
+          "mapping": "fragmented",
+          "wall_ms": 7.978496,
+          "compared_bytes": 4194304,
+          "new_count": 513,
+          "new_bytes": 4295237896,
+          "new_max": 67108864,
+          "linear_before_prime": 15032647680,
+          "linear_after_prime": 15032647680,
+          "linear_max_after_flush": 15032647680,
+          "digest": "b4510a1f94ac6e65",
+          "correct": true,
+          "host_load_start": [
+            10.22705078125,
+            9.7529296875,
+            5.8740234375
+          ],
+          "host_load_end": [
+            10.22705078125,
+            9.7529296875,
+            5.8740234375
+          ],
+          "process_wall_s": 0.2621952909994434
+        },
+        {
+          "bytes": 67108864,
+          "written_bytes_per_flush": 4096,
+          "flushes": 64,
+          "mapping": "fragmented",
+          "wall_ms": 7.9808,
+          "compared_bytes": 4194304,
+          "new_count": 513,
+          "new_bytes": 4295237896,
+          "new_max": 67108864,
+          "linear_before_prime": 15032647680,
+          "linear_after_prime": 15032647680,
+          "linear_max_after_flush": 15032647680,
+          "digest": "b4510a1f94ac6e65",
+          "correct": true,
+          "host_load_start": [
+            10.22705078125,
+            9.7529296875,
+            5.8740234375
+          ],
+          "host_load_end": [
+            10.22705078125,
+            9.7529296875,
+            5.8740234375
+          ],
+          "process_wall_s": 0.2640204579984129
+        },
+        {
+          "bytes": 67108864,
+          "written_bytes_per_flush": 4096,
+          "flushes": 64,
+          "mapping": "fragmented",
+          "wall_ms": 7.858688,
+          "compared_bytes": 4194304,
+          "new_count": 513,
+          "new_bytes": 4295237896,
+          "new_max": 67108864,
+          "linear_before_prime": 15032647680,
+          "linear_after_prime": 15032647680,
+          "linear_max_after_flush": 15032647680,
+          "digest": "b4510a1f94ac6e65",
+          "correct": true,
+          "host_load_start": [
+            10.22705078125,
+            9.7529296875,
+            5.8740234375
+          ],
+          "host_load_end": [
+            10.22705078125,
+            9.7529296875,
+            5.8740234375
+          ],
+          "process_wall_s": 0.26474945900008606
+        }
+      ],
+      "after": [
+        {
+          "bytes": 67108864,
+          "written_bytes_per_flush": 4096,
+          "flushes": 64,
+          "mapping": "fragmented",
+          "wall_ms": 7.868928,
+          "compared_bytes": 4194304,
+          "new_count": 513,
+          "new_bytes": 4464904,
+          "new_max": 65536,
+          "linear_before_prime": 15032647680,
+          "linear_after_prime": 15032647680,
+          "linear_max_after_flush": 15032647680,
+          "digest": "b4510a1f94ac6e65",
+          "correct": true,
+          "host_load_start": [
+            10.22705078125,
+            9.7529296875,
+            5.8740234375
+          ],
+          "host_load_end": [
+            10.22705078125,
+            9.7529296875,
+            5.8740234375
+          ],
+          "process_wall_s": 0.25519962500038673
+        },
+        {
+          "bytes": 67108864,
+          "written_bytes_per_flush": 4096,
+          "flushes": 64,
+          "mapping": "fragmented",
+          "wall_ms": 7.894272,
+          "compared_bytes": 4194304,
+          "new_count": 513,
+          "new_bytes": 4464904,
+          "new_max": 65536,
+          "linear_before_prime": 15032647680,
+          "linear_after_prime": 15032647680,
+          "linear_max_after_flush": 15032647680,
+          "digest": "b4510a1f94ac6e65",
+          "correct": true,
+          "host_load_start": [
+            10.22705078125,
+            9.7529296875,
+            5.8740234375
+          ],
+          "host_load_end": [
+            10.22705078125,
+            9.7529296875,
+            5.8740234375
+          ],
+          "process_wall_s": 0.2649119170000631
+        },
+        {
+          "bytes": 67108864,
+          "written_bytes_per_flush": 4096,
+          "flushes": 64,
+          "mapping": "fragmented",
+          "wall_ms": 7.992576,
+          "compared_bytes": 4194304,
+          "new_count": 513,
+          "new_bytes": 4464904,
+          "new_max": 65536,
+          "linear_before_prime": 15032647680,
+          "linear_after_prime": 15032647680,
+          "linear_max_after_flush": 15032647680,
+          "digest": "b4510a1f94ac6e65",
+          "correct": true,
+          "host_load_start": [
+            10.22705078125,
+            9.7529296875,
+            5.8740234375
+          ],
+          "host_load_end": [
+            10.22705078125,
+            9.7529296875,
+            5.8740234375
+          ],
+          "process_wall_s": 0.26988258299934387
+        },
+        {
+          "bytes": 67108864,
+          "written_bytes_per_flush": 4096,
+          "flushes": 64,
+          "mapping": "fragmented",
+          "wall_ms": 8.030208,
+          "compared_bytes": 4194304,
+          "new_count": 513,
+          "new_bytes": 4464904,
+          "new_max": 65536,
+          "linear_before_prime": 15032647680,
+          "linear_after_prime": 15032647680,
+          "linear_max_after_flush": 15032647680,
+          "digest": "b4510a1f94ac6e65",
+          "correct": true,
+          "host_load_start": [
+            10.22705078125,
+            9.7529296875,
+            5.8740234375
+          ],
+          "host_load_end": [
+            10.22705078125,
+            9.7529296875,
+            5.8740234375
+          ],
+          "process_wall_s": 0.26570154200089746
+        },
+        {
+          "bytes": 67108864,
+          "written_bytes_per_flush": 4096,
+          "flushes": 64,
+          "mapping": "fragmented",
+          "wall_ms": 7.933184,
+          "compared_bytes": 4194304,
+          "new_count": 513,
+          "new_bytes": 4464904,
+          "new_max": 65536,
+          "linear_before_prime": 15032647680,
+          "linear_after_prime": 15032647680,
+          "linear_max_after_flush": 15032647680,
+          "digest": "b4510a1f94ac6e65",
+          "correct": true,
+          "host_load_start": [
+            10.22705078125,
+            9.7529296875,
+            5.8740234375
+          ],
+          "host_load_end": [
+            10.22705078125,
+            9.7529296875,
+            5.8740234375
+          ],
+          "process_wall_s": 0.26379333299883
+        },
+        {
+          "bytes": 67108864,
+          "written_bytes_per_flush": 4096,
+          "flushes": 64,
+          "mapping": "fragmented",
+          "wall_ms": 7.814144,
+          "compared_bytes": 4194304,
+          "new_count": 513,
+          "new_bytes": 4464904,
+          "new_max": 65536,
+          "linear_before_prime": 15032647680,
+          "linear_after_prime": 15032647680,
+          "linear_max_after_flush": 15032647680,
+          "digest": "b4510a1f94ac6e65",
+          "correct": true,
+          "host_load_start": [
+            10.22705078125,
+            9.7529296875,
+            5.8740234375
+          ],
+          "host_load_end": [
+            10.22705078125,
+            9.7529296875,
+            5.8740234375
+          ],
+          "process_wall_s": 0.2630157090006833
+        },
+        {
+          "bytes": 67108864,
+          "written_bytes_per_flush": 4096,
+          "flushes": 64,
+          "mapping": "fragmented",
+          "wall_ms": 7.932672,
+          "compared_bytes": 4194304,
+          "new_count": 513,
+          "new_bytes": 4464904,
+          "new_max": 65536,
+          "linear_before_prime": 15032647680,
+          "linear_after_prime": 15032647680,
+          "linear_max_after_flush": 15032647680,
+          "digest": "b4510a1f94ac6e65",
+          "correct": true,
+          "host_load_start": [
+            10.22705078125,
+            9.7529296875,
+            5.8740234375
+          ],
+          "host_load_end": [
+            10.22705078125,
+            9.7529296875,
+            5.8740234375
+          ],
+          "process_wall_s": 0.26625058299941884
+        }
+      ],
+      "median_ms_per_flush": {
+        "before": 0.1247,
+        "after": 0.123948
+      },
+      "range_ms_per_flush": {
+        "before": [
+          0.122792,
+          0.128036
+        ],
+        "after": [
+          0.122096,
+          0.125472
+        ]
+      }
+    },
+    {
+      "mode": "fragmented-quarter",
+      "size_mib": 8,
+      "flushes": 16,
+      "before": [
+        {
+          "bytes": 8388608,
+          "written_bytes_per_flush": 2097152,
+          "flushes": 16,
+          "mapping": "fragmented-quarter",
+          "wall_ms": 6.208,
+          "compared_bytes": 33554432,
+          "new_count": 273,
+          "new_bytes": 134291272,
+          "new_max": 8388608,
+          "linear_before_prime": 15032647680,
+          "linear_after_prime": 15032647680,
+          "linear_max_after_flush": 15032647680,
+          "digest": "718fc9ccd0e68125",
+          "correct": true,
+          "host_load_start": [
+            10.22705078125,
+            9.7529296875,
+            5.8740234375
+          ],
+          "host_load_end": [
+            9.72802734375,
+            9.6572265625,
+            5.86279296875
+          ],
+          "process_wall_s": 0.3075338750004448
+        },
+        {
+          "bytes": 8388608,
+          "written_bytes_per_flush": 2097152,
+          "flushes": 16,
+          "mapping": "fragmented-quarter",
+          "wall_ms": 6.132992,
+          "compared_bytes": 33554432,
+          "new_count": 273,
+          "new_bytes": 134291272,
+          "new_max": 8388608,
+          "linear_before_prime": 15032647680,
+          "linear_after_prime": 15032647680,
+          "linear_max_after_flush": 15032647680,
+          "digest": "718fc9ccd0e68125",
+          "correct": true,
+          "host_load_start": [
+            9.72802734375,
+            9.6572265625,
+            5.86279296875
+          ],
+          "host_load_end": [
+            9.72802734375,
+            9.6572265625,
+            5.86279296875
+          ],
+          "process_wall_s": 0.27270333299929916
+        },
+        {
+          "bytes": 8388608,
+          "written_bytes_per_flush": 2097152,
+          "flushes": 16,
+          "mapping": "fragmented-quarter",
+          "wall_ms": 6.131712,
+          "compared_bytes": 33554432,
+          "new_count": 273,
+          "new_bytes": 134291272,
+          "new_max": 8388608,
+          "linear_before_prime": 15032647680,
+          "linear_after_prime": 15032647680,
+          "linear_max_after_flush": 15032647680,
+          "digest": "718fc9ccd0e68125",
+          "correct": true,
+          "host_load_start": [
+            9.72802734375,
+            9.6572265625,
+            5.86279296875
+          ],
+          "host_load_end": [
+            9.72802734375,
+            9.6572265625,
+            5.86279296875
+          ],
+          "process_wall_s": 0.289884499999971
+        },
+        {
+          "bytes": 8388608,
+          "written_bytes_per_flush": 2097152,
+          "flushes": 16,
+          "mapping": "fragmented-quarter",
+          "wall_ms": 6.105088,
+          "compared_bytes": 33554432,
+          "new_count": 273,
+          "new_bytes": 134291272,
+          "new_max": 8388608,
+          "linear_before_prime": 15032647680,
+          "linear_after_prime": 15032647680,
+          "linear_max_after_flush": 15032647680,
+          "digest": "718fc9ccd0e68125",
+          "correct": true,
+          "host_load_start": [
+            9.72802734375,
+            9.6572265625,
+            5.86279296875
+          ],
+          "host_load_end": [
+            9.72802734375,
+            9.6572265625,
+            5.86279296875
+          ],
+          "process_wall_s": 0.2919385000004695
+        },
+        {
+          "bytes": 8388608,
+          "written_bytes_per_flush": 2097152,
+          "flushes": 16,
+          "mapping": "fragmented-quarter",
+          "wall_ms": 5.928704,
+          "compared_bytes": 33554432,
+          "new_count": 273,
+          "new_bytes": 134291272,
+          "new_max": 8388608,
+          "linear_before_prime": 15032647680,
+          "linear_after_prime": 15032647680,
+          "linear_max_after_flush": 15032647680,
+          "digest": "718fc9ccd0e68125",
+          "correct": true,
+          "host_load_start": [
+            9.72802734375,
+            9.6572265625,
+            5.86279296875
+          ],
+          "host_load_end": [
+            9.72802734375,
+            9.6572265625,
+            5.86279296875
+          ],
+          "process_wall_s": 0.29100404099881416
+        },
+        {
+          "bytes": 8388608,
+          "written_bytes_per_flush": 2097152,
+          "flushes": 16,
+          "mapping": "fragmented-quarter",
+          "wall_ms": 5.90976,
+          "compared_bytes": 33554432,
+          "new_count": 273,
+          "new_bytes": 134291272,
+          "new_max": 8388608,
+          "linear_before_prime": 15032647680,
+          "linear_after_prime": 15032647680,
+          "linear_max_after_flush": 15032647680,
+          "digest": "718fc9ccd0e68125",
+          "correct": true,
+          "host_load_start": [
+            9.72802734375,
+            9.6572265625,
+            5.86279296875
+          ],
+          "host_load_end": [
+            9.72802734375,
+            9.6572265625,
+            5.86279296875
+          ],
+          "process_wall_s": 0.28884641700096836
+        },
+        {
+          "bytes": 8388608,
+          "written_bytes_per_flush": 2097152,
+          "flushes": 16,
+          "mapping": "fragmented-quarter",
+          "wall_ms": 5.833984,
+          "compared_bytes": 33554432,
+          "new_count": 273,
+          "new_bytes": 134291272,
+          "new_max": 8388608,
+          "linear_before_prime": 15032647680,
+          "linear_after_prime": 15032647680,
+          "linear_max_after_flush": 15032647680,
+          "digest": "718fc9ccd0e68125",
+          "correct": true,
+          "host_load_start": [
+            9.72802734375,
+            9.6572265625,
+            5.86279296875
+          ],
+          "host_load_end": [
+            9.72802734375,
+            9.6572265625,
+            5.86279296875
+          ],
+          "process_wall_s": 0.2949426659997698
+        }
+      ],
+      "after": [
+        {
+          "bytes": 8388608,
+          "written_bytes_per_flush": 2097152,
+          "flushes": 16,
+          "mapping": "fragmented-quarter",
+          "wall_ms": 6.652672,
+          "compared_bytes": 33554432,
+          "new_count": 273,
+          "new_bytes": 33627976,
+          "new_max": 2097152,
+          "linear_before_prime": 15032647680,
+          "linear_after_prime": 15032647680,
+          "linear_max_after_flush": 15032647680,
+          "digest": "718fc9ccd0e68125",
+          "correct": true,
+          "host_load_start": [
+            9.72802734375,
+            9.6572265625,
+            5.86279296875
+          ],
+          "host_load_end": [
+            9.72802734375,
+            9.6572265625,
+            5.86279296875
+          ],
+          "process_wall_s": 0.30665004100046644
+        },
+        {
+          "bytes": 8388608,
+          "written_bytes_per_flush": 2097152,
+          "flushes": 16,
+          "mapping": "fragmented-quarter",
+          "wall_ms": 6.243072,
+          "compared_bytes": 33554432,
+          "new_count": 273,
+          "new_bytes": 33627976,
+          "new_max": 2097152,
+          "linear_before_prime": 15032647680,
+          "linear_after_prime": 15032647680,
+          "linear_max_after_flush": 15032647680,
+          "digest": "718fc9ccd0e68125",
+          "correct": true,
+          "host_load_start": [
+            9.72802734375,
+            9.6572265625,
+            5.86279296875
+          ],
+          "host_load_end": [
+            9.72802734375,
+            9.6572265625,
+            5.86279296875
+          ],
+          "process_wall_s": 0.2762782919999154
+        },
+        {
+          "bytes": 8388608,
+          "written_bytes_per_flush": 2097152,
+          "flushes": 16,
+          "mapping": "fragmented-quarter",
+          "wall_ms": 6.213376,
+          "compared_bytes": 33554432,
+          "new_count": 273,
+          "new_bytes": 33627976,
+          "new_max": 2097152,
+          "linear_before_prime": 15032647680,
+          "linear_after_prime": 15032647680,
+          "linear_max_after_flush": 15032647680,
+          "digest": "718fc9ccd0e68125",
+          "correct": true,
+          "host_load_start": [
+            9.72802734375,
+            9.6572265625,
+            5.86279296875
+          ],
+          "host_load_end": [
+            9.72802734375,
+            9.6572265625,
+            5.86279296875
+          ],
+          "process_wall_s": 0.2967919999991864
+        },
+        {
+          "bytes": 8388608,
+          "written_bytes_per_flush": 2097152,
+          "flushes": 16,
+          "mapping": "fragmented-quarter",
+          "wall_ms": 6.0416,
+          "compared_bytes": 33554432,
+          "new_count": 273,
+          "new_bytes": 33627976,
+          "new_max": 2097152,
+          "linear_before_prime": 15032647680,
+          "linear_after_prime": 15032647680,
+          "linear_max_after_flush": 15032647680,
+          "digest": "718fc9ccd0e68125",
+          "correct": true,
+          "host_load_start": [
+            9.72802734375,
+            9.6572265625,
+            5.86279296875
+          ],
+          "host_load_end": [
+            9.72802734375,
+            9.6572265625,
+            5.86279296875
+          ],
+          "process_wall_s": 0.2920522919994255
+        },
+        {
+          "bytes": 8388608,
+          "written_bytes_per_flush": 2097152,
+          "flushes": 16,
+          "mapping": "fragmented-quarter",
+          "wall_ms": 6.067456,
+          "compared_bytes": 33554432,
+          "new_count": 273,
+          "new_bytes": 33627976,
+          "new_max": 2097152,
+          "linear_before_prime": 15032647680,
+          "linear_after_prime": 15032647680,
+          "linear_max_after_flush": 15032647680,
+          "digest": "718fc9ccd0e68125",
+          "correct": true,
+          "host_load_start": [
+            9.72802734375,
+            9.6572265625,
+            5.86279296875
+          ],
+          "host_load_end": [
+            9.72802734375,
+            9.6572265625,
+            5.86279296875
+          ],
+          "process_wall_s": 0.28464179200091166
+        },
+        {
+          "bytes": 8388608,
+          "written_bytes_per_flush": 2097152,
+          "flushes": 16,
+          "mapping": "fragmented-quarter",
+          "wall_ms": 5.703168,
+          "compared_bytes": 33554432,
+          "new_count": 273,
+          "new_bytes": 33627976,
+          "new_max": 2097152,
+          "linear_before_prime": 15032647680,
+          "linear_after_prime": 15032647680,
+          "linear_max_after_flush": 15032647680,
+          "digest": "718fc9ccd0e68125",
+          "correct": true,
+          "host_load_start": [
+            9.72802734375,
+            9.6572265625,
+            5.86279296875
+          ],
+          "host_load_end": [
+            9.72802734375,
+            9.6572265625,
+            5.86279296875
+          ],
+          "process_wall_s": 0.2903374170000461
+        },
+        {
+          "bytes": 8388608,
+          "written_bytes_per_flush": 2097152,
+          "flushes": 16,
+          "mapping": "fragmented-quarter",
+          "wall_ms": 6.095616,
+          "compared_bytes": 33554432,
+          "new_count": 273,
+          "new_bytes": 33627976,
+          "new_max": 2097152,
+          "linear_before_prime": 15032647680,
+          "linear_after_prime": 15032647680,
+          "linear_max_after_flush": 15032647680,
+          "digest": "718fc9ccd0e68125",
+          "correct": true,
+          "host_load_start": [
+            9.72802734375,
+            9.6572265625,
+            5.86279296875
+          ],
+          "host_load_end": [
+            9.72802734375,
+            9.6572265625,
+            5.86279296875
+          ],
+          "process_wall_s": 0.2891554580000957
+        }
+      ],
+      "median_ms_per_flush": {
+        "before": 0.381568,
+        "after": 0.380976
+      },
+      "range_ms_per_flush": {
+        "before": [
+          0.364624,
+          0.388
+        ],
+        "after": [
+          0.356448,
+          0.415792
+        ]
+      }
+    }
+  ]
+}
