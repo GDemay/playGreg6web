@@ -871,6 +871,9 @@ export class WgslPackCache {
     // If replacing an existing pack with the same name, detach its old entries first.
     const previousPack = this._packs.get(name);
     if (previousPack) {
+      // Telemetry stamps retain their pack objects, including backing WGPK bytes.
+      // Drop the old snapshot now instead of waiting for the next getStats().
+      this._cachedPackStamps = null;
       previousPack._onIndexReloaded = null;
       for (const [hash, record] of this._shaderEntries.entries()) {
         if (record.packName === name) {
@@ -2214,6 +2217,8 @@ export class WgslPackCache {
    * @param {{ resetStats?: boolean }} [options]
    */
   clear(options = {}) {
+    // The cached telemetry snapshot otherwise keeps every cleared pack alive.
+    this._cachedPackStamps = null;
     for (const pack of this._packs.values()) {
       pack._onIndexReloaded = null;
     }
