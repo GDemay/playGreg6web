@@ -4622,14 +4622,16 @@ uint64_t Resource::flush_shadow(CommandEncoder& encoder, os::guest_window::MarkP
                 count_work(Work::ShadowComparedBytes, 0);
                 return 0;
             }
-            // Keep the bulk copy when every page is a candidate. Otherwise only candidate
-            // pages are subsequently read or uploaded. Avoid initializing and
-            // copying an entire fragmented buffer for a single dirty window slot.
-            sparse_copy = std::make_unique_for_overwrite<uint8_t[]>(static_cast<size_t>(size));
+            // Pack selected pages in candidate order. A fragmented buffer can be much larger
+            // than the marked range, particularly in Wasm where the linear heap cannot shrink.
+            // Every page except possibly the final resource page is kShadowPage bytes. The
+            // candidate count is below num_pages, so this allocation is at most `size`.
+            sparse_copy = std::make_unique_for_overwrite<uint8_t[]>(dirty_page_indices.size() * kShadowPage);
+            size_t candidate = 0;
             for (uint32_t pi : dirty_page_indices) {
                 const uint64_t off = static_cast<uint64_t>(pi) * kShadowPage;
                 const size_t n = static_cast<size_t>(std::min(kShadowPage, size - off));
-                uint8_t* dst = sparse_copy.get() + off;
+                uint8_t* dst = sparse_copy.get() + candidate++ * kShadowPage;
                 const uint8_t* shadow = shadow_chunks_[off / kShadowChunk].get();
                 if (shadow != nullptr) {
                     std::memcpy(dst, shadow + off % kShadowChunk, n);
@@ -4697,14 +4699,14 @@ uint64_t Resource::flush_shadow(CommandEncoder& encoder, os::guest_window::MarkP
     uint64_t run_start = 0;
     bool in_run = false;
     uint64_t uploaded = 0;
-    auto emit = [&](uint64_t begin, uint64_t end) {
+    auto emit = [&](uint64_t begin, uint64_t end, const uint8_t* source) {
         va_watch::touch("upload (CPU-visible buffer flush)", gpu_va_ + begin, end - begin,
                         "buffer id " + std::to_string(id_));
         for (uint64_t off = begin; off < end; off += kMaxWriteChunk) {
             const uint64_t n = std::min(kMaxWriteChunk, end - off);
             count_work(Work::BufferUploads);
-            encoder.write_buffer(id_, static_cast<uint32_t>(off), live + off, static_cast<uint32_t>(n));
-            shadow_store(off, live + off, n);
+            encoder.write_buffer(id_, static_cast<uint32_t>(off), source + (off - begin), static_cast<uint32_t>(n));
+            shadow_store(off, source + (off - begin), n);
             uploaded += n;
         }
     };
@@ -4713,11 +4715,15 @@ uint64_t Resource::flush_shadow(CommandEncoder& encoder, os::guest_window::MarkP
         // scanning a full bitmap across every page of the buffer.
         uint64_t run_end = 0;
         uint64_t compared = 0;
+        size_t candidate = 0;
+        size_t run_candidate = 0;
         for (uint32_t pi : dirty_page_indices) {
             const uint64_t page = static_cast<uint64_t>(pi) * kShadowPage;
             const uint64_t n = std::min(kShadowPage, size - page);
+            const uint8_t* page_data = sparse_copy ? sparse_copy.get() + candidate * kShadowPage : live + page;
+            const size_t current_candidate = candidate++;
             compared += n;
-            if (shadow_same(page, live + page, n)) {
+            if (shadow_same(page, page_data, n)) {
                 continue;
             }
             if (in_run && run_end == page) {
@@ -4725,14 +4731,17 @@ uint64_t Resource::flush_shadow(CommandEncoder& encoder, os::guest_window::MarkP
                 continue;
             }
             if (in_run) {
-                emit(run_start, run_end);
+                const uint8_t* source = sparse_copy ? sparse_copy.get() + run_candidate * kShadowPage : live + run_start;
+                emit(run_start, run_end, source);
             }
             run_start = page;
             run_end = page + n;
+            run_candidate = current_candidate;
             in_run = true;
         }
         if (in_run) {
-            emit(run_start, run_end);
+            const uint8_t* source = sparse_copy ? sparse_copy.get() + run_candidate * kShadowPage : live + run_start;
+            emit(run_start, run_end, source);
         }
         device_->note_shadow_compared(compared);
         count_work(Work::ShadowComparedBytes, compared);
@@ -4776,12 +4785,12 @@ uint64_t Resource::flush_shadow(CommandEncoder& encoder, os::guest_window::MarkP
             run_start = page;
             in_run = true;
         } else if (!changed && in_run) {
-            emit(run_start, page);
+            emit(run_start, page, live + run_start);
             in_run = false;
         }
     }
     if (in_run) {
-        emit(run_start, size);
+        emit(run_start, size, live + run_start);
     }
     if (uploaded != 0) {
         device_->note_upload(uploaded);
