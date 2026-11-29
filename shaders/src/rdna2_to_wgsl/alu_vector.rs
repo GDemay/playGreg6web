@@ -115,25 +115,46 @@ impl IrEmitter {
             // v_cvt_rpi_i32_f32 / v_cvt_flr_i32_f32
             0x0C | 0x0D => {
                 let f = self.read_src_f32(src0, literal, abs0, neg0);
-                let shifted = if op == 0x0C {
-                    let half = self.lit_f32(0.5);
-                    self.emit_expr(Expression::Binary {
-                        op: BinaryOperator::Add,
-                        left: f,
-                        right: half,
-                    })
-                } else {
-                    f
-                };
                 let floored = self.emit_expr(Expression::Math {
                     fun: MathFunction::Floor,
-                    arg: shifted,
+                    arg: f,
                     arg1: None,
                     arg2: None,
                     arg3: None,
                 });
+                // RPI rounds to nearest, with exact half ties towards +infinity.
+                // Adding 0.5 in f32 first can round a value just below a tie up to
+                // the next integer before floor() sees it (e.g. 0x3effffff).
+                let rounded = if op == 0x0C {
+                    let frac = self.emit_bin(BinaryOperator::Subtract, f, floored);
+                    let half = self.lit_f32(0.5);
+                    let round_up = self.emit_bin(BinaryOperator::GreaterEqual, frac, half);
+                    let one = self.lit_f32(1.0);
+                    let next = self.emit_bin(BinaryOperator::Add, floored, one);
+                    let finite_rounded = self.emit_select(round_up, next, floored);
+
+                    // Keep the existing exceptional/out-of-range conversion path:
+                    // the ISA's RPI entry does not specify those results. In
+                    // particular, do not infer its NaN behavior from CVT_I32_F32.
+                    let bits = self.bitcast_f32_to_u32(f);
+                    let magnitude_mask = self.lit_u32(0x7fff_ffff);
+                    let magnitude = self.emit_bin(BinaryOperator::And, bits, magnitude_mask);
+                    let limit = self.lit_u32(0x4f00_0000); // |f| >= 2^31, Inf, NaN
+                    let outside = self.emit_bin(BinaryOperator::GreaterEqual, magnitude, limit);
+                    let old_input = self.emit_bin(BinaryOperator::Add, f, half);
+                    let old_rounded = self.emit_expr(Expression::Math {
+                        fun: MathFunction::Floor,
+                        arg: old_input,
+                        arg1: None,
+                        arg2: None,
+                        arg3: None,
+                    });
+                    self.emit_select(outside, old_rounded, finite_rounded)
+                } else {
+                    floored
+                };
                 let i = self.emit_expr(Expression::As {
-                    expr: floored,
+                    expr: rounded,
                     kind: ScalarKind::Sint,
                     convert: Some(4),
                 });
