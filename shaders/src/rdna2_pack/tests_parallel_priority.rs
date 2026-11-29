@@ -412,7 +412,9 @@ fedcba9876543210\n";
 fn pack_rdna2_priority_hashes_packs_larger_priority_shader_ahead_of_smaller_non_priority_under_tight_budget() {
     // Build one large high-hash shader (`0xf000...0001`) and three compact lower-hash shaders.
     let mut large_words = Vec::new();
-    for _ in 0..140 {
+    // Keep this larger than the combined small fixtures even when their WGSL
+    // gains required synchronization instructions.
+    for _ in 0..160 {
         large_words.push(enc_vop1(0x01, 1, 242)); // v_mov_b32 v1, 1.0
         large_words.push(enc_vop2(0x18, 2, 128 + 1, 1)); // v_lshlrev_b32 v2, 1, v1
     }
@@ -458,7 +460,7 @@ fn pack_rdna2_priority_hashes_packs_larger_priority_shader_ahead_of_smaller_non_
     let smallest_non_priority_cost = small_costs[0].1;
     assert!(
         large_cost > cost_a + cost_b + cost_c,
-        "large priority shader must exceed sum of all three small shaders"
+        "large priority shader must exceed sum of all three small shaders: large={large_cost} small={cost_a}+{cost_b}+{cost_c}"
     );
 
     // Tight budget that fits `large + smallest_non_priority`, OR all 3 small shaders without `large`.
