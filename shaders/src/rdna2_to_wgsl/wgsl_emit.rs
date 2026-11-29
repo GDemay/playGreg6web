@@ -14,7 +14,7 @@ use crate::binding_pack::{
 };
 use crate::convert::{ShaderStage, format_shader_hash};
 use crate::ir_opt::optimize_module;
-use crate::rdna2::{Rdna2Detail, analyze_instructions, decode_program};
+use crate::rdna2::{Rdna2Detail, Rdna2ExportTarget, analyze_instructions, decode_program, decode_vop3_interp_attr, vop3_is_interp_f16};
 use crate::rdna2_cfg::{BranchKind, ControlFlowGraph, structure_cfg};
 use crate::wave_emul::WGSL_SUBGROUPS_ENABLE;
 
@@ -22,7 +22,7 @@ use super::ir_state::{IrEmitter, MAX_WEBGPU_BIND_GROUPS};
 use super::isa_helpers::VertexInputMode;
 use super::plan::plan_program;
 use super::types::{
-    RT_PRELUDE_VERSION, Rdna2BindingSummary, Rdna2TranslateError, Rdna2TranslateOptions,
+    MAX_INTER_STAGE_LOCATIONS, MAX_MESH_ATTRIBUTES, RT_PRELUDE_VERSION, Rdna2BindingSummary, Rdna2TranslateError, Rdna2TranslateOptions,
     Rdna2WgslOutput, WgslBindingInfo, WgslVertexInputInfo,
 };
 
@@ -762,6 +762,58 @@ pub fn translate_rdna2_to_wgsl(
     let instructions = decode_program(bytes);
     let summary = analyze_instructions(bytes, &instructions);
     let plan = plan_program(&summary, &instructions, options);
+
+    // Shader stages must agree on location identity. Folding guest locations modulo the
+    // device limit aliases distinct live values; fail explicitly when no direct mapping
+    // exists. Mesh records use a separate, 15-attribute ABI and cannot carry location 15.
+    let mut interstage_locations = BTreeSet::new();
+    for inst in &instructions[..plan.active_inst_count] {
+        let location = match &inst.detail {
+            Rdna2Detail::Exp { target: Rdna2ExportTarget::Param(n), .. }
+                if plan.stage == ShaderStage::Vertex || plan.mesh_output.is_some() => Some(*n),
+            Rdna2Detail::Vintrp { attr, .. } if plan.stage == ShaderStage::Fragment => Some(*attr),
+            Rdna2Detail::Vop3 { op, src0, .. }
+                if plan.stage == ShaderStage::Fragment && vop3_is_interp_f16(*op) =>
+                    Some(decode_vop3_interp_attr(*src0).0),
+            _ => None,
+        };
+        if let Some(n) = location {
+            interstage_locations.insert(n);
+            let limit = if plan.mesh_output.is_some() { MAX_MESH_ATTRIBUTES as u8 }
+                        else { MAX_INTER_STAGE_LOCATIONS };
+            if n >= limit {
+                return Err(Rdna2TranslateError::UnsupportedInterstage(format!(
+                    "guest location {n} exceeds the supported {} range 0..{}",
+                    if plan.mesh_output.is_some() { "mesh output ABI" } else { "direct WGSL" },
+                    limit - 1,
+                )));
+            }
+        }
+    }
+    // Point-list pipelines consume one of the baseline 16 inter-stage variables for point size.
+    // The topology is not available during translation, so keep every produced stage legal for
+    // that baseline rather than generating a shader that later loses an unrepresentable draw.
+    if plan.stage == ShaderStage::Vertex {
+        for &n in &options.extra_vs_output_params {
+            if !interstage_locations.contains(&n) {
+                return Err(Rdna2TranslateError::UnsupportedInterstage(format!(
+                    "requested vertex output location {n} has no proven guest export"
+                )));
+            }
+            if n >= MAX_INTER_STAGE_LOCATIONS {
+                return Err(Rdna2TranslateError::UnsupportedInterstage(format!(
+                    "requested output location {n} exceeds the supported direct WGSL range 0..15"
+                )));
+            }
+            interstage_locations.insert(n);
+        }
+    }
+    if interstage_locations.len() > 15 {
+        return Err(Rdna2TranslateError::UnsupportedInterstage(format!(
+            "{} user locations exceed the topology-independent limit of 15",
+            interstage_locations.len()
+        )));
+    }
 
     let mut emitter = IrEmitter::new(&plan);
     let active = &instructions[..plan.active_inst_count];

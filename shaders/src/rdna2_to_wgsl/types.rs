@@ -23,10 +23,9 @@ pub const MAX_CBV_VEC4_COUNT: u32 = 1024;
 /// Maximum inter-stage location count under WebGPU baseline limits.
 pub(super) const MAX_WEBGPU_LOCATIONS: u8 = 16;
 
-/// Maximum user inter-stage `@location(N)` slots shared by VS/Mesh outputs and PS inputs
-/// (`0..=14`, reserving 1 slot under `MAX_WEBGPU_LOCATIONS` for `@builtin(position)` / fragment
-/// built-ins, matching `MAX_MESH_ATTRIBUTES = 15`).
-pub(super) const MAX_INTER_STAGE_LOCATIONS: u8 = MAX_WEBGPU_LOCATIONS - 1;
+/// Number of directly representable user inter-stage locations. Built-in position is not a
+/// user location. Some topologies/devices may expose a lower variable count at pipeline creation.
+pub(super) const MAX_INTER_STAGE_LOCATIONS: u8 = MAX_WEBGPU_LOCATIONS;
 
 /// Maximum color attachment count under WebGPU baseline limits.
 pub(super) const MAX_WEBGPU_MRTS: u8 = 8;
@@ -425,8 +424,8 @@ pub struct Rdna2TranslateOptions {
     /// from `manifest.json` `pipelines[].rtv_formats` or DXIL `OSG1` (`#2340`, Refs `#663`).
     /// Any MRT absent from this map defaults to [`MrtOutputType::Float`].
     pub ps_mrt_types: BTreeMap<u8, MrtOutputType>,
-    /// Additional zero-initialized `@location(N)` `vec4<f32>` inter-stage outputs to emit on
-    /// `VsOut` when a paired fragment shader reads an unwritten param (`#2340`, Refs `#663`).
+    /// Additional requested `@location(N)` outputs. Each must already have a guest export;
+    /// unknown values cannot be reconstructed and are rejected.
     pub extra_vs_output_params: BTreeSet<u8>,
 }
 
@@ -1053,6 +1052,7 @@ impl Rdna2WgslOutput {
 /// Errors produced during RDNA2 -> WGSL translation or Naga verification.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Rdna2TranslateError {
+    UnsupportedInterstage(String),
     NagaValidation(String),
     WgslEmit(String),
     WgslParse(String),
@@ -1061,6 +1061,7 @@ pub enum Rdna2TranslateError {
 impl fmt::Display for Rdna2TranslateError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::UnsupportedInterstage(msg) => write!(f, "unsupported inter-stage interface: {msg}"),
             Self::NagaValidation(msg) => write!(f, "Naga WGSL validation failed: {msg}"),
             Self::WgslEmit(msg) => write!(f, "Naga WGSL emission failed: {msg}"),
             Self::WgslParse(msg) => write!(f, "Naga WGSL parse check failed: {msg}"),
