@@ -10,7 +10,6 @@ use crate::rdna2::{decode_vop3_interp_attr, vop2_is_co_ci, vop2_is_madk};
 use super::ir_state::IrEmitter;
 use super::isa_helpers::Shift64Kind;
 use super::origin_lattice::decode_const_lane_index;
-use super::types::MAX_INTER_STAGE_LOCATIONS;
 
 impl IrEmitter {
     // -- VALU: VOP1 / VOPC / VOP2 / VOP3 / VOP3P --
@@ -2592,7 +2591,7 @@ impl IrEmitter {
                     return false;
                 };
                 let (attr, attrchan, high) = decode_vop3_interp_attr(src0);
-                let clamped_attr = attr % MAX_INTER_STAGE_LOCATIONS;
+                let clamped_attr = attr;
                 let chan = attrchan & 0x3;
                 let Some(&member_idx) = self.frag_attr_member_index.get(&clamped_attr) else {
                     return false;

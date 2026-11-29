@@ -21,6 +21,7 @@ use crate::rdna2_to_wgsl::{
 
 use super::manifest::{
     collect_missing_vs_output_params, failure_stage_from_error, infer_manifest_ps_mrt_types,
+    reject_missing_vs_output_params,
     manifest_stage_pack_key, parse_pipeline_dump_manifest, prepare_manifest_stages,
     translate_manifest_stage,
 };
@@ -917,7 +918,7 @@ fn pack_manifest_into_map(
     state.manifest_duplicates_skipped += duplicates_skipped;
     state.total_blobs += unique_stages.len();
 
-    let mut outcomes: Vec<Option<TranslatedStageOutcome>> = run_parallel_indexed(
+    let outcomes: Vec<Option<TranslatedStageOutcome>> = run_parallel_indexed(
         &unique_stages,
         options.effective_jobs(),
         |_idx, prepared| {
@@ -940,34 +941,9 @@ fn pack_manifest_into_map(
         },
     );
 
-    // Re-translate only the VS stages that are missing an inter-stage `@location(N)` read by a
-    // paired PS in `manifest.pipelines`, emitting zero-initialized `param_N: vec4<f32>` outputs.
-    let missing_vs_params = collect_missing_vs_output_params(&manifest, &unique_stages, &outcomes);
-    if !missing_vs_params.is_empty() {
-        for (idx, prepared) in unique_stages.iter().enumerate() {
-            if !matches!(
-                outcomes[idx].as_ref(),
-                Some(TranslatedStageOutcome::Translated(d))
-                    if d.stage == ShaderStage::Vertex && d.mesh_output.is_none()
-            ) {
-                continue;
-            }
-            let Some(extra_params) = missing_vs_params.get(&prepared.entry.code_identity) else {
-                continue;
-            };
-            let patched = translate_manifest_stage(
-                &prepared.entry,
-                &canonical_parent,
-                options,
-                None,
-                Some(extra_params),
-                false,
-            );
-            if matches!(patched, TranslatedStageOutcome::Translated(_)) {
-                outcomes[idx] = Some(patched);
-            }
-        }
-    }
+    // Missing varying values cannot be reconstructed by adding zero-filled outputs.
+    let missing_vs_params = collect_missing_vs_output_params(&manifest, &unique_stages, &outcomes)?;
+    reject_missing_vs_output_params(&missing_vs_params)?;
 
     for (prepared, outcome_opt) in unique_stages.into_iter().zip(outcomes.into_iter()) {
         let source_order = prepared.source_order;
@@ -1028,7 +1004,8 @@ fn pack_manifest_into_map(
 /// In strict mode (`options.best_effort == false`), any missing file, escaping symlink, FNV-1a
 /// mismatch, short blob, or translation/Naga failure returns an error. When
 /// `options.best_effort == true`, individual failing shaders are skipped and recorded in
-/// `summary.failures`.
+/// `summary.failures`. An unresolved or semantically incompatible paired interface rejects the
+/// whole manifest in either mode because the stage-keyed pack cannot safely encode that pairing.
 pub fn pack_rdna2_manifest(
     manifest_path: &Path,
     options: &Rdna2PackOptions,
