@@ -831,7 +831,7 @@ fn backward_s_cbranch_scc1_loop_reloads_accumulators_every_iteration() {
     assert_eq!(out.unsupported_op_count, 0, "WGSL:\n{}", out.wgsl);
     assert_eq!(out.translated_op_count, 8, "WGSL:\n{}", out.wgsl);
     assert!(out.wgsl.contains("loop {"), "WGSL:\n{}", out.wgsl);
-    assert!(out.wgsl.contains("_pg6_loop"), "WGSL:\n{}", out.wgsl);
+    assert!(!out.wgsl.contains("_pg6_loop"), "WGSL:\n{}", out.wgsl);
     // Constant-folding must never carry the pre-loop `0` into the loop body: the
     // accumulators are re-loaded from their `var`s on every iteration.
     assert!(!out.wgsl.contains("v_1_ = 1f;"), "WGSL:\n{}", out.wgsl);
@@ -885,6 +885,7 @@ fn irreducible_cfg_falls_back_to_dispatch_with_stage_correct_returns() {
         assert_eq!(out.unsupported_op_count, 0, "{stage} WGSL:\n{}", out.wgsl);
         assert!(out.wgsl.contains("switch"), "{stage} WGSL:\n{}", out.wgsl);
         assert!(out.wgsl.contains("_pg6_pc"), "{stage} WGSL:\n{}", out.wgsl);
+        assert!(!out.wgsl.contains("_pg6_iter"), "{stage} WGSL:\n{}", out.wgsl);
         // One return inside the dispatcher's `s_endpgm` case, one at function end.
         assert_eq!(
             out.wgsl.matches(ret).count(),

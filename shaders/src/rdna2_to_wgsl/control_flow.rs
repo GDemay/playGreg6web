@@ -10,7 +10,7 @@ use crate::convert::ShaderStage;
 use crate::rdna2::{Rdna2Detail, Rdna2Instruction};
 use crate::rdna2_cfg::{
     BlockId, BranchKind, ControlFlowGraph, DISPATCH_EXIT_PC, ExecMaskOp, ExecMaskWrite,
-    STRUCTURED_LOOP_MAX_ITERATIONS, StructuredNode, Terminator, classify_exec_mask_op,
+    StructuredNode, Terminator, classify_exec_mask_op,
 };
 
 use super::ir_state::IrEmitter;
@@ -481,13 +481,7 @@ impl IrEmitter {
                 });
             }
             StructuredNode::Loop { body } => {
-                let guard = self.new_cf_local("_pg6_loop");
-                let zero = self.lit_u32(0);
-                self.store_local(guard, zero);
-                let body = self.lower_nested(|s| {
-                    s.emit_iteration_guard(guard, STRUCTURED_LOOP_MAX_ITERATIONS);
-                    s.lower_structured(body, cfg, insts);
-                });
+                let body = self.lower_nested(|s| s.lower_structured(body, cfg, insts));
                 self.push_stmt(Statement::Loop {
                     body,
                     continuing: naga::Block::new(),
@@ -503,30 +497,13 @@ impl IrEmitter {
             StructuredNode::Dispatch {
                 entry,
                 blocks,
-                max_iterations,
+                max_iterations: _,
             } => {
-                self.lower_dispatch(*entry, blocks, *max_iterations, cfg, insts);
+                self.lower_dispatch(*entry, blocks, cfg, insts);
                 // Same WGSL §16.4 rule: dispatcher exits via conditional `if (pc == EXIT) { break; }`.
                 self.cf_nonuniform_return = true;
             }
         }
-    }
-
-    /// `if (guard >= max) { break; } guard = guard + 1u;`
-    pub(super) fn emit_iteration_guard(&mut self, guard: Handle<LocalVariable>, max: u32) {
-        let g = self.load_local(guard);
-        let limit = self.lit_u32(max);
-        let done = self.emit_bin(BinaryOperator::GreaterEqual, g, limit);
-        let mut brk = naga::Block::new();
-        brk.push(Statement::Break, Span::UNDEFINED);
-        self.push_stmt(Statement::If {
-            condition: done,
-            accept: brk,
-            reject: naga::Block::new(),
-        });
-        let one = self.lit_u32(1);
-        let next = self.emit_bin(BinaryOperator::Add, g, one);
-        self.store_local(guard, next);
     }
 
     /// Edge to `target` inside a dispatcher: program exit returns, member blocks set the
@@ -551,12 +528,11 @@ impl IrEmitter {
         }
     }
 
-    /// Bounded `loop { switch (pc) { ... } }` fallback for irreducible regions.
+    /// `loop { switch (pc) { ... } }` fallback for irreducible regions.
     pub(super) fn lower_dispatch(
         &mut self,
         entry: BlockId,
         blocks: &[BlockId],
-        max_iterations: u32,
         cfg: &ControlFlowGraph,
         insts: &[Rdna2Instruction],
     ) {
@@ -568,7 +544,6 @@ impl IrEmitter {
             })
             .collect();
         let pc = self.new_cf_local("_pg6_pc");
-        let iter = self.new_cf_local("_pg6_iter");
         let entry_pc = if members.contains(&entry) {
             u32::try_from(entry).unwrap_or(DISPATCH_EXIT_PC)
         } else {
@@ -576,11 +551,7 @@ impl IrEmitter {
         };
         let v = self.lit_u32(entry_pc);
         self.store_local(pc, v);
-        let zero = self.lit_u32(0);
-        self.store_local(iter, zero);
-
         let body = self.lower_nested(|s| {
-            s.emit_iteration_guard(iter, max_iterations);
             // if (pc == EXIT) { break; }
             let cur = s.load_local(pc);
             let exit = s.lit_u32(DISPATCH_EXIT_PC);
