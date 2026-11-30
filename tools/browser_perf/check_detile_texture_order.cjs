@@ -71,7 +71,8 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
     if (!result) throw new Error('WebGPU test timed out');
     console.log(JSON.stringify({ browser: version.Browser, ...result }));
     const c = result.cases && result.cases[0];
-    if (result.exception || result.error || result.validation || result.lost ||
+    if (result.exception || result.error || result.validation || result.outOfMemory || result.internal || result.lost ||
+        !Array.isArray(result.uncaptured) || result.uncaptured.length !== 0 ||
         !Array.isArray(result.cases) || result.cases.length !== 1 ||
         c.mismatches !== 0 || !c.pendingAfterUnrelated || c.pendingAfterDirect ||
         !c.detile || !c.detile.usedGpu || c.detile.fallback ||

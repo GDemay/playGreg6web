@@ -40,7 +40,13 @@ self.onmessage = async () => {
     if (!processor) throw new Error(`Worker init failed: ${JSON.stringify(messages)}`);
     const device = processor.device;
     let lost = false;
+    const uncaptured = [];
     device.lost.then(() => { lost = true; });
+    device.addEventListener('uncapturederror', event => {
+      uncaptured.push(event.error?.message || String(event.error));
+    });
+    device.pushErrorScope('internal');
+    device.pushErrorScope('out-of-memory');
     device.pushErrorScope('validation');
     const extensions = [processor.extension?.constructor.name, processor.extension?.next?.constructor.name];
     if (extensions.join(',') !== 'TexturePackets,RenderStatePackets') throw new Error('Packet extensions absent');
@@ -93,6 +99,12 @@ self.onmessage = async () => {
     out.unmap();
     out.destroy();
     result.validation = String(await device.popErrorScope() || '');
+    result.outOfMemory = String(await device.popErrorScope() || '');
+    result.internal = String(await device.popErrorScope() || '');
+    await device.queue.onSubmittedWorkDone();
+    // Allow uncaptured-error events already queued by the GPU implementation to run.
+    await new Promise(resolve => setTimeout(resolve, 0));
+    result.uncaptured = uncaptured;
     result.lost = lost;
     processor.destroy();
     device.destroy();
