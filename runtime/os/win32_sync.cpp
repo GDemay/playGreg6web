@@ -1,4 +1,5 @@
 #include "os/win32_sync.h"
+#include "os/blocked_sync_diag.h"
 #include "os/guest_window.h"
 #include "os/host_sleep.h"
 #include "os/thread_name.h"
@@ -1446,6 +1447,7 @@ CvBucket& cv_bucket(uint64_t key) {
 // acquired that lock afterwards always finds it (no lost wakeups).
 template <typename Release, typename Reacquire>
 bool sleep_on_condition_variable(uint64_t key,
+                                 const char* diag_kind,
                                  uint32_t timeout_ms,
                                  Release release_lock,
                                  Reacquire reacquire_lock) {
@@ -1473,10 +1475,13 @@ bool sleep_on_condition_variable(uint64_t key,
             suspend_pins.emplace();
         }
         std::unique_lock<std::mutex> lock(bucket.mutex);
-        if (infinite) {
-            waiter.cv.wait(lock, [&]() { return waiter.signaled; });
-        } else if (timeout_ms != 0) {
-            waiter.cv.wait_until(lock, deadline, [&]() { return waiter.signaled; });
+        if (!waiter.signaled && (infinite || timeout_ms != 0)) {
+            const ScopedBlockedSync diag(fast_current_thread_id(), diag_kind, key);
+            if (infinite) {
+                waiter.cv.wait(lock, [&]() { return waiter.signaled; });
+            } else {
+                waiter.cv.wait_until(lock, deadline, [&]() { return waiter.signaled; });
+            }
         }
         signaled = waiter.signaled;
         if (!signaled) {
@@ -2159,12 +2164,12 @@ bool SleepConditionVariableSRW(ConditionVariable* condition_variable,
     };
     if ((flags & CONDITION_VARIABLE_LOCKMODE_SHARED) != 0) {
         return sleep_on_condition_variable(
-            cv_key, timeout_ms,
+            cv_key, "cv_srw", timeout_ms,
             [&]() { ReleaseSRWLockShared(srw_lock); },
             [&]() { reacquire(true); });
     }
     return sleep_on_condition_variable(
-        cv_key, timeout_ms,
+        cv_key, "cv_srw", timeout_ms,
         [&]() { ReleaseSRWLockExclusive(srw_lock); },
         [&]() { reacquire(false); });
 }
@@ -2184,7 +2189,7 @@ bool SleepConditionVariableCS(ConditionVariable* condition_variable,
                                ? guest_window::resolve_window_va(critical_section, &cs_is_bounce)
                                : 0;
     return sleep_on_condition_variable(
-        cv_key, timeout_ms,
+        cv_key, "cv_cs", timeout_ms,
         [&]() {
             for (int32_t i = 0; i < saved_recursion; ++i) {
                 LeaveCriticalSection(critical_section);

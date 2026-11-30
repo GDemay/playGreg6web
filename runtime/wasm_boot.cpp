@@ -21,6 +21,7 @@
 #include "guest/boot.h"
 #include "guest/program_loader.h"
 #include "guest/streaming_drain_probe.h"
+#include "os/blocked_sync_diag.h"
 #include "os/guest_window.h"
 #include "os/httpfs_mailbox.h"
 #include "os/httpfs_pgim_reader.h"
@@ -1307,8 +1308,9 @@ std::string escape_json_str(std::string_view s) {
 
 // Live post-legal / stall runtime diagnostics snapshot for browser diagnostic exports (additive
 // export, zero ABI break): returns a NUL-terminated sanitized JSON string (valid until next call)
-// containing DirectStorage counters/debug state, Win32 blocked waits (>= 1000 ms), and guest
-// streaming_drain counters when readable from the guest VirtualMemoryArena.
+// containing DirectStorage counters/debug state, Win32 blocked waits (>= 1000 ms), active
+// non-WaitFor* sync waits (CS/SRW/CV/InitOnce), live guest-thread snapshots, and guest
+// streaming_drain counters + threads_in_drain when readable from the guest VirtualMemoryArena.
 extern "C" PG6_WASM_BOOT_EXPORT const char* playgta6_runtime_diagnostics_json(void) {
     static std::mutex mutex;
     static std::string json;
@@ -1318,17 +1320,26 @@ extern "C" PG6_WASM_BOOT_EXPORT const char* playgta6_runtime_diagnostics_json(vo
         playgta6::os::scarlett::guest_api::dstorage_stats();
     const std::string ds_debug = playgta6::os::scarlett::guest_api::dstorage_debug_state();
     const std::string blocked = playgta6::os::win32::blocked_waits_json(1000);
+    const std::string blocked_sync = playgta6::os::win32::blocked_sync_json(0);
+
+    std::vector<uint32_t> drain_threads;
+    const std::string live_threads =
+        playgta6::guest::live_threads_diagnostics_json(&drain_threads);
 
     playgta6::guest::StreamingDrainState drain{};
     if (playgta6::os::VirtualMemoryArena* arena = playgta6::os::win32::get_vmem_arena();
         arena != nullptr) {
+        playgta6::os::VirtualMemoryArena::DiagnosticReads diagnostic_reads;
         drain = playgta6::guest::read_streaming_drain(
             [arena](uint64_t va, void* dst, size_t len) {
+                if (len == 0) {
+                    return true;
+                }
+                if (dst == nullptr || va == 0 || va + len < va) {
+                    return false;
+                }
                 if (playgta6::os::guest_window::translated(va)) {
-                    constexpr uint64_t kWindowEnd =
-                        playgta6::os::guest_window::kWindowBase +
-                        playgta6::os::guest_window::kWindowMaxSize;
-                    if (len > kWindowEnd - va) {
+                    if (!playgta6::os::guest_window::in_window(va + len - 1)) {
                         return false;
                     }
                     return playgta6::os::guest_window::copy_from_guest(dst, va, len);
@@ -1337,8 +1348,7 @@ extern "C" PG6_WASM_BOOT_EXPORT const char* playgta6_runtime_diagnostics_json(vo
             },
             playgta6::guest::kDrainSingletonVa);
     }
-    const std::vector<uint32_t> empty_threads;
-    const std::string drain_json = playgta6::guest::streaming_drain_json(drain, empty_threads);
+    const std::string drain_json = playgta6::guest::streaming_drain_json(drain, drain_threads);
     const bool gw_enabled = playgta6::os::guest_window::enabled();
     const playgta6::os::guest_window::PinDiagnostics gw_pins =
         playgta6::os::guest_window::pin_diagnostics();
@@ -1375,7 +1385,8 @@ extern "C" PG6_WASM_BOOT_EXPORT const char* playgta6_runtime_diagnostics_json(vo
     }
 
     json.clear();
-    json.reserve(768 + ds_debug.size() + blocked.size() + drain_json.size() + gw_json.size());
+    json.reserve(768 + ds_debug.size() + blocked.size() + blocked_sync.size() +
+                 live_threads.size() + drain_json.size() + gw_json.size());
     json += "{\"dstorage\":{";
     json += "\"requests_completed\":" + std::to_string(ds.requests_completed);
     json += ",\"requests_failed\":" + std::to_string(ds.requests_failed);
@@ -1392,6 +1403,10 @@ extern "C" PG6_WASM_BOOT_EXPORT const char* playgta6_runtime_diagnostics_json(vo
     json += ",\"debug_state\":" + escape_json_str(ds_debug);
     json += "},\"blocked_waits\":";
     json += blocked;
+    json += ",\"blocked_sync\":";
+    json += blocked_sync;
+    json += ",\"live_threads\":";
+    json += live_threads;
     json += ",\"streaming_drain\":";
     json += drain_json;
     json += ",\"guest_window\":";

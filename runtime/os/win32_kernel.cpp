@@ -1,6 +1,7 @@
 #include "os/win32_kernel.h"
 
 #include "os/audio_file_stats.h"
+#include "os/blocked_sync_diag.h"
 #include "os/guest_window.h"
 #include "os/host_sleep.h"
 #include "os/win32_sync.h"
@@ -1707,9 +1708,17 @@ void AcquireSRWLockExclusive(SrwLock* srw_lock) {
         return;
     }
     if (const uint64_t key = srw_host_table_key(srw_lock); key == 0) [[likely]] {
-        playgta6::os::srw_word::lock_exclusive(srw_lock->reserved);
+        if (!playgta6::os::srw_word::try_lock_exclusive(srw_lock->reserved)) [[unlikely]] {
+            const ScopedBlockedSync diag(GetCurrentThreadId(), "srw_excl",
+                                         static_cast<uint64_t>(reinterpret_cast<uintptr_t>(srw_lock)));
+            playgta6::os::srw_word::lock_exclusive(srw_lock->reserved);
+        }
     } else {
-        srw_lock_for_key(key).lock_exclusive();
+        playgta6::os::SrwLock& lock = srw_lock_for_key(key);
+        if (!lock.try_lock_exclusive()) [[unlikely]] {
+            const ScopedBlockedSync diag(GetCurrentThreadId(), "srw_excl", key);
+            lock.lock_exclusive();
+        }
     }
 }
 
@@ -1729,9 +1738,17 @@ void AcquireSRWLockShared(SrwLock* srw_lock) {
         return;
     }
     if (const uint64_t key = srw_host_table_key(srw_lock); key == 0) [[likely]] {
-        playgta6::os::srw_word::lock_shared(srw_lock->reserved);
+        if (!playgta6::os::srw_word::try_lock_shared(srw_lock->reserved)) [[unlikely]] {
+            const ScopedBlockedSync diag(GetCurrentThreadId(), "srw_shared",
+                                         static_cast<uint64_t>(reinterpret_cast<uintptr_t>(srw_lock)));
+            playgta6::os::srw_word::lock_shared(srw_lock->reserved);
+        }
     } else {
-        srw_lock_for_key(key).lock_shared();
+        playgta6::os::SrwLock& lock = srw_lock_for_key(key);
+        if (!lock.try_lock_shared()) [[unlikely]] {
+            const ScopedBlockedSync diag(GetCurrentThreadId(), "srw_shared", key);
+            lock.lock_shared();
+        }
     }
 }
 
@@ -1892,7 +1909,9 @@ inline void cpu_pause_hint() {
 #endif
 }
 
-void acquire_cs_word_contended(uint64_t& word, uint64_t self, uint32_t spin) {
+// `diag_key` identifies the section in the blocked-sync census while parked (guest pointer or
+// canonical window key).
+void acquire_cs_word_contended(uint64_t& word, uint64_t self, uint32_t spin, uint64_t diag_key) {
     std::atomic_ref<uint64_t> state(word);
     const uint32_t limit = spin != 0 ? std::min(spin, 256u) : 32u;
     for (uint32_t i = 0; i < limit; ++i) {
@@ -1911,6 +1930,7 @@ void acquire_cs_word_contended(uint64_t& word, uint64_t self, uint32_t spin) {
     // About to park: suspend this thread's guest_window WritePins (e.g. the generated thunk's pin on
     // this very CRITICAL_SECTION) so a window run relocation never waits on a sleeping thread.
     const guest_window::ScopedSuspendWritePins suspend_pins;
+    const ScopedBlockedSync diag(static_cast<uint32_t>(self), "cs", diag_key);
     for (;;) {
         uint64_t cur = state.load(std::memory_order_acquire);
         if ((cur & ~kCsWaitersBit) == 0) {
@@ -2071,7 +2091,8 @@ void EnterCriticalSection(CriticalSection* critical_section) {
                                            std::memory_order_acquire,
                                            std::memory_order_relaxed)) [[unlikely]] {
             const uint32_t spin = static_cast<uint32_t>(critical_section->spin_count & 0xFFFFFFu);
-            acquire_cs_word_contended(critical_section->lock_semaphore, self, spin);
+            acquire_cs_word_contended(critical_section->lock_semaphore, self, spin,
+                                      static_cast<uint64_t>(reinterpret_cast<uintptr_t>(critical_section)));
         }
         critical_section->recursion_count = 1;
         critical_section->lock_count = 0;
@@ -2092,7 +2113,7 @@ void EnterCriticalSection(CriticalSection* critical_section) {
     if (!state.compare_exchange_strong(expected, self,
                                        std::memory_order_acquire,
                                        std::memory_order_relaxed)) [[unlikely]] {
-        acquire_cs_word_contended(entry->state, self, entry->spin_count);
+        acquire_cs_word_contended(entry->state, self, entry->spin_count, key);
     }
     entry->recursion_count = 1;
     mirror_cs_guest_fields(critical_section, window_va, is_bounce, 1, self);

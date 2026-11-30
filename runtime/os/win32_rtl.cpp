@@ -18,9 +18,11 @@
 #include <vector>
 
 #include "guest/com_bridge.h"
+#include "os/blocked_sync_diag.h"
 #include "os/guest_window.h"
 #include "os/vmem.h"
 #include "os/win32_loader.h"
+#include "os/win32_sync.h"
 
 namespace playgta6::os::win32 {
 
@@ -230,9 +232,13 @@ bool init_once_run_window(InitOnce* once,
     InitOnceBucket& bucket = init_once_bucket(key);
     for (;;) {
         std::unique_lock<std::mutex> lock(bucket.mutex);
-        while (std::find(bucket.in_progress.begin(), bucket.in_progress.end(), key) !=
-               bucket.in_progress.end()) {
-            bucket.cv.wait(lock);
+        if (std::find(bucket.in_progress.begin(), bucket.in_progress.end(), key) !=
+            bucket.in_progress.end()) {
+            const ScopedBlockedSync diag(GetCurrentThreadId(), "init_once", key);
+            while (std::find(bucket.in_progress.begin(), bucket.in_progress.end(), key) !=
+                   bucket.in_progress.end()) {
+                bucket.cv.wait(lock);
+            }
         }
         const uint64_t v = read_init_once_window(window_va, once);
         if ((v & 3u) == 2u) {
@@ -676,7 +682,10 @@ bool InitOnceRun(InitOnce* once, const InitOnceBody& body, uint64_t* context_out
             const guest_window::ScopedSuspendWritePins suspend_pins;
             std::unique_lock<std::mutex> lock(bucket.mutex);
             bucket.waiters.fetch_add(1, std::memory_order_seq_cst);
-            bucket.cv.wait(lock, [&] { return (state.load(std::memory_order_acquire) & 3u) != 1u; });
+            if ((state.load(std::memory_order_acquire) & 3u) == 1u) {
+                const ScopedBlockedSync diag(GetCurrentThreadId(), "init_once", key);
+                bucket.cv.wait(lock, [&] { return (state.load(std::memory_order_acquire) & 3u) != 1u; });
+            }
             bucket.waiters.fetch_sub(1, std::memory_order_release);
             continue;
         }
