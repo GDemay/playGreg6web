@@ -2144,7 +2144,7 @@ class TestServeLocalRangeFastpath(unittest.TestCase):
         self.assertTrue(all(output == outputs[0] for output in outputs))
         self.assertEqual(cache.stats()["entries"], 0)
 
-    def test_interstage_windows_mode_reparses_same_inode_same_mtime(self) -> None:
+    def _assert_interstage_same_inode_rewrite(self, *, require_file_id: bool = False) -> None:
         shaders_dir = self.data_root / "shaders"
         shaders_dir.mkdir(exist_ok=True)
         reflect = shaders_dir / "windows.wgsl.pack.reflect.json"
@@ -2153,20 +2153,36 @@ class TestServeLocalRangeFastpath(unittest.TestCase):
                 "0x1": {"stage": "vertex", "vs_outputs": [{"semantic_reg": 0, "location": location}]}}})
         reflect.write_text(document(0), encoding="utf-8")
         st = reflect.stat()
+        if require_file_id:
+            self.assertNotEqual(st.st_ino, 0, "test requires a usable Windows file ID")
         url = "/shaders/windows.wgsl.pack.interstage.json"
-        with mock.patch.object(serve_local, "_INTERSTAGE_METADATA_CACHE_RELIABLE", False):
-            status, headers, before = self._request("GET", url)
-            self.assertEqual(status, 200)
-            reflect.write_text(document(1), encoding="utf-8")
-            os.utime(reflect, ns=(st.st_atime_ns, st.st_mtime_ns))
-            after_stat = reflect.stat()
-            self.assertEqual((after_stat.st_ino, after_stat.st_size, after_stat.st_mtime_ns),
-                             (st.st_ino, st.st_size, st.st_mtime_ns))
-            status, new_headers, after = self._request("GET", url, {"If-None-Match": headers["ETag"]})
+        status, headers, before = self._request("GET", url)
+        self.assertEqual(status, 200)
+        # The first request has finished and closed its source; this is an
+        # in-place rewrite, not a rename over an open Windows file.
+        reflect.write_text(document(1), encoding="utf-8")
+        os.utime(reflect, ns=(st.st_atime_ns, st.st_mtime_ns))
+        after_stat = reflect.stat()
+        self.assertEqual((after_stat.st_dev, after_stat.st_ino, after_stat.st_size, after_stat.st_mtime_ns),
+                         (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns))
+        status, new_headers, after = self._request("GET", url, {"If-None-Match": headers["ETag"]})
         self.assertEqual(status, 200)
         self.assertNotEqual(new_headers["ETag"], headers["ETag"])
         self.assertNotEqual(before, after)
         self.assertEqual(json.loads(after)["stages"]["0x1"]["vs_outputs"][0]["location"], 1)
+        self.assertEqual(self.httpd.interstage_sidecar_cache.stats()["entries"], 0)
+
+    def test_interstage_windows_mode_reparses_same_inode_same_mtime(self) -> None:
+        with mock.patch.object(serve_local, "_INTERSTAGE_METADATA_CACHE_RELIABLE", False):
+            self._assert_interstage_same_inode_rewrite()
+
+    def test_interstage_actual_windows_reparses_same_inode_same_mtime(self) -> None:
+        if os.name != "nt":
+            if os.environ.get("PG6_TEST_REQUIRE_WINDOWS") == "1":
+                self.fail("PG6_TEST_REQUIRE_WINDOWS requires a real Windows runner")
+            self.skipTest("requires a real Windows runner")
+        self.assertFalse(serve_local._INTERSTAGE_METADATA_CACHE_RELIABLE)
+        self._assert_interstage_same_inode_rewrite(require_file_id=True)
 
     def test_shaders_interstage_static_and_dynamic_fallback_with_cache(self) -> None:
         shaders_dir = self.data_root / "shaders"
