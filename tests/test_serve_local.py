@@ -95,7 +95,19 @@ class TestServeLocalRangeFastpath(unittest.TestCase):
         self.assertEqual(headers.get("Cross-Origin-Resource-Policy"), "same-origin")
         self.assertEqual(headers.get("Accept-Ranges"), "bytes")
 
-    def test_atomic_same_size_same_mtime_replacement_invalidates_cached_range(self) -> None:
+    def _replace_with_open_reader(self, replacement: Path, original: Path) -> None:
+        try:
+            os.replace(replacement, original)
+        except PermissionError:
+            if os.name != "nt":
+                raise
+            # Windows MoveFileEx may reject replacing an open destination even
+            # with delete sharing. Move the old path aside, then install the new
+            # file; the old reader stays open throughout this test.
+            os.rename(original, original.with_name(original.name + ".retired"))
+            os.replace(replacement, original)
+
+    def test_same_size_same_mtime_replacement_invalidates_cached_range(self) -> None:
         original = self.data_root / "same-time.wgsl.pack"
         original.write_bytes(b"A" * 4096)
         before_stat = original.stat()
@@ -106,7 +118,7 @@ class TestServeLocalRangeFastpath(unittest.TestCase):
         replacement = self.data_root / "replacement.tmp"
         replacement.write_bytes(b"B" * 4096)
         os.utime(replacement, ns=(before_stat.st_atime_ns, before_stat.st_mtime_ns))
-        os.replace(replacement, original)
+        self._replace_with_open_reader(replacement, original)
 
         status, headers, body = self._request("GET", "/data/same-time.wgsl.pack", {"Range": "bytes=0-15"})
         self.assertEqual((status, body), (206, b"B" * 16))
@@ -131,7 +143,7 @@ class TestServeLocalRangeFastpath(unittest.TestCase):
                         replacement = self.data_root / "pool-replacement.tmp"
                         replacement.write_bytes(b"B" * 4096)
                         os.utime(replacement, ns=(before_stat.st_atime_ns, before_stat.st_mtime_ns))
-                        os.replace(replacement, path)
+                        self._replace_with_open_reader(replacement, path)
                         with old_entry.borrow_fd() as second:
                             self.assertEqual(first.read_at(0, 16), b"A" * 16)
                             self.assertEqual(second.read_at(0, 16), b"A" * 16)
