@@ -678,6 +678,114 @@ class ReportAndBaselineTests(unittest.TestCase):
             self.assertEqual(report["fault"]["kind"], "WASM_TRAP")
             self.assertEqual(report["fault"]["detail"], "INDIRECT_CALL_MISS")
 
+    def test_real_final_probe_fault_returns_failure_for_cold_and_warm(self):
+        trap = {"kind": "WASM_TRAP", "guestVa": "0x1234", "message": "INDIRECT_CALL_MISS synthetic", "fatal": True}
+        with tempfile.TemporaryDirectory() as d:
+            fx = RepoFixture(Path(d))
+            for warm_run in (False, True):
+                name = "non-smoke-warm-fault" if warm_run else "non-smoke-cold-fault"
+                faulted = make_fake_session_result(probe=make_sample_probe(
+                    boot_mode="real-wasm64", session_state="running_wasm", presents=5, last_trap=trap))
+                sessions = iter((make_fake_session_result(), faulted) if warm_run else (faulted,))
+                args = ["--trust-build", "--name", name]
+                if warm_run:
+                    args.append("--warm-boot-check")
+                code, _, err, _, _ = fx.run_cli(*args, session_runner=lambda **kw: next(sessions))
+                self.assertEqual(code, 1, err)
+                run_dir = fx.build / "runs" / name
+                report_name = "warm-boot-report.json" if warm_run else "boot-report.json"
+                report = json.loads((run_dir / report_name).read_text())
+                self.assertEqual(report["status"], "fault")
+                self.assertEqual(report["exit_code"], 1)
+                self.assertEqual(report["fault"]["kind"], "WASM_TRAP")
+                self.assertEqual(report["fault"]["va"], "0x1234")
+                self.assertEqual(report["fault"]["detail"], "INDIRECT_CALL_MISS synthetic")
+                self.assertEqual(report["counters"]["presents"], 5)
+
+    def test_real_fault_remains_failure_with_matching_baseline(self):
+        trap = {"kind": "INDIRECT_CALL_MISS", "guestVa": "0x0", "message": "synthetic miss", "fatal": True}
+        def fault_session(**kwargs):
+            return make_fake_session_result(probe=make_sample_probe(
+                boot_mode="real-wasm64", session_state="running_wasm", last_trap=trap))
+        with tempfile.TemporaryDirectory() as d:
+            fx = RepoFixture(Path(d))
+            code, _, _, _, _ = fx.run_cli("--trust-build", "--name", "fault-base", session_runner=fault_session)
+            self.assertEqual(code, 1)
+            code, out, _, _, _ = fx.run_cli("--trust-build", "--name", "fault-matches", "--baseline", "fault-base", session_runner=fault_session)
+            self.assertIn("PASS", out)
+            self.assertEqual(code, 1)
+            code, _, _, _, _ = fx.run_cli("--trust-build", "--name", "fault-no-baseline", "--baseline", "missing", session_runner=fault_session)
+            self.assertEqual(code, 2)
+
+    def test_real_fault_status_without_final_trap_returns_failure(self):
+        with tempfile.TemporaryDirectory() as d:
+            fx = RepoFixture(Path(d))
+            session = make_fake_session_result(status="fault", probe=make_sample_probe(
+                boot_mode="real-wasm64", session_state="running_wasm", last_trap=None))
+            code, _, _, _, _ = fx.run_cli("--trust-build", "--name", "observed-fault", session_runner=lambda **kw: session)
+            self.assertEqual(code, 1)
+            report = json.loads((fx.build / "runs" / "observed-fault" / "boot-report.json").read_text())
+            self.assertEqual((report["status"], report["exit_code"]), ("fault", 1))
+
+    def test_non_smoke_final_cdp_probe_fault_reaches_cli(self):
+        class FakeProc:
+            returncode = None
+            def poll(self): return self.returncode
+            def terminate(self): self.returncode = 0
+            def wait(self, timeout=None): return 0
+            def kill(self): self.returncode = -9
+        fake_clock = {"time": 1000.0}
+        probes = []
+        trap = {"kind": "INDIRECT_CALL_MISS", "guestVa": "0x5678", "message": "final-only miss", "fatal": True}
+        class FakeCdp:
+            def __init__(self, ws_url): pass
+            def connect(self): pass
+            def close(self): pass
+            def send(self, method, params=None, timeout=None):
+                if method == "Runtime.evaluate" and (params or {}).get("expression") == rbb.TELEMETRY_PROBE_JS:
+                    probes.append(len(probes))
+                    return {"result": {"value": make_sample_probe(
+                        boot_mode="real-wasm64", session_state="running_wasm",
+                        last_trap=trap if len(probes) > 1 else None)}}
+                return {}
+            def drain_events(self, timeout=0.0):
+                fake_clock["time"] += 1.2
+                return []
+        raw_sessions = []
+        def run_session(**kwargs):
+            session = rbb.run_browser_session(**kwargs,
+                popen_fn=lambda *a, **k: FakeProc(), cdp_factory=FakeCdp,
+                wait_server_fn=lambda *a, **k: {"status_code": 200, "coop": "same-origin", "coep": "require-corp"},
+                wait_cdp_fn=lambda *a, **k: "ws://127.0.0.1:9222/devtools/page/1")
+            raw_sessions.append((session.status, session.exit_code, session.final_probe))
+            return session
+        with tempfile.TemporaryDirectory() as d:
+            fx = RepoFixture(Path(d))
+            with mock.patch.object(rbb.time, "monotonic", side_effect=lambda: fake_clock["time"]), \
+                 mock.patch.object(rbb.time, "sleep", side_effect=lambda _: None):
+                code, _, err, _, _ = fx.run_cli("--trust-build", "--name", "final-cdp", "--duration-s", "1", session_runner=run_session)
+            self.assertEqual(len(probes), 2, "fault must appear only in the final probe")
+            self.assertEqual(raw_sessions[0][:2], ("ok", 0))
+            self.assertEqual(raw_sessions[0][2]["tracerSummary"]["lastTrap"], trap)
+            self.assertEqual(code, 1, err)
+            report = json.loads((fx.build / "runs" / "final-cdp" / "boot-report.json").read_text())
+            self.assertEqual(report["status"], "fault")
+            self.assertEqual(report["fault"]["kind"], "INDIRECT_CALL_MISS")
+            self.assertEqual(report["fault"]["va"], "0x5678")
+            self.assertEqual(report["fault"]["detail"], "final-only miss")
+
+    def test_real_nonfatal_trap_does_not_fail(self):
+        trap = {"kind": "INDIRECT_CALL_MISS", "message": "nonfatal synthetic", "fatal": False}
+        with tempfile.TemporaryDirectory() as d:
+            fx = RepoFixture(Path(d))
+            session = make_fake_session_result(probe=make_sample_probe(
+                boot_mode="real-wasm64", session_state="running_wasm", last_trap=trap))
+            code, _, err, _, _ = fx.run_cli("--trust-build", "--name", "nonfatal", session_runner=lambda **kw: session)
+            self.assertEqual(code, 0, err)
+            report = json.loads((fx.build / "runs" / "nonfatal" / "boot-report.json").read_text())
+            self.assertEqual(report["status"], "ok")
+            self.assertIsNone(report["fault"])
+
     def test_smoke_page_errors_and_missing_presents_are_reported_as_failures(self):
         with tempfile.TemporaryDirectory() as d:
             fx = RepoFixture(Path(d))
