@@ -873,6 +873,29 @@ test('preloadShaderPack validates WGPK magic and preloadReflectionManifest valid
   await assert.rejects(preloader.preloadShaderPack('bad.wgsl.pack'), (e) => e.code === 'BAD_SHADER_PACK');
 });
 
+test('preloadShaderPack rejects reserved bytes and experimental v3', async () => {
+  const pack = new Uint8Array(buildWgslPackBuffer([
+    { hash: 1n, stage: 'vertex', wgsl: 'x' },
+    { hash: 2n, stage: 'fragment', wgsl: 'y' },
+  ]));
+  for (let entry = 0; entry < 2; entry += 1) {
+    for (const reserved of [9, 10, 11]) {
+      const invalid = pack.slice();
+      invalid[16 + entry * 20 + reserved] = 1;
+      const server = createServer({ 'bad.pack': invalid });
+      const preloader = new PgimPreloader({ fetchImpl: server.fetchImpl });
+      await assert.rejects(preloader.preloadShaderPack('bad.pack'),
+        (e) => e.code === 'BAD_SHADER_PACK' && /reserved/.test(e.message));
+    }
+  }
+  const v3 = pack.slice();
+  v3[4] = 3;
+  const server = createServer({ 'v3.pack': v3 });
+  const preloader = new PgimPreloader({ fetchImpl: server.fetchImpl });
+  await assert.rejects(preloader.preloadShaderPack('v3.pack'),
+    (e) => e.code === 'BAD_SHADER_PACK' && /version/.test(e.message));
+});
+
 test('preloadPgim retries transient HTTP 503 and network errors with backoff', async () => {
   const image = buildPgim();
   const sleeps = [];

@@ -1956,6 +1956,12 @@
     const entryCount = view.getUint32(8, true);
     const tableEnd = WGPK_HEADER_BYTES + entryCount * WGPK_ENTRY_BYTES;
     if (tableEnd > bytes.byteLength) throw fail(`entry table needs ${tableEnd} bytes, only ${bytes.byteLength} available`);
+    for (let i = 0; i < entryCount; i += 1) {
+      const base = WGPK_HEADER_BYTES + i * WGPK_ENTRY_BYTES;
+      if (bytes[base + 9] || bytes[base + 10] || bytes[base + 11]) {
+        throw fail(`nonzero reserved bytes at entry ${i}`);
+      }
+    }
     return bytes;
   }
 

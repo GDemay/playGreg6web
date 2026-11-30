@@ -26,6 +26,11 @@ import sys
 import time
 from pathlib import Path
 
+try:
+    from . import wgpk_io
+except ImportError:
+    import wgpk_io
+
 MANIFEST = "prebuilt.json"
 
 
@@ -74,18 +79,24 @@ def stamp(repo: Path, dest: Path, shader_pack: Path | None = None) -> None:
 
 
 def stream_pack_problem(pack: Path) -> str | None:
-    """Why `pack` cannot be served for `?streamShaders=1` (a WGPK v2 file with a `.reflect.json` sidecar), else None."""
+    """Check the v2 header, complete reserved-byte table and sidecar before streaming.
+
+    This is not a full payload/stage validator; the consumer validates the pack.
+    The table is processed in bounded chunks without reading shader payloads.
+    """
     if not pack.is_file():
         return f"{pack} does not exist"
     try:
         with open(pack, "rb") as f:
-            magic, version, _count, _flags = struct.unpack("<4sIII", f.read(16))
-    except (OSError, struct.error):
-        return f"{pack} is not readable as a WGPK pack"
-    if magic != b"WGPK" or version != 2:
-        return f"{pack} is not a WGPK v2 pack (version {version})"
-    if not Path(str(pack) + ".reflect.json").is_file():
-        return f"{pack}.reflect.json (reflection sidecar) is missing"
+            magic, version, count, _flags = struct.unpack("<4sIII", f.read(16))
+            if magic != b"WGPK" or version != 2:
+                return f"{pack} is not a WGPK v2 pack (version {version})"
+            if not Path(str(pack) + ".reflect.json").is_file():
+                return f"{pack}.reflect.json (reflection sidecar) is missing"
+            for _entry in wgpk_io.iter_toc_chunks(f, version, count):
+                pass
+    except (OSError, struct.error, EOFError, wgpk_io.ReservedBytesError):
+        return f"{pack} has an unreadable or invalid WGPK header or entry table"
     return None
 
 

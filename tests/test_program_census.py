@@ -79,6 +79,16 @@ class CensusTests(unittest.TestCase):
                 p = Path(d) / f"p{v}.pack"
                 p.write_bytes(wgpk([(7, "vertex"), (9, "compute")], v))
                 self.assertEqual(pc.read_pack_toc(p), {h(7): "vertex", h(9): "compute"})
+            for version, record_size in ((1, 20), (2, 24)):
+                valid = wgpk([(7, "vertex"), (9, "compute")], version)
+                for index in range(2):
+                    for offset in (9, 10, 11):
+                        malformed = bytearray(valid)
+                        malformed[16 + index * record_size + offset] = 1
+                        p = Path(d) / "reserved.pack"
+                        p.write_bytes(malformed)
+                        with self.assertRaisesRegex(ValueError, f"reserved bytes at entry {index}"):
+                            pc.read_pack_toc(p)
             bad = Path(d) / "bad.pack"
             bad.write_bytes(b"NOPE" + b"\0" * 20)
             with self.assertRaises(ValueError):

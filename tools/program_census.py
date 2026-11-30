@@ -49,8 +49,8 @@ _HOST_PATH_RE = re.compile(
     r"(?:[A-Za-z]:[\\/]|\\\\[^\\\s]+\\|/(?:Users|home)/[^/\s]+)[^\s\"'|,;)]*"
 )
 _PACK_HEADER_STRUCT = struct.Struct("<4sIII")
-_PACK_ENTRY_V1 = struct.Struct("<QB11x")
-_PACK_ENTRY_V2 = struct.Struct("<QB15x")
+_PACK_ENTRY_V1 = struct.Struct("<QB3s8x")
+_PACK_ENTRY_V2 = struct.Struct("<QB3s12x")
 
 # A packed stage is attributed to the first of these that applies (every reason is also counted as a tag).
 PRIMARY_ORDER = (
@@ -109,7 +109,12 @@ def read_pack_toc(path: Path) -> dict[str, str]:
     if len(table) != need:
         raise ValueError(f"{path.name}: truncated entry table")
     stage_get = STAGE_CODES.get
-    return {"0x%016x" % h: stage_get(code, "unknown") for h, code in entry_struct.iter_unpack(table)}
+    result: dict[str, str] = {}
+    for index, (shader_hash, code, reserved) in enumerate(entry_struct.iter_unpack(table)):
+        if reserved != b"\0\0\0":
+            raise ValueError(f"{path.name}: non-zero reserved bytes at entry {index}")
+        result["0x%016x" % shader_hash] = stage_get(code, "unknown")
+    return result
 
 
 def mesh_record_bytes(m: dict[str, Any]) -> int:
