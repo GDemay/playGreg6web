@@ -5805,7 +5805,15 @@ if (typeof self !== 'undefined') {
             // Non-fatal audio ring milestone retry failure.
           }
         }
-        report(`WebGPU frame #${data.frame} presented`);
+        const presentedFrameNum = Number(data.frame);
+        if (
+          presentedFrameNum === 1 ||
+          presentedFrameNum === 10 ||
+          presentedFrameNum === 60 ||
+          (presentedFrameNum > 60 && (presentedFrameNum - 60) % 300 === 0)
+        ) {
+          report(`WebGPU frame #${data.frame} presented`);
+        }
         const nowPollMs = Date.now();
         if (
           ioWorker &&
