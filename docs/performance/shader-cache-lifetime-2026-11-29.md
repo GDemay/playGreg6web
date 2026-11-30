@@ -1,5 +1,9 @@
 # Synthetic shader cache lifetime, 2026-11-29
 
+Upstream merged the same invalidation in #2443 after the original experiment.
+On current main this fixture is a regression check; the comparison below is
+historical and does not claim an additional improvement over current main.
+
 `WgslPackCache.getStats()` saves references to the packs it inspected. On the
 baseline, replacing a named pack or clearing the cache leaves the old telemetry
 snapshot reachable until the next `getStats()` call. In a buffer-backed pack,
