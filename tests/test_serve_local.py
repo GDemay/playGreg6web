@@ -98,14 +98,22 @@ class TestServeLocalRangeFastpath(unittest.TestCase):
     def _replace_with_open_reader(self, replacement: Path, original: Path) -> None:
         try:
             os.replace(replacement, original)
-        except PermissionError:
-            if os.name != "nt":
+        except PermissionError as exc:
+            if os.name != "nt" or getattr(exc, "winerror", None) != 5:
                 raise
             # Windows MoveFileEx may reject replacing an open destination even
             # with delete sharing. Move the old path aside, then install the new
             # file; the old reader stays open throughout this test.
             os.rename(original, original.with_name(original.name + ".retired"))
             os.replace(replacement, original)
+
+    def _assert_distinct_same_metadata(self, old: os.stat_result, path: Path) -> None:
+        new = path.stat()
+        self.assertEqual(new.st_size, old.st_size)
+        self.assertEqual(new.st_mtime_ns, old.st_mtime_ns)
+        if not old.st_ino or not new.st_ino:
+            self.skipTest("filesystem does not provide the file IDs required for this test")
+        self.assertNotEqual((new.st_dev, new.st_ino), (old.st_dev, old.st_ino))
 
     def test_same_size_same_mtime_replacement_invalidates_cached_range(self) -> None:
         original = self.data_root / "same-time.wgsl.pack"
@@ -119,6 +127,7 @@ class TestServeLocalRangeFastpath(unittest.TestCase):
         replacement.write_bytes(b"B" * 4096)
         os.utime(replacement, ns=(before_stat.st_atime_ns, before_stat.st_mtime_ns))
         self._replace_with_open_reader(replacement, original)
+        self._assert_distinct_same_metadata(before_stat, original)
 
         status, headers, body = self._request("GET", "/data/same-time.wgsl.pack", {"Range": "bytes=0-15"})
         self.assertEqual((status, body), (206, b"B" * 16))
@@ -144,6 +153,7 @@ class TestServeLocalRangeFastpath(unittest.TestCase):
                         replacement.write_bytes(b"B" * 4096)
                         os.utime(replacement, ns=(before_stat.st_atime_ns, before_stat.st_mtime_ns))
                         self._replace_with_open_reader(replacement, path)
+                        self._assert_distinct_same_metadata(before_stat, path)
                         with old_entry.borrow_fd() as second:
                             self.assertEqual(first.read_at(0, 16), b"A" * 16)
                             self.assertEqual(second.read_at(0, 16), b"A" * 16)
