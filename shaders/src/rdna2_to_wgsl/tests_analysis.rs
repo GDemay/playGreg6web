@@ -2525,6 +2525,7 @@ fn s68_validate_emitted_bindings_and_alloc_group_binding_invariants() {
         min_binding_size_bytes: Some(32),
         highest_vec4_offset: Some(1),
         source: None,
+        unresolved_reason: None,
     };
     assert!(validate_emitted_bindings(std::slice::from_ref(&good_cbv), ShaderStage::Vertex).is_ok());
 
@@ -2564,6 +2565,7 @@ fn s68_validate_emitted_bindings_and_alloc_group_binding_invariants() {
         min_binding_size_bytes: None,
         highest_vec4_offset: None,
         source: None,
+        unresolved_reason: None,
     };
     assert!(validate_emitted_bindings(std::slice::from_ref(&uav_buf), ShaderStage::Compute).is_ok());
     assert!(validate_emitted_bindings(&[uav_buf], ShaderStage::Vertex).is_err());
@@ -3157,4 +3159,826 @@ fn right_shifted_2level_cbv_ptr_is_not_tainted_and_patched_two_way_vsharp_recove
                 })
     }));
     assert_naga_wgsl_valid(&out.wgsl);
+}
+
+#[test]
+fn split_heap_tsharp_in_slot_offset_resolves_and_rejects_cross_slot_offset() {
+    // Compute shader loading an 8-dword T# (`b1` SRVtex) from a CBV-indexed resource heap
+    // via two split `s_load_dwordx4` instructions (`+0` for words 0..3, `| 16` for words 4..7),
+    // with word 0 aligned/patched by a 4 KiB page mask (`0xFFFFF000`) + OR (`0x100`).
+    // Both split loads must be suppressed (zero leaked CBV) and T# must resolve cleanly.
+    let mut words = Vec::new();
+    // s[10:11] = {s4, 0} (CBV table / root CBV), s[12:13] = {s6, 0} (heap base)
+    words.push(enc_sop1(0x03, 10, 4));
+    words.push(enc_sop1(0x03, 11, 128));
+    words.push(enc_sop1(0x03, 12, 6));
+    words.push(enc_sop1(0x03, 13, 128));
+    // Load CBV heap index dword from RootDescriptor(s4) + 0x10 into s14
+    words.extend_from_slice(&enc_smem(0x00, 14, 5, 0x7D, 0x10, false, false));
+    // s15 = s14 << 5 (32-byte T# slot stride)
+    words.push(enc_sop2(0x1E, 15, 14, 128 + 5));
+    // s[16:17] = s[12:13] + s15 (ptr to T# words 0..3)
+    words.push(enc_sop2(0x00, 16, 12, 15));
+    words.push(enc_sop2(0x04, 17, 13, 128));
+    // s[18:19] = (s16 | 16, s17) (LLVM `or disjoint` in-slot +16 for T# words 4..7)
+    words.push(enc_sop2(0x10, 18, 16, 128 + 16));
+    words.push(enc_sop1(0x03, 19, 17));
+    // Split 8-dword T# fetch into s[24:31]
+    words.extend_from_slice(&enc_smem(0x02, 24, 8, 0x7D, 0, false, false));
+    words.extend_from_slice(&enc_smem(0x02, 28, 9, 0x7D, 0, false, false));
+    // Patch word 0 with 4 KiB align mask + attribute bits so words 4..7 & PatchedDescWord recovery run
+    words.push(enc_sop2(0x0E, 24, 24, 0xFF));
+    words.push(0xFFFF_F000);
+    words.push(enc_sop2(0x10, 24, 24, 0xFF));
+    words.push(0x0000_0100);
+    // image_load v[4:7], v[0:1], s[24:31] (srsrc = 6 => s[24:31])
+    words.extend_from_slice(&enc_mimg(0x00, 0xF, 1, 0, 4, 6, 0));
+    // Also split-load a DynamicHeap T# using `s_lshl{4}` + `+16` in-slot offset on `s7 << 5`
+    words.push(enc_sop2(0x1E, 20, 7, 128 + 5)); // s20 = s7 << 5
+    words.push(enc_sop2(0x00, 21, 20, 128 + 16)); // s21 = (s7 << 5) + 16 (in-slot!)
+    words.extend_from_slice(&enc_smem(0x02, 32, 6, 20, 0, false, false)); // s[32:35] = s6[s20]
+    words.extend_from_slice(&enc_smem(0x02, 36, 6, 21, 0, false, false)); // s[36:39] = s6[s21]
+    words.extend_from_slice(&enc_mimg(0x00, 0xF, 1, 0, 8, 8, 0)); // srsrc = 8 => s[32:39]
+    // Store result via UAV V# at s4 + 0x40
+    words.extend_from_slice(&enc_smem(0x02, 40, 5, 0x7D, 0x40, false, false));
+    words.push(enc_vop2(0x03, 4, 256 + 4, 8));
+    words.extend_from_slice(&enc_mubuf_full(0x1C, 0, true, false, 0, 4, 10, 0x7D));
+    words.push(enc_sopp(0x01, 0));
+
+    let out = translate_as(&words, Rdna2StageOverride::Compute);
+    assert!(out.naga_validated);
+    assert_eq!(out.unsupported_op_count, 0, "WGSL:\n{}", out.wgsl);
+    assert!(
+        out.bindings.iter().all(|b| b.source.is_some()),
+        "split heap T# loads with in-slot +16/|16 must resolve with zero unresolved bindings: {:?}",
+        out.bindings
+    );
+    assert!(
+        !out.bindings.iter().any(|b| {
+            b.kind == "uniform"
+                && matches!(
+                    b.source,
+                    Some(WgslBindingSource::RootDescriptor { user_sgpr: 6, .. })
+                )
+        }),
+        "split heap T# loads must NOT leak RootDescriptor(s6) CBV: {:?}",
+        out.bindings
+    );
+    assert!(out.bindings.iter().any(|b| {
+        b.kind == "texture_2d"
+            && b.source
+                == Some(WgslBindingSource::CbvIndexedResourceHeap(
+                    CbvIndexedHeapSource {
+                        cbv: CbvRefSource::RootDescriptor { user_sgpr: 4 },
+                        byte_offset: 0x10,
+                        shift: 5,
+                        bit_offset: 0,
+                        mask: u32::MAX,
+                        stride: 32,
+                    }
+                ))
+    }));
+    assert!(out.bindings.iter().any(|b| {
+        b.kind == "texture_2d"
+            && b.source
+                == Some(WgslBindingSource::ResourceHeap {
+                    base_user_sgpr: 6,
+                    stride: 32,
+                    index_user_sgpr: 7,
+                    index_shift: 5,
+                })
+    }));
+    assert_naga_wgsl_valid(&out.wgsl);
+
+    // Negative soundness test: `+32` on `(idx << 5)` crosses into the NEXT descriptor slot (`idx+1`),
+    // so it must NOT resolve to `CbvIndexedResourceHeap` and MUST emit a sanitized unresolved reason.
+    let mut bad_words = Vec::new();
+    bad_words.push(enc_sop1(0x03, 10, 4));
+    bad_words.push(enc_sop1(0x03, 11, 128));
+    bad_words.push(enc_sop1(0x03, 12, 6));
+    bad_words.push(enc_sop1(0x03, 13, 128));
+    bad_words.extend_from_slice(&enc_smem(0x00, 14, 5, 0x7D, 0x10, false, false));
+    bad_words.push(enc_sop2(0x1E, 15, 14, 128 + 5)); // idx << 5
+    bad_words.push(enc_sop2(0x00, 15, 15, 128 + 32)); // +32 crosses slot boundary -> Unknown!
+    bad_words.push(enc_sop2(0x00, 16, 12, 15));
+    bad_words.push(enc_sop2(0x04, 17, 13, 128));
+    bad_words.extend_from_slice(&enc_smem(0x03, 24, 8, 0x7D, 0, false, false));
+    bad_words.extend_from_slice(&enc_mimg(0x00, 0xF, 1, 0, 4, 6, 0));
+    bad_words.extend_from_slice(&enc_smem(0x02, 40, 5, 0x7D, 0x40, false, false));
+    bad_words.extend_from_slice(&enc_mubuf_full(0x1C, 0, true, false, 0, 4, 10, 0x7D));
+    bad_words.push(enc_sopp(0x01, 0));
+
+    let bad_out = translate_as(&bad_words, Rdna2StageOverride::Compute);
+    let bad_tex = bad_out
+        .bindings
+        .iter()
+        .find(|b| b.kind == "texture_2d")
+        .expect("expected texture_2d binding");
+    assert_eq!(
+        bad_tex.source, None,
+        "cross-slot +32 offset must NOT fabricate a heap binding"
+    );
+    assert!(
+        bad_tex.unresolved_reason.is_some(),
+        "unresolved cross-slot binding must carry a sanitized diagnostic reason"
+    );
+}
+
+#[test]
+fn two_level_table_synthesized_vsharp_and_sibling_cbv_dword_recovery() {
+    // Compute shader exercising two 2-level synthesized V# patterns:
+    // 1) `s_load_dwordx2` from 2-level table pointer (Table(s4, 0x40) + inner 0x20 = 0x60),
+    //    word 0 dynamically offset (`s_add_u32 s16, s16, s0`), word 1 masked with `0xFFFF`
+    //    and stride-packed via `s_pack_lh_b32_b16` (2-level `CbvRefSource::Table`!), w2/w3 const.
+    // 2) `s_load_dwordx2` from Table(s4, 0x80), word 0 dynamically offset (`PatchedDescWord`),
+    //    word 1 masked with `0xFFFF` (`CbvDword`, no `s_or_b32`), dynamic w2 (`s1`), w3 const ->
+    //    word-pair recovery pairs `PatchedDescWord(w0)` with sibling `CbvDword(w1)`.
+    let mut words = Vec::new();
+    words.push(enc_sop1(0x03, 10, 4));
+    words.push(enc_sop1(0x03, 11, 128));
+    // Outer 2-level table pointer at s4 + 0x40 -> s[12:13]
+    words.extend_from_slice(&enc_smem(0x01, 12, 5, 0x7D, 0x40, false, false));
+    // Inner VA load at +0x20 -> s[16:17] (total offset 0x60)
+    words.extend_from_slice(&enc_smem(0x01, 16, 6, 0x7D, 0x20, false, false));
+    words.push(enc_sop2(0x00, 16, 16, 0)); // dynamic VA offset on w0 -> PatchedDescWord(Table(4, 0x60))
+    words.push(enc_sop2(0x0E, 17, 17, 0xFF)); // s17 &= 0xFFFF -> CbvDword(Table(4, 0x40), inner 0x24)
+    words.push(0x0000_FFFF);
+    words.push(enc_sop2(0x33, 17, 17, 0xFF)); // s_pack_lh_b32_b16 s17, s17, 0x0010_0000 (stride=16)
+    words.push(0x0010_0000);
+    words.push(enc_sop1(0x03, 18, 0xFF)); // w2 = 0x1000
+    words.push(0x0000_1000);
+    words.push(enc_sop1(0x03, 19, 0xFF)); // w3 = 0x0002_0000
+    words.push(0x0002_0000);
+    // buffer_load_dword v4, v0, s[16:19], 0 (srsrc = 4 => s[16:19])
+    words.extend_from_slice(&enc_mubuf_full(0x0C, 0, true, false, 0, 4, 4, 0x80));
+
+    // Pattern 2: Table(s4, 0x80) -> s[20:21], w0 PatchedDescWord, w1 bare CbvDword (& 0xFFFF),
+    // w2 dynamic s1 (non-const), w3 const.
+    words.extend_from_slice(&enc_smem(0x01, 20, 5, 0x7D, 0x80, false, false));
+    words.push(enc_sop2(0x00, 20, 20, 0)); // w0 -> PatchedDescWord(Table(4, 0x80))
+    words.push(enc_sop2(0x0E, 21, 21, 0xFF)); // w1 -> CbvDword(RootDescriptor(4), 0x84)
+    words.push(0x0000_FFFF);
+    words.push(enc_sop1(0x03, 22, 1)); // w2 = dynamic s1 (Unknown)
+    words.push(enc_sop1(0x03, 23, 0xFF)); // w3 = 0x0002_0000
+    words.push(0x0002_0000);
+    // buffer_load_dword v5, v0, s[20:23], 0 (srsrc = 5 => s[20:23])
+    words.extend_from_slice(&enc_mubuf_full(0x0C, 0, true, false, 0, 5, 5, 0x80));
+
+    // Store sum to UAV V# at s4 + 0xA0
+    words.extend_from_slice(&enc_smem(0x02, 24, 5, 0x7D, 0xA0, false, false));
+    words.push(enc_vop2(0x25, 4, 256 + 4, 5));
+    words.extend_from_slice(&enc_mubuf_full(0x1C, 0, true, false, 0, 4, 6, 0x80));
+    words.push(enc_sopp(0x01, 0));
+
+    let out = translate_as(&words, Rdna2StageOverride::Compute);
+    assert!(out.naga_validated);
+    assert_eq!(out.unsupported_op_count, 0, "WGSL:\n{}", out.wgsl);
+    assert!(
+        out.bindings.iter().all(|b| b.source.is_some()),
+        "both 2-level synthesized V# and sibling-CbvDword V# must resolve cleanly: {:?}",
+        out.bindings
+    );
+    assert!(out.bindings.iter().any(|b| {
+        b.kind == "read-only-storage"
+            && b.source
+                == Some(WgslBindingSource::Table {
+                    user_sgpr: 4,
+                    table_byte_offset: 0x60,
+                })
+    }));
+    assert!(out.bindings.iter().any(|b| {
+        b.kind == "read-only-storage"
+            && b.source
+                == Some(WgslBindingSource::Table {
+                    user_sgpr: 4,
+                    table_byte_offset: 0x80,
+                })
+    }));
+    assert_naga_wgsl_valid(&out.wgsl);
+}
+
+#[test]
+fn right_shifted_ptr_32bit_salu_unpack_and_bounded_singleton_readonly_consumers() {
+    // 1) 2-level CBV pointer at Table(s4, 0x20) packed via `s_lshr_b64 ..., 8`, then unpacked
+    //    via 32-bit SALU (`s_lshl_b32 lo, packed, 8; s_lshr_b32 hi, packed, 24`).
+    // 2) `s_cmp_eq_u32 s8, 0` establishes `s8 < 1` (`max_elems == 1`) -> `BoundedCbvIndexedHeapDesc`
+    //    consumed by read-only `s_buffer_load_dword` (CBV), `buffer_load_dword` (MUBUF SRV),
+    //    and `image_load` (MIMG SRVtex): all three must resolve directly to `CbvIndexedResourceHeap`.
+    let mut words = Vec::new();
+    words.push(enc_sop1(0x03, 10, 4));
+    words.push(enc_sop1(0x03, 11, 128));
+    // 1) 2-level CBV pointer -> s[16:17], pack via s_lshr_b64 by 8, unpack via 32-bit SALU
+    words.extend_from_slice(&enc_smem(0x01, 16, 5, 0x7D, 0x20, false, false));
+    words.push(enc_sop2(0x21, 16, 16, 128 + 8)); // s_lshr_b64 s[16:17], s[16:17], 8
+    words.push(enc_sop2(0x1E, 18, 16, 128 + 8)); // s_lshl_b32 s18, s16, 8  -> TableDesc(4, 0x20)
+    words.push(enc_sop2(0x20, 19, 16, 128 + 24)); // s_lshr_b32 s19, s16, 24 -> TableDesc(4, 0x24)
+    words.extend_from_slice(&enc_smem(0x02, 20, 9, 0x7D, 0, false, false)); // CBV data -> s[20:23]
+
+    // 2) Guard `s8 == 0` -> in fallthrough (`scc1` branch skipped), `s8 < 1` (`max_elems = 1`)
+    words.push(enc_sopc(0x06, 8, 128)); // s_cmp_eq_u32 s8, 0 -> in-bounds when scc == 1
+    let cbr = words.len();
+    words.push(0); // s_cbranch_scc0 L_EXIT
+    // s12 = s8 << 2 (BoundedByteOffset max_elems=1)
+    words.push(enc_sop2(0x1E, 12, 8, 128 + 2));
+    // Synthesized RootDescriptor V# at s[24:27] for s4 CBV
+    words.push(enc_sop1(0x03, 24, 4));
+    words.push(enc_sop1(0x03, 25, 5));
+    words.push(enc_sop1(0x03, 26, 0xFF));
+    words.push(0x0000_1000);
+    words.push(enc_sop1(0x03, 27, 0xFF));
+    words.push(0x0002_0000);
+    // Load bounded heap index from RootDescriptor(s4) + (s8 * 4 + 0x10) -> s13
+    words.extend_from_slice(&enc_smem(0x08, 13, 12, 12, 0x10, false, false));
+    // Scale by << 5 -> BoundedScaledCbvDword(max_elems=1, shift=5)
+    words.push(enc_sop2(0x1E, 14, 13, 128 + 5));
+    // Heap base in s[28:29] = {s6, 0}
+    words.push(enc_sop1(0x03, 28, 6));
+    words.push(enc_sop1(0x03, 29, 128));
+    // Load V# -> s[32:35] and T# -> s[40:47] from heap
+    words.extend_from_slice(&enc_smem(0x02, 32, 14, 14, 0, false, false));
+    words.extend_from_slice(&enc_smem(0x03, 40, 14, 14, 0, false, false));
+    // Read-only SMEM CBV consumer on s[32:35]
+    words.extend_from_slice(&enc_smem(0x08, 48, 16, 0x7D, 0, false, false));
+    // Read-only MUBUF SRV consumer on s[32:35]
+    words.extend_from_slice(&enc_mubuf_full(0x0C, 0, true, false, 0, 4, 8, 0x80));
+    // Read-only MIMG SRVtex consumer on s[40:47]
+    words.extend_from_slice(&enc_mimg(0x00, 0xF, 1, 0, 8, 10, 0));
+    // Combine and store to static UAV at s4 + 0x60
+    words.push(enc_vop2(0x25, 4, 48, 4));
+    words.push(enc_vop2(0x25, 4, 20, 4));
+    words.push(enc_vop2(0x25, 4, 256 + 8, 4));
+    words.extend_from_slice(&enc_smem(0x02, 52, 5, 0x7D, 0x60, false, false));
+    words.extend_from_slice(&enc_mubuf_full(0x1C, 0, true, false, 0, 4, 13, 0x80));
+    let exit_off = words.len() * 4;
+    words[cbr] = enc_sopp(0x04, branch_simm(cbr * 4, exit_off));
+    words.push(enc_sopp(0x01, 0));
+
+    let out = translate_as(&words, Rdna2StageOverride::Compute);
+    assert!(out.naga_validated);
+    assert_eq!(out.unsupported_op_count, 0, "WGSL:\n{}", out.wgsl);
+    assert!(
+        out.bindings.iter().all(|b| b.source.is_some()),
+        "32-bit RightShiftedPtr unpack & singleton BoundedCbvIndexedHeapDesc read-only consumers must all resolve: {:?}",
+        out.bindings
+    );
+    assert!(out.bindings.iter().any(|b| {
+        b.kind == "uniform"
+            && b.source
+                == Some(WgslBindingSource::Table {
+                    user_sgpr: 4,
+                    table_byte_offset: 0x20,
+                })
+    }));
+    let expected_heap = WgslBindingSource::CbvIndexedResourceHeap(CbvIndexedHeapSource {
+        cbv: CbvRefSource::RootDescriptor { user_sgpr: 4 },
+        byte_offset: 0x10,
+        shift: 5,
+        bit_offset: 0,
+        mask: u32::MAX,
+        stride: 32,
+    });
+    assert!(out.bindings.iter().any(|b| b.kind == "uniform" && b.source == Some(expected_heap)));
+    assert!(
+        out.bindings
+            .iter()
+            .any(|b| b.kind == "read-only-storage" && b.source == Some(expected_heap))
+    );
+    assert!(
+        out.bindings
+            .iter()
+            .any(|b| b.kind == "texture_2d" && b.source == Some(expected_heap))
+    );
+    assert_naga_wgsl_valid(&out.wgsl);
+}
+
+#[test]
+fn wave32_vcc_lo_and_odd_src2_prevent_false_clobber_and_s_buffer_load_heap_desc() {
+    // 1) Wave32 compute shader signaled ONLY via `s_and_b32 vcc_lo, vcc_lo, s10` (no `exec_lo` ops):
+    //    `v_cmp_eq_u32_e64 s22, v0, v1` must write ONLY `s22` and preserve live table pointer `s23`!
+    // 2) Synthesized root V# at `s[4:7]` (`s4` = heap base, `s5` = heap hi, `s6` = 0xFFFFFFFF,
+    //    `s7` = 0x00020000) fetched via `s_buffer_load_dwordx4 s[24:27], s[4:7], (cbv_idx << 5)`
+    //    and consumed by `buffer_load_dword` -> resolves to `CbvIndexedResourceHeap` and suppresses
+    //    the heap V# load (zero leaked `RootDescriptor(s4)`).
+    let mut words = Vec::new();
+    // Wave32 signal via 32-bit bitwise op on vcc_lo (106)
+    words.push(enc_sop2(0x0E, 106, 106, 128 + 1)); // s_and_b32 vcc_lo, vcc_lo, 1
+    // Also place live table pointer `s8` in odd SGPR `s23` right after even `s22`
+    words.push(enc_sop1(0x03, 23, 8));
+    // v_cmp_eq_u32_e64 s22, v0, v1 (VOP3 op=0xC2, vdst=22 -> writes s22 ONLY in Wave32!)
+    words.extend_from_slice(&enc_vop3(0xC2, 22, 256, 257, 0, false, 0, 0, 0));
+    // Copy s23 into s[12:13] = {s23, 0} and load CBV index at s8 + 0x08 -> s14
+    words.push(enc_sop1(0x03, 12, 23));
+    words.push(enc_sop1(0x03, 13, 128));
+    words.extend_from_slice(&enc_smem(0x00, 14, 6, 0x7D, 0x08, false, false));
+    // Scale index << 5 -> s15
+    words.push(enc_sop2(0x1E, 15, 14, 128 + 5));
+    // Synthesized root V# in s[16:19] for heap base `s[4:5]`
+    words.push(enc_sop1(0x03, 16, 4));
+    words.push(enc_sop1(0x03, 17, 5));
+    words.push(enc_sop1(0x03, 18, 0xFF));
+    words.push(0xFFFF_FFFF);
+    words.push(enc_sop1(0x03, 19, 0xFF));
+    words.push(0x0002_0000);
+    // s_buffer_load_dwordx4 s[24:27], s[16:19], s15 (op=0x0A, sbase=8 => s[16:19], soffset=15)
+    words.extend_from_slice(&enc_smem(0x0A, 24, 8, 15, 0, false, false));
+    // Consume s[24:27] via buffer_load_dword v4, v0, s[24:27], 0
+    words.extend_from_slice(&enc_mubuf_full(0x0C, 0, true, false, 0, 4, 6, 0x80));
+    // Store v4 via UAV V# at s8 + 0x40
+    words.extend_from_slice(&enc_smem(0x02, 28, 6, 0x7D, 0x40, false, false));
+    words.extend_from_slice(&enc_mubuf_full(0x1C, 0, true, false, 0, 4, 7, 0x80));
+    words.push(enc_sopp(0x01, 0));
+
+    let out = translate_as(&words, Rdna2StageOverride::Compute);
+    assert!(out.naga_validated);
+    assert_eq!(out.unsupported_op_count, 0, "WGSL:\n{}", out.wgsl);
+    assert!(
+        out.bindings.iter().all(|b| b.source.is_some()),
+        "Wave32 vcc_lo detection + s_buffer_load_dwordx4 heap V# must resolve cleanly: {:?}",
+        out.bindings
+    );
+    assert!(
+        !out.bindings.iter().any(|b| {
+            b.kind == "uniform"
+                && matches!(
+                    b.source,
+                    Some(WgslBindingSource::RootDescriptor { user_sgpr: 4, .. })
+                )
+        }),
+        "s_buffer_load_dwordx4 heap descriptor fetch must be suppressed (no leaked RootDescriptor(s4)): {:?}",
+        out.bindings
+    );
+    assert!(out.bindings.iter().any(|b| {
+        b.kind == "read-only-storage"
+            && b.source
+                == Some(WgslBindingSource::CbvIndexedResourceHeap(
+                    CbvIndexedHeapSource {
+                        cbv: CbvRefSource::RootDescriptor { user_sgpr: 8 },
+                        byte_offset: 0x08,
+                        shift: 5,
+                        bit_offset: 0,
+                        mask: u32::MAX,
+                        stride: 32,
+                    }
+                ))
+    }));
+    assert_naga_wgsl_valid(&out.wgsl);
+
+    // Also verify `detect_wave32_program` directly for odd `src2` on `v_cndmask_b32_e64` (0x101).
+    let odd_src2_words = [
+        enc_vop3(0x101, 2, 256, 257, 21, false, 0, 0, 0)[0],
+        enc_vop3(0x101, 2, 256, 257, 21, false, 0, 0, 0)[1],
+        enc_sopp(0x01, 0),
+    ];
+    let decoded = decode_program(&words_to_bytes(&odd_src2_words));
+    assert!(
+        detect_wave32_program(&decoded),
+        "v_cndmask_b32_e64 with odd src2 SGPR must be detected as Wave32"
+    );
+}
+
+#[test]
+fn index_doubling_disjoint_or_execz_vgpr_writelane_movreld_carry_and_unresolved_reason() {
+    // Compute shader combining:
+    // 1) `TableDesc(cbv_dword)` self-add doubling (`idx + idx`) + `<< 4` + `s_or_b32` disjoint-OR
+    //    with heap base `s6` -> `CbvIndexedResourceHeap(shift: 5, stride: 32)`.
+    // 2) `v_mov_b32 v10, s_desc0; v_writelane_b32 v10, s0, 1; v_readfirstlane_b32 s_out, v10`
+    //    preserving uniform lane 0 across a non-zero lane spill.
+    // 3) `s_cbranch_execz` bypass merging a VGPR-spilled descriptor with stale VGPR scratch.
+    // 4) `s_mov_b32` carry-lo propagation (`s_add_u32 s20, s4, 0x40; s_mov_b32 s22, s20;
+    //    s_mulk_i32 s9, 4; s_addc_u32 s23, s5, 0`) + `s_movk_i32 m0, 2; s_movreld_b64 s[28:29], s[22:23]`
+    //    writing `s[30:31]`.
+    // 5) Genuine unresolved SRV from system SGPR `s[0:1]` -> verifies sanitized reason string
+    //    `Some("system_or_unmapped_sgpr")` (never `None`).
+    let mut words = Vec::new();
+    words.push(enc_sop1(0x03, 10, 4));
+    words.push(enc_sop1(0x03, 11, 128));
+    // 1) Load CBV index from s4 + 0x10 -> s12, double via self-add, shift << 4, OR with s6
+    words.extend_from_slice(&enc_smem(0x00, 12, 5, 0x7D, 0x10, false, false));
+    words.push(enc_sop2(0x00, 12, 12, 12)); // idx * 2 (shift=1)
+    words.push(enc_sop2(0x1E, 12, 12, 128 + 4)); // idx * 32 (shift=5)
+    words.push(enc_sop2(0x10, 14, 6, 12)); // s14 = s6 | (idx << 5) (or disjoint)
+    words.push(enc_sop1(0x03, 15, 128));
+    words.extend_from_slice(&enc_smem(0x02, 16, 7, 0x7D, 0, false, false)); // V# -> s[16:19]
+    // 2) Spill s16 into v10 via v_mov_b32, clobber lane 1 via v_writelane_b32, read lane 0 back
+    words.push(enc_vop1(0x01, 10, 16));
+    words.extend_from_slice(&enc_vop3(0x361, 10, 0, 128 + 1, 0, false, 0, 0, 0)); // v_writelane_b32 v10, s0, 1
+    words.push(enc_vop1(0x02, 16, 256 + 10)); // v_readfirstlane_b32 s16, v10 -> restored!
+    // 3) Stale VGPR v11 before `s_cbranch_execz` merge, written on active path with s16..s19
+    words.push(enc_vop1(0x01, 11, 0)); // v11 = s0 (Unknown)
+    let execz_br = words.len();
+    words.push(0); // s_cbranch_execz L_MERGE
+    words.push(enc_vop1(0x01, 11, 16)); // active path: v11 = s16 (CbvIndexedHeapDesc)
+    let merge_off = words.len() * 4;
+    words[execz_br] = enc_sopp(0x08, branch_simm(execz_br * 4, merge_off));
+    words.push(enc_vop1(0x02, 16, 256 + 11)); // s16 = readfirstlane(v11) -> ExeczScratch yields!
+    // Consume s[16:19] via buffer_load_dword v4
+    words.extend_from_slice(&enc_mubuf_full(0x0C, 0, true, false, 0, 4, 4, 0x80));
+
+    // 4) Carry-lo move + s_mulk_i32 (SCC-preserving) + s_addc_u32
+    words.push(enc_sop2(0x00, 20, 4, 128 + 0x40)); // s20 = s4 + 0x40 (sets carry_lo = 20)
+    words.push(enc_sop1(0x03, 22, 20)); // s22 = s20 (propagates carry_lo = 22)
+    words.push(enc_sopk(0x10, 9, 4)); // s_mulk_i32 s9, 4 (must NOT clear carry_lo!)
+    words.push(enc_sop2(0x04, 23, 5, 128)); // s_addc_u32 s23, s5, 0
+    // Load UAV V# from s[22:23] (Table(s4, 0x40)) into s[32:35]
+    words.extend_from_slice(&enc_smem(0x02, 32, 11, 0x7D, 0, false, false));
+
+    // 5) Genuine unresolved SRV from system SGPR s[0:1] -> s[36:39]
+    words.extend_from_slice(&enc_smem(0x02, 36, 0, 0x7D, 0, false, false));
+    words.extend_from_slice(&enc_mubuf_full(0x0C, 0, true, false, 0, 5, 9, 0x80));
+    words.push(enc_vop2(0x25, 4, 256 + 4, 5));
+    // Store v4 to UAV V# s[32:35] (srsrc=8)
+    words.extend_from_slice(&enc_mubuf_full(0x1C, 0, true, false, 0, 4, 8, 0x80));
+    words.push(enc_sopp(0x01, 0));
+
+    let out = translate_as(&words, Rdna2StageOverride::Compute);
+    assert!(out.naga_validated);
+    assert_eq!(out.unsupported_op_count, 0, "WGSL:\n{}", out.wgsl);
+    assert!(out.bindings.iter().any(|b| {
+        b.kind == "read-only-storage"
+            && b.source
+                == Some(WgslBindingSource::CbvIndexedResourceHeap(
+                    CbvIndexedHeapSource {
+                        cbv: CbvRefSource::RootDescriptor { user_sgpr: 4 },
+                        byte_offset: 0x10,
+                        shift: 5,
+                        bit_offset: 0,
+                        mask: u32::MAX,
+                        stride: 32,
+                    }
+                ))
+    }));
+    assert!(out.bindings.iter().any(|b| {
+        b.kind == "storage"
+            && b.source
+                == Some(WgslBindingSource::Table {
+                    user_sgpr: 4,
+                    table_byte_offset: 0x40,
+                })
+    }));
+    let unresolved = out
+        .bindings
+        .iter()
+        .find(|b| b.source.is_none())
+        .expect("expected genuine unresolved binding from s[0:1]");
+    assert_eq!(
+        unresolved.unresolved_reason,
+        Some("loaded_from_unknown_ptr"),
+        "unresolved s_load_dwordx4 from s[0:1] must emit sanitized reason string: {unresolved:?}"
+    );
+    assert_naga_wgsl_valid(&out.wgsl);
+
+    // 6) Verify `s_movk_i32 m0, 2` + `s_movreld_b64 s[28:29], s[22:23]` propagates table pointer
+    //    into `s[30:31]` in origin analysis.
+    let mut movreld_words = Vec::new();
+    movreld_words.push(enc_sop2(0x00, 22, 4, 128 + 0x40));
+    movreld_words.push(enc_sop1(0x03, 23, 128));
+    movreld_words.push(enc_sopk(0x00, 124, 2)); // m0 = 2
+    movreld_words.push(enc_sop1(0x31, 28, 22)); // s_movreld_b64 s[28+2 : 29+2] <- s[22:23]
+    movreld_words.extend_from_slice(&enc_smem(0x02, 32, 15, 0x7D, 0, false, false)); // s[30:31] -> s[32:35]
+    movreld_words.extend_from_slice(&enc_mubuf_full(0x1C, 0, true, false, 0, 4, 8, 0x80));
+    movreld_words.push(enc_sopp(0x01, 0));
+    let movreld_out = translate_as(&movreld_words, Rdna2StageOverride::Compute);
+    assert!(movreld_out.bindings.iter().any(|b| {
+        b.kind == "storage"
+            && b.source
+                == Some(WgslBindingSource::Table {
+                    user_sgpr: 4,
+                    table_byte_offset: 0x40,
+                })
+    }));
+}
+
+#[test]
+fn right_shifted_ptr_64bit_pack_unpack_preserves_hi_word_offset_and_resolves_cbv() {
+    // Load 64-bit CBV VA s[16:17] from Table(s4, 0x40), pack via s_lshr_b64(_, 8), unpack via
+    // s_lshl_b64(_, 8) (keeping non-zero hi word `is_hi: true` and restoring hi offset `0x44`),
+    // add a dynamic byte offset (`s_add_u32` + `s_addc_u32`), then read CBV via `s_load_dwordx4`.
+    let mut words = Vec::new();
+    // s_load_dwordx2 s[16:17], s[4:5], 0x40
+    words.extend_from_slice(&enc_smem(0x01, 16, 2, 0x7D, 0x40, false, false));
+    // s_lshr_b64 s[18:19], s[16:17], 8
+    words.push(enc_sop2(0x21, 18, 16, 128 + 8));
+    // s_lshl_b64 s[20:21], s[18:19], 8
+    words.push(enc_sop2(0x1F, 20, 18, 128 + 8));
+    // Dynamic byte offset in s22 (unknown scalar from v_readfirstlane_b32 of v0)
+    words.push(enc_vop1(0x02, 22, 256)); // v_readfirstlane_b32 s22, v0
+    words.push(enc_sop2(0x00, 20, 20, 22)); // s_add_u32 s20, s20, s22 (PatchedDescWord w0)
+    words.push(enc_sop2(0x04, 21, 21, 128)); // s_addc_u32 s21, s21, 0 (TableDesc off 0x44)
+    // s_load_dwordx4 s[24:27], s[20:21], 0 -> CBV data read from Table(s4, 0x40)
+    words.extend_from_slice(&enc_smem(0x02, 24, 10, 0x7D, 0, false, false));
+    // Consume s24 into a buffer store so the CBV load stays live and tainted.
+    words.extend_from_slice(&enc_smem(0x02, 28, 2, 0x7D, 0x80, false, false)); // V# at Table(s4, 0x80)
+    words.push(enc_vop1(0x01, 1, 24)); // v_mov_b32 v1, s24
+    words.extend_from_slice(&enc_mubuf_full(0x1C, 0, false, false, 0, 1, 7, 0x80)); // buffer_store_dword
+    words.push(enc_sopp(0x01, 0));
+
+    let out = translate_as(&words, Rdna2StageOverride::Compute);
+    assert!(
+        out.bindings.iter().all(|b| b.source.is_some()),
+        "expected zero unresolved bindings after 64-bit RightShiftedPtr round-trip: {:?}",
+        out.bindings
+    );
+    assert!(
+        out.bindings.iter().any(|b| {
+            b.source
+                == Some(WgslBindingSource::Table {
+                    user_sgpr: 4,
+                    table_byte_offset: 0x40,
+                })
+        }),
+        "expected CBV binding from Table(4, 0x40): {:?}",
+        out.bindings
+    );
+    assert_naga_wgsl_valid(&out.wgsl);
+}
+
+#[test]
+fn divergent_w0_with_intact_same_def_sibling_recovers_vsharp_and_cbv_but_rejects_two_buffer_diamond()
+{
+    // Part A + B: Both a 64-bit CBV VA (w0=DivergentDesc, w1=PatchedDescWord same def) and a
+    // 4-word V# (w0/w1=DivergentDesc, w2=Unknown, w3=PatchedDescWord same def) recover cleanly.
+    let mut words = Vec::new();
+    // Load 64-bit CBV VA s[16:17] from Table(s4, 0x40) and 4-word V# s[20:23] from Table(s4, 0x80)
+    words.extend_from_slice(&enc_smem(0x01, 16, 2, 0x7D, 0x40, false, false));
+    words.extend_from_slice(&enc_smem(0x02, 20, 2, 0x7D, 0x80, false, false));
+    // Load a CBV dword index s14 from a root CBV at Table(s4, 0x00) to trigger CbvIndexedHeapPtr on add
+    words.extend_from_slice(&enc_smem(0x02, 24, 2, 0x7D, 0x00, false, false));
+    words.extend_from_slice(&enc_smem(0x08, 14, 6, 0x7D, 0, false, false));
+    words.push(enc_sop2(0x1E, 14, 14, 128 + 4)); // s14 = cbv_dword << 4 (ScaledCbvDword)
+    // Branch on s6 != 0: in taken/fallthrough branch mutate s16 (CBV w0 -> CbvIndexedHeapPtr),
+    // and mutate s20/s21/s22 of V# (leaving s23 intact PatchedDescWord from the exact same def).
+    words.push(enc_sopc(0x00, 6, 128)); // s_cmp_eq_i32 s6, 0
+    words.push(enc_sopp(0x05, 5)); // s_cbranch_scc1 +5 dwords -> skip mutation block
+    words.push(enc_sop2(0x00, 16, 16, 14)); // s16 = TableDesc + ScaledCbvDword -> CbvIndexedHeapPtr
+    words.push(enc_sop2(0x04, 17, 17, 128)); // s17 stays TableDesc(off 0x44)
+    words.push(enc_sop2(0x00, 20, 20, 14)); // s20 -> CbvIndexedHeapPtr
+    words.push(enc_sop2(0x04, 21, 21, 14)); // s21 -> PatchedDescWord / Unknown
+    words.push(enc_vop1(0x02, 22, 256)); // s22 -> LaneIndex (Unknown at V# w2)
+    // Merge block: s16 is DivergentDesc(d0) with s17 intact TableDesc/PatchedDescWord(d0, 0x44);
+    // s20 is DivergentDesc(d1) with s23 intact TableDesc(d1, 0x8C).
+    words.extend_from_slice(&enc_smem(0x02, 28, 8, 0x7D, 0, false, false)); // s_load_dwordx4 s[28:31], s[16:17], 0
+    words.push(enc_vop1(0x01, 1, 28)); // v_mov_b32 v1, s28
+    words.extend_from_slice(&enc_mubuf_full(0x1C, 0, false, false, 0, 1, 5, 0x80)); // store via s[20:23]
+    words.push(enc_sopp(0x01, 0));
+
+    let out = translate_as(&words, Rdna2StageOverride::Compute);
+    assert!(
+        out.bindings.iter().all(|b| b.source.is_some()),
+        "expected zero unresolved bindings for same-def sibling recovery: {:?}",
+        out.bindings
+    );
+    assert!(out.bindings.iter().any(|b| {
+        b.source
+            == Some(WgslBindingSource::Table {
+                user_sgpr: 4,
+                table_byte_offset: 0x40,
+            })
+    }));
+    assert!(out.bindings.iter().any(|b| {
+        b.kind == "storage"
+            && b.source
+                == Some(WgslBindingSource::Table {
+                    user_sgpr: 4,
+                    table_byte_offset: 0x80,
+                })
+    }));
+    assert_naga_wgsl_valid(&out.wgsl);
+
+    // Part C (negative soundness guard): genuine two-buffer diamond across distinct user_sgprs
+    // (s[4:5] vs s[6:7]) writes all 4 words on both arms, so no sibling word stays intact and the
+    // buffer use MUST remain unresolved with `cfg_join_conflict`.
+    let mut neg = Vec::new();
+    neg.push(enc_sopc(0x00, 8, 128)); // s_cmp_eq_i32 s8, 0
+    neg.push(enc_sopp(0x05, 3)); // s_cbranch_scc1 +3 -> arm B
+    neg.extend_from_slice(&enc_smem(0x02, 20, 2, 0x7D, 0x40, false, false)); // arm A: s[4:5]+0x40
+    neg.push(enc_sopp(0x02, 2)); // s_branch +2 -> merge
+    neg.extend_from_slice(&enc_smem(0x02, 20, 3, 0x7D, 0x80, false, false)); // arm B: s[6:7]+0x80
+    // Merge: store via s[20:23]
+    neg.extend_from_slice(&enc_mubuf_full(0x1C, 0, false, false, 0, 1, 5, 0x80));
+    neg.push(enc_sopp(0x01, 0));
+
+    let neg_out = translate_as(&neg, Rdna2StageOverride::Compute);
+    let unres = neg_out
+        .bindings
+        .iter()
+        .find(|b| b.source.is_none())
+        .expect("genuine two-buffer diamond across distinct tables must stay unresolved");
+    assert_eq!(unres.unresolved_reason, Some("cfg_join_conflict"));
+    assert_naga_wgsl_valid(&neg_out.wgsl);
+}
+
+#[test]
+fn loop_strided_table_desc_join_and_lane_const_join_resolve() {
+    // Part A: Loop-strided 64-bit CBV VA (`TableDesc(ao=0) | TableDesc(ao=64) -> PatchedDescWord`)
+    // resolves cleanly through `s_load_dwordx4` while `w1` holds `TableDesc(off+4)`.
+    let mut words = Vec::new();
+    words.extend_from_slice(&enc_smem(0x01, 16, 2, 0x7D, 0x40, false, false)); // s[16:17]
+    words.push(enc_sopc(0x00, 6, 128));
+    words.push(enc_sopp(0x05, 2)); // s_cbranch_scc1 +2
+    words.push(enc_sop2(0x00, 16, 16, 128 + 64)); // s16 += 64 -> TableDesc(ao=64)
+    words.push(enc_sop2(0x04, 17, 17, 128)); // s17 += 0 + SCC
+    // Merge: s16 joins ao=0 and ao=64 -> PatchedDescWord(Table(4, 0x40))
+    words.extend_from_slice(&enc_smem(0x02, 20, 8, 0x7D, 0, false, false)); // CBV load from s[16:17]
+    // Part B: CFG join of bounded `LaneIndex` with a small `ConstImmediate(3)` preserves
+    // `LaneIndex` and resolves to `LaneIndexedResourceHeap` after `<< 5`.
+    words.push(enc_vop1(0x02, 24, 256)); // v_readfirstlane_b32 s24, v0 -> LaneIndex
+    words.push(enc_sop2(0x0E, 24, 24, 128 + 7)); // s24 &= 7 -> LaneIndex(max_count: 8)
+    words.push(enc_sopc(0x00, 6, 128));
+    words.push(enc_sopp(0x05, 1)); // s_cbranch_scc1 +1
+    words.push(enc_sop1(0x03, 24, 128 + 3)); // s24 = 3 (ConstImmediate(3))
+    // Merge: LaneIndex(max_count: 8) | ConstImmediate(3) -> LaneIndex(max_count: 8)
+    words.push(enc_sop2(0x1E, 24, 24, 128 + 5)); // s24 <<= 5 (32B stride)
+    words.extend_from_slice(&enc_smem(0x02, 28, 4, 24, 0, false, false)); // s_load_dwordx4 s[28:31], s[8:9], s24
+    words.push(enc_vop1(0x01, 1, 20)); // v1 = s20 (keeps CBV load live)
+    words.extend_from_slice(&enc_mubuf_full(0x1C, 0, false, false, 0, 1, 7, 0x80)); // store via s[28:31]
+    words.push(enc_sopp(0x01, 0));
+
+    let out = translate_as(&words, Rdna2StageOverride::Compute);
+    assert!(
+        out.bindings.iter().all(|b| b.source.is_some()),
+        "expected zero unresolved bindings for TableDesc stride join and LaneIndex|Const join: {:?}",
+        out.bindings
+    );
+    assert!(out.bindings.iter().any(|b| {
+        b.source
+            == Some(WgslBindingSource::Table {
+                user_sgpr: 4,
+                table_byte_offset: 0x40,
+            })
+    }));
+    assert!(out.bindings.iter().any(|b| {
+        matches!(
+            b.source,
+            Some(WgslBindingSource::LaneIndexedResourceHeap(h))
+                if h.max_count == 8 && h.shift == 5 && h.stride == 32
+        )
+    }));
+    assert_naga_wgsl_valid(&out.wgsl);
+}
+
+#[test]
+fn non_pow2_cbv_stride_and_exact_salu_transfers_resolve() {
+    // Part A: Non-power-of-two `CbvDword` stride via `s_mul_i32(_, 48)` and via
+    // `s_lshl1_add_u32(idx, idx)` (*3) followed by `s_lshl_b32(_, 4)` (*16 = 48).
+    let mut words = Vec::new();
+    // V# CBV at Table(s4, 0x00)
+    words.extend_from_slice(&enc_smem(0x02, 16, 2, 0x7D, 0x00, false, false));
+    // Load two CBV dwords from s[16:19] (SMEM sbase = 16 / 2 = 8): s20 (off 0) and s21 (off 4)
+    words.extend_from_slice(&enc_smem(0x08, 20, 8, 0x7D, 0, false, false));
+    words.extend_from_slice(&enc_smem(0x08, 21, 8, 0x7D, 4, false, false));
+    // Path 1: `s_mul_i32 s22, s20, 48` -> heap fetch via s[8:9] (sbase = 4)
+    words.push(enc_sop2(0x26, 22, 20, 128 + 48));
+    words.extend_from_slice(&enc_smem(0x02, 24, 4, 22, 0, false, false)); // s[24:27]
+    words.extend_from_slice(&enc_mubuf_full(0x0C, 0, false, false, 0, 1, 6, 0x80)); // buffer_load_dword via s[24:27]
+    // Path 2: exact SALU chain on non-negative bounded CBV dword s21:
+    // mask 0x7F -> s_max_u32(_, 0) -> s_min_u32(_, 0xFFFF_FFFF) -> s_sext_i32_i8 -> s_sext_i32_i16
+    // -> s_abs_i32 -> s_ashr_i32(_, 1) -> s_bfe_i32(_, off=0, width=7) -> s_xor_b32(_, 0)
+    // -> s_bitset0_b32(_, 0) -> s_lshl1_add_u32(x, x) (*3) -> s_lshl_b32(_, 4) (*48)
+    words.push(enc_sop2(0x0E, 21, 21, 0xFF));
+    words.push(0x7F);
+    words.push(enc_sop2(0x09, 21, 21, 128)); // s_max_u32 s21, s21, 0
+    words.push(enc_sop2(0x07, 21, 21, 193)); // s_min_u32 s21, s21, -1 (u32::MAX)
+    words.push(enc_sop1(0x19, 21, 21)); // s_sext_i32_i8 (proven <= 0x7F)
+    words.push(enc_sop1(0x1A, 21, 21)); // s_sext_i32_i16 (proven <= 0x7FFF)
+    words.push(enc_sop1(0x34, 21, 21)); // s_abs_i32 (proven non-negative)
+    words.push(enc_sop2(0x22, 21, 21, 128 + 1)); // s_ashr_i32 s21, s21, 1
+    words.push(enc_sop2(0x28, 21, 21, 0xFF)); // s_bfe_i32 s21, s21, (width=7 << 16 | off=0)
+    words.push(7 << 16);
+    words.push(enc_sop2(0x12, 21, 21, 128)); // s_xor_b32 s21, s21, 0
+    words.push(enc_sop1(0x1B, 21, 128)); // s_bitset0_b32 s21, 0
+    words.push(enc_sop2(0x2E, 21, 21, 21)); // s_lshl1_add_u32 s21, s21, s21 (*3)
+    words.push(enc_sop2(0x1E, 21, 21, 128 + 4)); // s_lshl_b32 s21, s21, 4 (*48)
+    words.extend_from_slice(&enc_smem(0x02, 28, 4, 21, 0, false, false)); // s[28:31]
+    words.extend_from_slice(&enc_mubuf_full(0x1C, 0, false, false, 0, 1, 7, 0x80)); // store via s[28:31]
+    // Part B: `s_bcnt1_i32_b32` + `s_ff1_i32_b32` + `s_andn2_b32(x, x)` + `s_movrelsd_2_b32` (0x49)
+    // + `s_lshr_b64(_, 32)` + `s_bfe_u64` + `s_bitset0_b64` preserving the untouched half.
+    words.push(enc_sop1(0x0F, 32, 128 + 0x0F)); // s_bcnt1_i32_b32 s32, 0x0F -> 4
+    words.push(enc_sop1(0x13, 33, 128 + 16)); // s_ff1_i32_b32 s33, 16 -> 4
+    words.push(enc_sop2(0x1E, 32, 32, 33)); // s_lshl_b32 s32, 4, 4 -> 64 (0x40)
+    words.push(enc_sop2(0x14, 33, 6, 6)); // s_andn2_b32 s33, s6, s6 -> 0
+    words.push(enc_sop2(0x00, 34, 4, 32)); // s34 = s4 + 0x40
+    words.push(enc_sop1(0x03, 35, 5)); // s35 = s5
+    // Copy s34 -> s36 via s_movrelsd_2_b32 with m0 = (src_off=2 << 16) | (dst_off=4)
+    words.push(enc_sop1(0x03, 124, 0xFF)); // s_mov_b32 m0, (2 << 16) | 4
+    words.push((2u32 << 16) | 4u32);
+    words.push(enc_sop1(0x49, 32, 32)); // s[32+4] = s[32+2] -> s36 = s34 (UserTable(4, 0x40))
+    words.push(enc_sop1(0x03, 37, 35)); // s37 = s5
+    // Pack into pair s[38:39] = (0, s36), clear bit 0 in lo via s_bitset0_b64 (leaves hi intact!),
+    // then extract hi via s_lshr_b64(_, 32).
+    words.push(enc_sop1(0x03, 38, 128)); // s38 = 0
+    words.push(enc_sop1(0x03, 39, 36)); // s39 = UserTable(4, 0x40)
+    words.push(enc_sop1(0x1C, 38, 128)); // s_bitset0_b64 s[38:39], 0 -> s39 untouched!
+    words.push(enc_sop2(0x21, 40, 38, 128 + 32)); // s_lshr_b64 s[40:41], s[38:39], 32 -> s40 = UserTable(4, 0x40)
+    words.push(enc_sop1(0x03, 41, 35)); // s41 = s5
+    words.extend_from_slice(&enc_smem(0x02, 44, 20, 0x7D, 0, false, false)); // s_load_dwordx4 s[44:47], s[40:41], 0
+    words.extend_from_slice(&enc_mubuf_full(0x1C, 0, false, false, 0, 1, 11, 0x80)); // store via s[44:47]
+    words.push(enc_sopp(0x01, 0));
+
+    let out = translate_as(&words, Rdna2StageOverride::Compute);
+    assert!(
+        out.bindings.iter().all(|b| b.source.is_some()),
+        "expected zero unresolved bindings for non-pow2 CBV stride and exact SALU ops: {:?}",
+        out.bindings
+    );
+    assert!(
+        out.bindings.iter().any(|b| {
+            matches!(
+                b.source,
+                Some(WgslBindingSource::CbvIndexedResourceHeap(h))
+                    if h.byte_offset == 0 && h.stride == 48 && h.shift == 0
+            )
+        }),
+        "expected CbvIndexedResourceHeap with stride=48 for s_mul_i32(_, 48): {:?}",
+        out.bindings
+    );
+    assert!(
+        out.bindings.iter().any(|b| {
+            matches!(
+                b.source,
+                Some(WgslBindingSource::CbvIndexedResourceHeap(h))
+                    if h.byte_offset == 4 && h.stride == 48 && h.shift == 0 && h.bit_offset == 1
+            )
+        }),
+        "expected CbvIndexedResourceHeap with stride=48, bit_offset=1 after exact SALU chain: {:?}",
+        out.bindings
+    );
+    assert!(
+        out.bindings.iter().any(|b| {
+            b.source
+                == Some(WgslBindingSource::Table {
+                    user_sgpr: 4,
+                    table_byte_offset: 0x40,
+                })
+        }),
+        "expected Table(4, 0x40) after bitcount/movrelsd_2/bitset0_b64/lshr_b64 chain: {:?}",
+        out.bindings
+    );
+    assert_naga_wgsl_valid(&out.wgsl);
+}
+
+#[test]
+fn exec_mask_bound_propagation_resolves_non_inplace_bounded_cbv_heap_and_guards_inplace() {
+    // Part A (positive): `s_cmp_lt_i32 s10, 4` -> `s_cselect_b64 s[14:15], -1, 0` ->
+    // `s_and_b64 exec, s[14:15], vcc` -> `s_cbranch_execz +exit` -> non-in-place
+    // `s_lshl_b32 s12, s10, 2` -> `s_buffer_load_dword` -> `<< 5` -> `s_load_dwordx4` -> store.
+    let build_shader = |in_place_shift: bool| {
+        let mut w = Vec::new();
+        // Load V# for CBV index array from Table(s4, 0x00) into s[16:19]
+        w.extend_from_slice(&enc_smem(0x02, 16, 2, 0x7D, 0x00, false, false));
+        // Produce a runtime dynamic index in s10 (unknown scalar from s6 + s7)
+        w.push(enc_sop2(0x00, 10, 6, 7)); // s_add_u32 s10, s6, s7
+        w.push(enc_sopc(0x04, 10, 128 + 4)); // s_cmp_lt_i32 s10, 4
+        w.push(enc_sop2(0x0B, 14, 193, 128)); // s_cselect_b64 s[14:15], -1, 0
+        w.push(enc_sop2(0x0F, 126, 14, 126)); // s_and_b64 exec, s[14:15], exec
+        w.push(enc_sopp(0x08, 8)); // s_cbranch_execz +8 dwords -> s_endpgm
+        let off_reg = if in_place_shift { 10 } else { 12 };
+        w.push(enc_sop2(0x1E, off_reg, 10, 128 + 2)); // s_lshl_b32 off_reg, s10, 2
+        w.extend_from_slice(&enc_smem(0x08, 20, 8, off_reg, 0, false, false)); // s_buffer_load_dword s20, s[16:19], off_reg
+        w.push(enc_sop2(0x1E, 20, 20, 128 + 5)); // s20 <<= 5
+        w.extend_from_slice(&enc_smem(0x02, 24, 4, 20, 0, false, false)); // s_load_dwordx4 s[24:27], s[8:9], s20
+        w.extend_from_slice(&enc_mubuf_full(0x1C, 0, false, false, 0, 1, 6, 0x80)); // store via s[24:27]
+        w.push(enc_sopp(0x01, 0));
+        w
+    };
+
+    let ok_out = translate_as(&build_shader(false), Rdna2StageOverride::Compute);
+    assert!(
+        ok_out.bindings.iter().all(|b| b.source.is_some()),
+        "expected EXEC-guarded non-in-place bounded CBV heap store to resolve with 0 unresolved: {:?}",
+        ok_out.bindings
+    );
+    let bounded_heap_count = ok_out
+        .bindings
+        .iter()
+        .filter(|b| {
+            matches!(
+                b.source,
+                Some(WgslBindingSource::CbvIndexedResourceHeap(h))
+                    if h.cbv
+                        == CbvRefSource::Table {
+                            user_sgpr: 4,
+                            table_byte_offset: 0,
+                        }
+                        && h.shift == 5
+                        && [0, 4, 8, 12].contains(&h.byte_offset)
+            )
+        })
+        .count();
+    assert_eq!(
+        bounded_heap_count, 4,
+        "expected all 4 bounded CBV heap slots (byte offsets 0,4,8,12) to be reflected: {:?}",
+        ok_out.bindings
+    );
+    assert_naga_wgsl_valid(&ok_out.wgsl);
+
+    // Part B (negative soundness guard): In-place `s_lshl_b32 s10, s10, 2` clobbers `s10` before
+    // `s_buffer_load_dword`, so we MUST NOT emit `CopySgpr(10)` reading `orig * 4` as the index.
+    let inplace_out = translate_as(&build_shader(true), Rdna2StageOverride::Compute);
+    let unres = inplace_out
+        .bindings
+        .iter()
+        .find(|b| b.source.is_none())
+        .expect("in-place overwritten index SGPR must stay conservatively unresolved");
+    assert_eq!(unres.unresolved_reason, Some("dynamic_offset_unbounded"));
+    assert_naga_wgsl_valid(&inplace_out.wgsl);
 }

@@ -98,8 +98,21 @@ const wgpuPassDispatchMod =
 resolveWgpuSiblingModule('PlayGta6WgpuFrameBreakdown', './wgpu_frame_breakdown.js');
 const wgpuDiagnosticsSummaryMod =
   resolveWgpuSiblingModule('PlayGta6WgpuDiagnosticsSummary', './wgpu_diagnostics_summary.js') || {};
+const wgpuBindGroupBudgetMod =
+  resolveWgpuSiblingModule('PlayGta6WgpuBindGroupBudget', './wgpu_bind_group_budget.js') || {};
+const textureClearTrackerMod =
+  resolveWgpuSiblingModule('PlayGta6TextureClearTracker', './texture_clear_tracker.js') || {};
 const WgpuDiagnosticsTracker = wgpuDiagnosticsSummaryMod.WgpuDiagnosticsTracker || null;
 const extractFullRenderStateStats = wgpuDiagnosticsSummaryMod.extractFullRenderStateStats || null;
+const {
+  WgpuBindGroupBudget, resolveLiveBindGroupBudget, attachBindGroupBudgetToProcessor,
+  ensureBindGroupLiveForBind, registerBindGroupMemoryPressurePools,
+  applyPerfProfileBindGroupBudget, dispatchBindGroupExtensionPacket, destroyBindGroupAndClearTrackers,
+} = wgpuBindGroupBudgetMod;
+const {
+  TextureClearTracker, noteTextureWriteForProcessor,
+  noteTextureWritePacketForProcessor, flushPendingTextureClearsForProcessor,
+} = textureClearTrackerMod;
 
 const {
   WgpuStagingPool,
@@ -181,6 +194,10 @@ const {
   REPLAY_LOG_MAX_ENTRIES,
   REPLAY_LOG_MAX_BYTES,
   REPLAY_LOG_MAX_BIND_GROUPS,
+  LOW_RAM_REPLAY_LOG_MAX_ENTRIES,
+  LOW_RAM_REPLAY_LOG_MAX_BYTES,
+  LOW_RAM_REPLAY_LOG_MAX_BIND_GROUPS,
+  resolveReplayLogLimitsForProfile,
   MAX_DEVICE_RECOVERY_ATTEMPTS,
   DEFAULT_DEVICE_RECOVERY_MIN_INTERVAL_MS,
   normalizeValidationErrorType,
@@ -1375,6 +1392,7 @@ class WgpuCommandProcessor {
     const profiles = wgpuStagingPoolMod.MEMORY_PROFILES || {};
     const memoryProfile = Object.prototype.hasOwnProperty.call(profiles, profileName)
       ? profileName : 'default';
+    this._memoryProfile = memoryProfile;
     if (options.memoryProfile !== undefined && this.resourceTable && typeof this.resourceTable.setMemoryProfile === 'function') {
       this.resourceTable.setMemoryProfile(memoryProfile);
     }
@@ -1750,19 +1768,7 @@ class WgpuCommandProcessor {
     this._replayAsyncDeltaKeys = new Set();
     this._replayAsyncDestroyedIds = new Set();
     this._replayAsyncShadowIds = new Set();
-    this._replayLog = new Map(); // '<kind>:<id>' -> { kind, id, opcode, phase, payload: Uint8Array }
-    this._replayLogBytes = 0;
-    this._replayLogMaxEntries = resolvePositiveIntOption(
-      options.replayLogMaxEntries,
-      REPLAY_LOG_MAX_ENTRIES
-    );
-    this._replayLogMaxBytes = resolvePositiveIntOption(options.replayLogMaxBytes, REPLAY_LOG_MAX_BYTES);
-    this._replayLogMaxBindGroups = resolvePositiveIntOption(
-      options.replayMaxBindGroups,
-      REPLAY_LOG_MAX_BIND_GROUPS
-    );
-    this._replayBindGroupKeys = new Map(); // bindGroupId -> 'bindGroup:<id>' in LRU order (oldest first)
-    this._replayLogOverflowCount = 0;
+    this._deviceRecovery.initReplayLogState(this, options, memoryProfile);
     this._replayBindGroupEvictions = 0;
     this._replayEvictionWarnNext = 1;
     this._replayOverflowWarnNext = 1;
@@ -1944,9 +1950,18 @@ class WgpuCommandProcessor {
     // Pending staging upload encoder & frame lifecycle tracking
     this._pendingEncoder = null;
     this._hasPendingUploadCommands = false;
+    this._hasPendingBatchedCopyOrClear = false;
     this._frameBegunForIndex = -1;
     this._lastPassTimings = null;
     this._pendingTimerReadbacks = new Set();
+
+    this._bindGroupBudget = typeof attachBindGroupBudgetToProcessor === 'function' ? attachBindGroupBudgetToProcessor(this, options, memoryProfile) : null;
+    this.bindGroupBudget = this._bindGroupBudget;
+    this._skipCleanTextureClears = options.skipCleanTextureClears !== false;
+    this._textureClearTracker = (options.textureClearTracker && typeof options.textureClearTracker === 'object')
+      ? options.textureClearTracker
+      : (typeof TextureClearTracker === 'function' ? new TextureClearTracker({ skipCleanClears: this._skipCleanTextureClears, fullSubresourceElisionOnly: options.fullSubresourceClearElisionOnly !== false }) : null);
+    this.textureClearTracker = this._textureClearTracker;
 
     // W342: Mid-frame deferred GPU destroy queue (drained after queue.submit / onSubmittedWorkDone)
     // and 1D -> 2D LUT texture promotion (enabled by default; opt-out via options.promote1DTo2D === false).
@@ -1980,10 +1995,16 @@ class WgpuCommandProcessor {
       copyClears: 0,
       writeTextureClears: 0,
       copies: 0,
+      skippedClean: 0,
+      bytesSkipped: 0,
+      deferredClears: 0,
+      batchedClears: 0,
+      elidedByWrite: 0,
     };
     this._copyTextureStats = {
       copied: 0,
       transcoded: 0,
+      batched: 0,
       noop: 0,
       missing: 0,
       invalid: 0,
@@ -2835,6 +2856,9 @@ class WgpuCommandProcessor {
       this._maxConcurrentShaderCompiles = profile.shaderCompileConcurrency;
     }
 
+    this._deviceRecovery.applyReplayLogPerfProfile(this);
+    if (typeof applyPerfProfileBindGroupBudget === 'function') applyPerfProfileBindGroupBudget(this);
+
     if (
       this._displayBounds === null &&
       profile.displayNativeBounds &&
@@ -3608,7 +3632,13 @@ class WgpuCommandProcessor {
   }
 
   _endSubsystemsForFrame(workDoneFence = null, frameHints = null) {
-    return this._passDispatch.endSubsystemsForFrame(this, workDoneFence, frameHints);
+    const completedFrame =
+      this._frameBegunForIndex >= 0
+        ? this._frameBegunForIndex
+        : Math.max(0, this.frameCount - 1);
+    const res = this._passDispatch.endSubsystemsForFrame(this, workDoneFence, frameHints);
+    this._enforceBindGroupBudgetEndOfFrame(completedFrame);
+    return res;
   }
 
   _getWorkDoneFence() {
@@ -3849,7 +3879,19 @@ class WgpuCommandProcessor {
     return this._deviceRecovery.clearShadowBuffers(this);
   }
 
+  _onBindGroupCreated(id, layoutId = 0) { if (this._recreatingEvictedBindGroupId !== id && this._bindGroupBudget) this._bindGroupBudget.recordCreate(id, layoutId, this.frameCount); }
+  _onBindGroupDestroyed(id) { if (this._bindGroupBudget) this._bindGroupBudget.recordDestroy(id); }
+  _ensureBindGroupLiveForBind(bindGroupId) { return typeof ensureBindGroupLiveForBind === 'function' ? ensureBindGroupLiveForBind(this, bindGroupId) : false; }
+  _enforceBindGroupBudgetEndOfFrame(completedFrame) { const b = this._bindGroupBudget; return b && !b.destroyed && b.live > b.budget ? b.evictOverBudget(completedFrame, this._bindGroupBudgetEvictOpts) : null; }
+  getBindGroupBudgetStats(topLimit) { return this._bindGroupBudget ? this._bindGroupBudget.getStats(topLimit) : null; }
+  getTextureClearStats() { return this._textureClearTracker ? this._textureClearTracker.getStats() : null; }
+  trimReplayBindGroupsToBytes(targetBytes = 0) { return this._deviceRecovery.trimReplayBindGroupsToBytes(this, targetBytes); }
+  _noteTextureWrite(textureId, mipLevel, originX, originY, originZ, width, height, depthOrArrayLayers) { if (typeof noteTextureWriteForProcessor === 'function') noteTextureWriteForProcessor(this, textureId, mipLevel, originX, originY, originZ, width, height, depthOrArrayLayers); }
+  _flushPendingTextureClearsForIds(idA, idB = undefined, submitImmediately = false) { return typeof flushPendingTextureClearsForProcessor === 'function' ? flushPendingTextureClearsForProcessor(this, idA, idB, submitImmediately) : 0; }
+
   _touchReplayBindGroup(id) {
+    this._ensureBindGroupLiveForBind(id);
+    if (this._bindGroupBudget) this._bindGroupBudget.touch(id, this.frameCount);
     return this._deviceRecovery.touchReplayBindGroup(this, id);
   }
 
@@ -3946,7 +3988,10 @@ class WgpuCommandProcessor {
   /**
    * Register lossless CPU-trimmable pools with `this.memoryPressure`:
    * 1. `replay-shadows` (priority 100): redundant CPU shadow copies already uploaded to VRAM.
-   * 2. `staging-pool-idle` (priority 50): idle/recycled staging slabs already completed on GPU.
+   * 2. `remapped-bind-groups` (priority 85): derived auto-layout remapped GPUBindGroup cache.
+   * 3. `presentx-bind-groups` (priority 80): derived PresentX plane GPUBindGroup cache.
+   * 4. `replay-bind-groups` (priority 75): retained device-loss replay bind-group payloads.
+   * 5. `staging-pool-idle` (priority 50): idle/recycled staging slabs already completed on GPU.
    */
   _registerMemoryPressurePools() {
     const mp = this.memoryPressure;
@@ -3965,6 +4010,9 @@ class WgpuCommandProcessor {
         return 0;
       },
     });
+    if (typeof registerBindGroupMemoryPressurePools === 'function') {
+      registerBindGroupMemoryPressurePools(this, mp);
+    }
     mp.registerPool({
       name: 'staging-pool-idle',
       priority: 50,
@@ -4958,7 +5006,9 @@ class WgpuCommandProcessor {
   }
 
   _dispatchExtensionPacket(opcode, view, payloadOffset, payloadBytes) {
-    return this._passDispatch.dispatchExtensionPacket(this, opcode, view, payloadOffset, payloadBytes);
+    return typeof dispatchBindGroupExtensionPacket === 'function'
+      ? dispatchBindGroupExtensionPacket(this, opcode, view, payloadOffset, payloadBytes, OPCODES)
+      : this._passDispatch.dispatchExtensionPacket(this, opcode, view, payloadOffset, payloadBytes);
   }
 
   _handleDestroyResource(id) {
@@ -5070,6 +5120,8 @@ class WgpuCommandProcessor {
   }
 
   _flushPresent(opts) {
+    if (typeof flushPendingTextureClearsForProcessor === 'function') flushPendingTextureClearsForProcessor(this);
+    this._hasPendingBatchedCopyOrClear = false;
     const dt = this._diagnosticsTracker;
     const t0 = dt && typeof dt.recordPresentFlush === 'function' ? this._getNowMs() : 0;
     const res = this._passDispatch.flushPresent(this, opts);
@@ -5096,6 +5148,8 @@ class WgpuCommandProcessor {
   }
 
   _coalesceIntermediatePresent() {
+    if (typeof flushPendingTextureClearsForProcessor === 'function') flushPendingTextureClearsForProcessor(this);
+    this._hasPendingBatchedCopyOrClear = false;
     return this._passDispatch.coalesceIntermediatePresent(this);
   }
 
@@ -5123,7 +5177,15 @@ class WgpuCommandProcessor {
   }
 
   executeCommandBuffer(input, options = null) {
-    return this._passDispatch.executeCommandBuffer(this, input, options);
+    const res = this._passDispatch.executeCommandBuffer(this, input, options);
+    if (!this._destroyed && this._passCommands.length === 0) {
+      if (this._textureClearTracker && this._textureClearTracker.pendingCount > 0 && typeof flushPendingTextureClearsForProcessor === 'function') {
+        flushPendingTextureClearsForProcessor(this, undefined, undefined, true);
+      } else if (this._pendingEncoder && this._hasPendingBatchedCopyOrClear) {
+        this._flushPendingUploads(false);
+      }
+    }
+    return res;
   }
 
   executeCommandBatches(batches, options = null) {
@@ -5138,6 +5200,9 @@ class WgpuCommandProcessor {
       dt.beforePacket(opcode, view, payloadOffset, payloadBytes)
     ) {
       return 0;
+    }
+    if (opcode === OPCODES.WRITE_TEXTURE && payloadBytes >= 48 && this._textureClearTracker && typeof noteTextureWritePacketForProcessor === 'function') {
+      noteTextureWritePacketForProcessor(this, view, payloadOffset);
     }
     const wantTime =
       dt && typeof dt.needsPacketTiming === 'function' && dt.needsPacketTiming(opcode);
@@ -5521,6 +5586,8 @@ class WgpuCommandProcessor {
           ? this.replayShadows.getStats()
           : null,
       memoryPressure: this.getMemoryPressureStats(),
+      bindGroupBudget: this.getBindGroupBudgetStats(),
+      textureClearTracker: this.getTextureClearStats(),
       clearTextureStats: { ...this._clearTextureStats },
       copyTextureStats: { ...this._copyTextureStats },
       perfProfile: this._perfProfileName,
@@ -5566,6 +5633,7 @@ class WgpuCommandProcessor {
     }
     this._pendingEncoder = null;
     this._hasPendingUploadCommands = false;
+    this._hasPendingBatchedCopyOrClear = false;
     this._clearPassCommands();
     this._clearPresentPassBindings();
     this._frameBegunForIndex = -1;
@@ -5578,12 +5646,16 @@ class WgpuCommandProcessor {
     this._replayAsyncDestroyedIds.clear();
     this._replayAsyncShadowIds.clear();
     this._clearShadowBuffers();
+    if (typeof destroyBindGroupAndClearTrackers === 'function') destroyBindGroupAndClearTrackers(this);
     if (this.memoryPressure) {
       try {
         if (this._ownsMemoryPressure && typeof this.memoryPressure.destroy === 'function') {
           this.memoryPressure.destroy();
         } else if (typeof this.memoryPressure.unregisterPool === 'function') {
           this.memoryPressure.unregisterPool('replay-shadows');
+          this.memoryPressure.unregisterPool('remapped-bind-groups');
+          this.memoryPressure.unregisterPool('presentx-bind-groups');
+          this.memoryPressure.unregisterPool('replay-bind-groups');
           this.memoryPressure.unregisterPool('staging-pool-idle');
         } else if (typeof this.memoryPressure.clear === 'function') {
           this.memoryPressure.clear();
@@ -9783,6 +9855,10 @@ const exportedApi = {
   REPLAY_LOG_MAX_ENTRIES,
   REPLAY_LOG_MAX_BYTES,
   REPLAY_LOG_MAX_BIND_GROUPS,
+  LOW_RAM_REPLAY_LOG_MAX_ENTRIES,
+  LOW_RAM_REPLAY_LOG_MAX_BYTES,
+  LOW_RAM_REPLAY_LOG_MAX_BIND_GROUPS,
+  resolveReplayLogLimitsForProfile,
   SWAPCHAIN_PROBE_DEFAULT_TIMEOUT_MS,
   DEFAULT_GPU_STALL_WARN_MS,
   resolveShaderPackStreamThresholdBytes,
@@ -9804,6 +9880,10 @@ const exportedApi = {
   WgpuDeviceRecovery,
   WgpuResourceOps,
   WgpuPassDispatch,
+  WgpuBindGroupBudget,
+  TextureClearTracker,
+  resolveLiveBindGroupBudget,
+  resolveReplayLogLimitsForProfile,
   estimateTextureBytes,
   planClearTextureCopies,
   decodeReadbackPayload,

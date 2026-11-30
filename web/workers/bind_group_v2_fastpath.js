@@ -557,6 +557,7 @@
         Number.isInteger(maxEntries) && maxEntries > 0 ? maxEntries : DEFAULT_V2_BG_DEDUP_LIMIT;
       this._entries = new Map(); // dedupKey -> { bindGroup, device, deviceGen, layout, resources, resourceIds }
       this._byResourceId = new Map(); // resourceId -> Set<dedupKey>
+      this._keyByBindGroup = new WeakMap(); // GPUBindGroup -> dedupKey (O(1) budget eviction)
       this.hits = 0;
       this.misses = 0;
       this.evictions = 0;
@@ -641,6 +642,7 @@
         resourceIds: trackedIds,
       };
       this._entries.set(key, rec);
+      this._keyByBindGroup.set(bindGroup, key);
       if (trackedIds) {
         for (let i = 0; i < trackedIds.length; i += 1) {
           const rid = trackedIds[i];
@@ -679,14 +681,29 @@
       return removed;
     }
 
+    deleteByBindGroup(bindGroup) {
+      if (!bindGroup || typeof bindGroup !== 'object') return false;
+      const key = this._keyByBindGroup.get(bindGroup);
+      if (key === undefined) return false;
+      this._keyByBindGroup.delete(bindGroup);
+      const rec = this._entries.get(key);
+      if (!rec || rec.bindGroup !== bindGroup) return false;
+      this._deleteEntry(key, rec);
+      return true;
+    }
+
     clear() {
       this._entries.clear();
       this._byResourceId.clear();
+      this._keyByBindGroup = new WeakMap();
     }
 
     _deleteEntry(key, rec) {
       this._entries.delete(key);
       if (rec) {
+        if (rec.bindGroup && typeof rec.bindGroup === 'object') {
+          this._keyByBindGroup.delete(rec.bindGroup);
+        }
         this._unlinkResourceIds(key, rec, -1);
       }
     }

@@ -25,7 +25,9 @@
 #include "gpu/native_exec/error_scope_model.h"
 #include "gpu/native_exec/fragment_outputs_model.h"
 #include "gpu/native_exec/gpu_stall_model.h"
+#include "gpu/gpu_time.h"
 #include "gpu/native_exec/inflight_model.h"
+#include "gpu/native_exec/time_split_model.h"
 #include "gpu/native_exec/layout_model.h"
 #include "gpu/native_exec/m1_model.h"
 #include "gpu/native_exec/memory_model.h"
@@ -2016,6 +2018,140 @@ void test_inflight_record() {
     CHECK(small.empty() && small.dropped_total() == 0);
 }
 
+// The in-flight record's compute shader list: inline WGSL modules (the runtime's helpers, no pack hash) are
+// told apart by their text hash instead of lumped under "cs": 0; pack shaders print as before.
+void test_inflight_sub_pipes() {
+    using namespace playgta6::gpu::native_exec;
+    SubPipeTally t;
+    const SubPipeKey pack{0x71a0ed0b8583b7faull, 0}, clamp{0, 0x1111ull}, copy{0, 0x2222ull}, unknown{};
+    t.note(pack, 3600, false);
+    t.note(clamp, 1, false);
+    t.note(clamp, 2, false);
+    t.note(copy, 14400, false);
+    t.note(unknown, 0, true);
+    const std::string j = t.json();
+    // Indirect first, then by dispatch count; equal counts by hash, then text hash.
+    CHECK(j == "[{\"cs\": \"0x0000000000000000\", \"dispatches\": 1, \"indirect\": 1, \"direct_groups\": 0, \"max_groups\": 0}, "
+               "{\"cs\": \"0x0000000000000000\", \"inline\": \"0x0000000000001111\", \"dispatches\": 2, \"indirect\": 0, \"direct_groups\": 3, \"max_groups\": 2}, "
+               "{\"cs\": \"0x0000000000000000\", \"inline\": \"0x0000000000002222\", \"dispatches\": 1, \"indirect\": 0, \"direct_groups\": 14400, \"max_groups\": 14400}, "
+               "{\"cs\": \"0x71a0ed0b8583b7fa\", \"dispatches\": 1, \"indirect\": 0, \"direct_groups\": 3600, \"max_groups\": 3600}]");
+    t.clear();
+    CHECK(t.json() == "[]");
+    // Past kMaxListed shaders the rest is summarised.
+    for (uint64_t i = 1; i <= SubPipeTally::kMaxListed + 2; ++i) t.note(SubPipeKey{i, 0}, 1, false);
+    CHECK(t.json().find("{\"more\": 2, \"more_dispatches\": 2}]") != std::string::npos);
+}
+
+// Per-submit GPU-busy time: a submit queued behind a running one is charged only from the previous
+// completion, so a long submit does not make the ones behind it look long too.
+// --gpu-time-per-dispatch: when a pass is split, and that the pass-level timestamps then land on single shaders.
+void test_time_split() {
+    TimeSplitPass none;  // no open pass: the next op opens a fresh timed pass itself
+    CHECK(!time_split_wanted(true, true, none, true, 0xa));
+    TimeSplitPass fresh{true, true, 0xa, 0, false};  // compute pass of 0xa, no dispatch yet
+    CHECK(!time_split_wanted(true, true, fresh, true, 0xa));
+    CHECK(time_split_wanted(true, true, fresh, true, 0xb));  // a differently keyed first dispatch
+    TimeSplitPass ran = fresh;
+    ran.ops = 1;
+    CHECK(time_split_wanted(true, true, ran, true, 0xa));  // compute: a pass per dispatch, same shader too
+    CHECK(!time_split_wanted(false, true, ran, true, 0xb));  // off by default
+    CHECK(!time_split_wanted(true, false, ran, true, 0xb));  // no free query: never split for nothing
+    TimeSplitPass untimed = fresh;
+    untimed.timed = false;  // resumed without timestamps
+    CHECK(time_split_wanted(true, true, untimed, true, 0xa));
+    // Render: a pass per run of draws of one pipeline.
+    TimeSplitPass rp{true, true, 0xa, 5, false};
+    CHECK(!time_split_wanted(true, true, rp, false, 0xa));
+    CHECK(time_split_wanted(true, true, rp, false, 0xb));
+    rp.discards = true;  // a discarded attachment would be reloaded as undefined: never split
+    CHECK(!time_split_wanted(true, true, rp, false, 0xb));
+
+    // Attribution: a frame of dispatches whose GPU time is known. Without the split one pass is keyed to its first
+    // shader and carries all the time; with it each dispatch is a pass of its own and the 193 ms one is named.
+    struct Op { uint64_t key; uint64_t ns; };
+    const Op ops[] = {{0xa, 1000000}, {0xb, 193000000}, {0xa, 2000000}, {0xc, 500000}};
+    for (const bool split : {false, true}) {
+        playgta6::gpu::d3d12_guest::GpuTimeTable table;
+        playgta6::gpu::d3d12_guest::GpuTimeRing ring(2, 16);
+        const int slot = ring.begin_frame();
+        std::vector<uint64_t> pass_ns;  // measured time of each pass, in begin order
+        TimeSplitPass p;
+        for (const Op& op : ops) {
+            if (!p.open || time_split_wanted(split, ring.has_room(), p, true, op.key)) {
+                uint32_t b = 0, e = 0;
+                CHECK(ring.add_pass(p.open ? op.key : ops[0].key, playgta6::gpu::d3d12_guest::GpuPassKind::Compute, &b, &e));
+                p = TimeSplitPass{true, true, p.open ? op.key : ops[0].key, 0, false};
+                pass_ns.push_back(0);
+            }
+            pass_ns.back() += op.ns;
+            ++p.ops;
+        }
+        CHECK(ring.end_frame(slot) == pass_ns.size());
+        std::vector<uint64_t> ticks;
+        uint64_t t = 100;
+        for (uint64_t ns : pass_ns) {
+            ticks.push_back(t);
+            ticks.push_back(t + ns);
+            t += ns + 10;
+        }
+        ring.complete(slot, ticks.data(), ticks.size(), 1.0, table);
+        const auto by_max = table.top_by_max(4);
+        if (!split) {
+            CHECK(pass_ns.size() == 1);  // one pass, keyed to 0xa: 0xb's 193 ms is charged to it
+            CHECK(by_max.size() == 1 && by_max[0].hash == 0xa && by_max[0].stats.max_ns == 196500000);
+        } else {
+            CHECK(pass_ns.size() == 4);
+            CHECK(by_max.size() == 3 && by_max[0].hash == 0xb && by_max[0].stats.max_ns == 193000000);
+            CHECK(by_max[1].hash == 0xa && by_max[1].stats.passes == 2 && by_max[1].stats.total_ns == 3000000);
+            CHECK(by_max[1].stats.max_ns == 2000000 && by_max[2].hash == 0xc);
+            CHECK(table.top(1)[0].hash == 0xb);
+        }
+    }
+}
+
+void test_submit_gpu_times() {
+    using namespace playgta6::gpu::native_exec;
+    constexpr uint64_t ms = 1000000ull;
+    SubmitGpuTimes t;
+    CHECK(t.note(0, 3 * ms) == 3 * ms);              // < 4 ms
+    CHECK(t.note(1 * ms, 2203 * ms) == 2200 * ms);   // queued behind the first: busy from 3 ms, >= 2000 ms
+    CHECK(t.note(10 * ms, 2263 * ms) == 60 * ms);    // submitted while the second ran
+    CHECK(t.note(5000 * ms, 5000 * ms) == 0);        // idle GPU, done at once: < 1 ms
+    CHECK(t.total() == 4 && t.max_ns() == 2200 * ms);
+    CHECK(t.count(0) == 1 && t.count(1) == 1 && t.count(4) == 1 && t.count(SubmitGpuTimes::kBuckets - 1) == 1);
+    CHECK(t.json() == "{\"submits\": 4, \"busy_ms\": 2263, \"max_ms\": 2200, \"buckets\": {\"<1ms\": 1, \"<4ms\": 1, "
+                      "\"<16ms\": 0, \"<50ms\": 0, \"<100ms\": 1, \"<250ms\": 0, \"<500ms\": 0, \"<1000ms\": 0, "
+                      "\"<2000ms\": 0, \">=2000ms\": 1}}");
+    // A new device: completions restart from its own submits.
+    t.reset_timeline();
+    CHECK(t.note(100 * ms, 120 * ms) == 20 * ms);
+}
+
+// A runtime helper's text in one line: declarations, the @compute line, the entry point and its first statement.
+void test_inline_wgsl_signature() {
+    using namespace playgta6::gpu::native_exec;
+    const std::string copy =
+        "@group(0) @binding(0) var src: texture_2d<f32>;\n"
+        "@group(0) @binding(1) var dst: texture_storage_2d<rgba8unorm, write>;\n"
+        "@compute @workgroup_size(8, 8, 1)\n"
+        "fn cs_main(@builtin(global_invocation_id) id: vec3<u32>) {\n"
+        "  if (any(id.xy >= textureDimensions(dst))) { return; }\n"
+        "  textureStore(dst, id.xy, textureLoad(src, id.xy, 0));\n"
+        "}\n";
+    CHECK(inline_wgsl_signature(copy) ==
+          "@group(0) @binding(0) var src: texture_2d<f32>; | @group(0) @binding(1) var dst: "
+          "texture_storage_2d<rgba8unorm, write>; | @compute @workgroup_size(8, 8, 1) | fn cs_main(@builtin("
+          "global_invocation_id) id: vec3<u32>) { | if (any(id.xy >= textureDimensions(dst))) { return; }");
+    // The entry point on the @compute line; other functions are skipped.
+    const std::string one = "const N: u32 = 4u;\nfn helper() -> u32 { return 1u; }\n"
+                            "@compute @workgroup_size(64) fn main(@builtin(global_invocation_id) g: vec3<u32>) {\n"
+                            "    let i = g.x;\n    x[i] = 0u;\n}\n";
+    CHECK(inline_wgsl_signature(one) ==
+          "const N: u32 = 4u; | @compute @workgroup_size(64) fn main(@builtin(global_invocation_id) g: vec3<u32>) { | let i = g.x;");
+    CHECK(inline_wgsl_signature(copy, 20).size() == 20);
+    CHECK(inline_wgsl_signature("").empty());
+}
+
 void test_gpu_stall_watch() {
     constexpr uint64_t ms = 1000000ull;
     GpuStallWatch w(8000 * ms);
@@ -2765,6 +2901,10 @@ int main() {
     test_clear_model();
     test_gpu_stall_watch();
     test_inflight_record();
+    test_inflight_sub_pipes();
+    test_submit_gpu_times();
+    test_time_split();
+    test_inline_wgsl_signature();
     test_dispatch_watch();
     test_adapter_model();
     test_usage_scope_model();
