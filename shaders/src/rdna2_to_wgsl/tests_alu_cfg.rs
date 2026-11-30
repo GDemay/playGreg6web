@@ -980,7 +980,7 @@ fn unproven_barriers_are_skipped_with_warning_by_default_and_rejected_in_strict_
         enc_sopp(0x05, branch_simm(16, 4)),
         enc_sopp(0x01, 0),
     ];
-    for words in [&divergent[..], &looped[..]] {
+    for words in [&divergent[..]] {
         let bytes = words_to_bytes(words);
         let out = translate_rdna2_to_wgsl(&bytes, &default_opts).unwrap();
         assert_eq!(out.barriers_dropped, 1, "WGSL:\n{}", out.wgsl);
@@ -1000,6 +1000,25 @@ fn unproven_barriers_are_skipped_with_warning_by_default_and_rejected_in_strict_
             "{error}"
         );
     }
+    let default_output = translate_rdna2_to_wgsl(&words_to_bytes(&looped), &default_opts).unwrap();
+    let strict_output = translate_rdna2_to_wgsl(&words_to_bytes(&looped), &strict_opts).unwrap();
+    for out in [default_output, strict_output] {
+        assert_eq!(out.barriers_dropped, 0);
+        assert!(out.wgsl.contains("workgroupBarrier()"), "WGSL:\n{}", out.wgsl);
+        assert_naga_wgsl_valid(&out.wgsl);
+    }
+}
+
+#[test]
+fn uniform_loop_proof_does_not_mask_divergent_early_return() {
+    let opts = Rdna2TranslateOptions { stage: Rdna2StageOverride::Compute, strict_barrier_uniformity: true, ..Default::default() };
+    let words = [
+        enc_vopc(0xC1, 129, 0), enc_sopp(0x06, branch_simm(4, 12)), enc_sopp(0x01, 0),
+        enc_sop1(0x03, 20, 128), enc_sopp(0x0A, 0), enc_sop2(0x00, 20, 20, 129),
+        enc_sopc(0x0A, 20, 132), enc_sopp(0x05, branch_simm(28, 16)), enc_sopp(0x01, 0),
+    ];
+    let error = translate_rdna2_to_wgsl(&words_to_bytes(&words), &opts).unwrap_err();
+    assert!(error.to_string().contains("not proven workgroup-uniform"), "{error}");
 }
 
 #[test]

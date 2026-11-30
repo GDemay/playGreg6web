@@ -154,6 +154,7 @@ pub(super) struct UniformityOracle<'a> {
     pub(super) is_entry: bool,
     pub(super) memo: HashMap<Handle<Expression>, bool>,
     pub(super) allow_readonly_storage: bool,
+    pub(super) uniform_locals: BTreeSet<Handle<naga::LocalVariable>>,
 }
 
 impl UniformityOracle<'_> {
@@ -219,6 +220,7 @@ impl UniformityOracle<'_> {
 
     fn is_uniform_pointer(&mut self, pointer: Handle<Expression>) -> bool {
         match self.function.expressions[pointer] {
+            Expression::LocalVariable(local) => self.uniform_locals.contains(&local),
             Expression::GlobalVariable(global) => {
                 match self.module.global_variables[global].space {
                     AddressSpace::Uniform | AddressSpace::Immediate => true,
@@ -341,6 +343,7 @@ pub(super) fn scan_function(module: &Module, function: &Function, is_entry: bool
             is_entry,
             memo: HashMap::new(),
             allow_readonly_storage: true,
+            uniform_locals: BTreeSet::new(),
         },
         scan: FunctionScan {
             sites: Vec::new(),
@@ -351,10 +354,148 @@ pub(super) fn scan_function(module: &Module, function: &Function, is_entry: bool
     walker.scan
 }
 
+fn uniform_loop(
+    module: &Module,
+    function: &Function,
+    is_entry: bool,
+    body: &Block,
+    continuing: &Block,
+    break_if: Option<Handle<Expression>>,
+) -> Option<BTreeSet<Handle<naga::LocalVariable>>> {
+    if !continuing.is_empty() || break_if.is_some() {
+        return None;
+    }
+    let mut locals = BTreeSet::new();
+    for stmt in body.iter() {
+        if let Statement::Store { pointer, .. } = *stmt {
+            let Expression::LocalVariable(local) = function.expressions[pointer] else {
+                return None;
+            };
+            locals.insert(local);
+        }
+    }
+    if locals
+        .iter()
+        .any(|&local| function.local_variables[local].init.is_some())
+    {
+        return None;
+    }
+    let mut oracle = UniformityOracle {
+        module,
+        function,
+        is_entry,
+        memo: HashMap::new(),
+        allow_readonly_storage: false,
+        uniform_locals: locals.clone(),
+    };
+    fn exit_only(block: &Block) -> bool {
+        block.iter().all(|s| {
+            matches!(
+                s,
+                Statement::Emit(_) | Statement::Break | Statement::Continue
+            )
+        })
+    }
+    for stmt in body.iter() {
+        match *stmt {
+            Statement::Emit(_)
+            | Statement::Break
+            | Statement::Continue
+            | Statement::ControlBarrier(_) => {}
+            Statement::Store { value, .. } if oracle.is_uniform(value) => {}
+            Statement::If {
+                condition,
+                ref accept,
+                ref reject,
+            } if oracle.is_uniform(condition) && exit_only(accept) && exit_only(reject) => {}
+            _ => return None,
+        }
+    }
+    fn root_local(
+        function: &Function,
+        expr: Handle<Expression>,
+    ) -> Option<Handle<naga::LocalVariable>> {
+        match function.expressions[expr] {
+            Expression::LocalVariable(local) => Some(local),
+            Expression::Access { base, .. } | Expression::AccessIndex { base, .. } => {
+                root_local(function, base)
+            }
+            _ => None,
+        }
+    }
+    fn check_other_writes(
+        block: &Block,
+        target: &Block,
+        nested: bool,
+        locals: &BTreeSet<Handle<naga::LocalVariable>>,
+        oracle: &mut UniformityOracle<'_>,
+    ) -> bool {
+        for stmt in block.iter() {
+            match *stmt {
+                Statement::Store { pointer, value }
+                    if root_local(oracle.function, pointer)
+                        .is_some_and(|l| locals.contains(&l)) =>
+                {
+                    if nested
+                        || !matches!(
+                            oracle.function.expressions[pointer],
+                            Expression::LocalVariable(_)
+                        )
+                        || !oracle.is_uniform(value)
+                    {
+                        return false;
+                    }
+                }
+                Statement::Call { ref arguments, .. }
+                    if arguments.iter().any(|&arg| {
+                        root_local(oracle.function, arg).is_some_and(|l| locals.contains(&l))
+                    }) =>
+                {
+                    return false;
+                }
+                Statement::Block(ref inner)
+                    if !check_other_writes(inner, target, true, locals, oracle) =>
+                {
+                    return false;
+                }
+                Statement::If {
+                    ref accept,
+                    ref reject,
+                    ..
+                } if !check_other_writes(accept, target, true, locals, oracle)
+                    || !check_other_writes(reject, target, true, locals, oracle) =>
+                {
+                    return false;
+                }
+                Statement::Switch { ref cases, .. }
+                    if cases.iter().any(|c| {
+                        !check_other_writes(&c.body, target, true, locals, oracle)
+                    }) =>
+                {
+                    return false;
+                }
+                Statement::Loop {
+                    ref body,
+                    ref continuing,
+                    ..
+                } if !std::ptr::eq(body, target)
+                    && (!check_other_writes(body, target, true, locals, oracle)
+                        || !check_other_writes(continuing, target, true, locals, oracle)) =>
+                {
+                    return false;
+                }
+                _ => {}
+            }
+        }
+        true
+    }
+    check_other_writes(&function.body, body, false, &locals, &mut oracle).then_some(locals)
+}
+
 /// Walks one function in statement order and records, for every `ControlBarrier`, whether every
 /// enclosing condition and all preceding control flow are proven workgroup-uniform. Naga's
-/// validator does not perform this WGSL requirement. Loops and function-local values are
-/// deliberately treated as unknown; supporting them needs a stronger data-flow proof.
+/// validator does not perform this WGSL requirement. Function-local values and loops
+/// are unknown except for the restricted scalar-loop induction proof above.
 struct BarrierWalker<'a> {
     oracle: UniformityOracle<'a>,
     /// One entry per barrier, in the DFS order of [`retain_barriers`].
@@ -370,6 +511,7 @@ impl<'a> BarrierWalker<'a> {
                 is_entry,
                 memo: HashMap::new(),
                 allow_readonly_storage: false,
+                uniform_locals: BTreeSet::new(),
             },
             proven: Vec::new(),
         };
@@ -418,12 +560,36 @@ impl<'a> BarrierWalker<'a> {
                 Statement::Loop {
                     ref body,
                     ref continuing,
-                    ..
+                    break_if,
                 } => {
-                    let (f1, _, _) = self.walk(body, false);
-                    let (f2, _, _) = self.walk(continuing, false);
-                    left_function |= f1 | f2;
-                    saw_loop = true;
+                    let prior_proven_len = self.proven.len();
+                    let proven = uniform
+                        && uniform_loop(
+                            self.oracle.module,
+                            self.oracle.function,
+                            self.oracle.is_entry,
+                            body,
+                            continuing,
+                            break_if,
+                        )
+                        .is_some_and(|locals| {
+                            let previous = std::mem::replace(&mut self.oracle.uniform_locals, locals);
+                            self.oracle.memo.clear();
+                            let (f, c, l) = self.walk(body, true);
+                            self.oracle.uniform_locals = previous;
+                            self.oracle.memo.clear();
+                            !f && !c && !l
+                        });
+                    if !proven {
+                        // The speculative walk may have recorded barriers. Discard its
+                        // ordinals before the conservative walk so they stay aligned
+                        // with retain_barriers' single traversal.
+                        self.proven.truncate(prior_proven_len);
+                        let (f1, _, _) = self.walk(body, false);
+                        let (f2, _, _) = self.walk(continuing, false);
+                        left_function |= f1 | f2;
+                        saw_loop = true;
+                    }
                 }
                 Statement::Return { .. } | Statement::Kill => left_function |= !uniform,
                 Statement::Break | Statement::Continue => left_construct |= !uniform,
@@ -784,12 +950,63 @@ mod barrier_tests {
                 "loop { if (lane < 4u) { break; } } workgroupBarrier();",
                 false,
             ),
-            ("loop { workgroupBarrier(); break; }", false),
+            ("loop { workgroupBarrier(); break; }", true),
             ("if (lane < 4u) { let a = 1u; } workgroupBarrier();", true),
         ] {
             let module = naga::front::wgsl::parse_str(&body(code)).unwrap();
             assert_eq!(barriers_are_workgroup_uniform(&module), expected, "{code}");
         }
+    }
+
+    #[test]
+    fn loop_proof_rejects_varying_initialization_exits_and_mutation() {
+        let prefix = "@compute @workgroup_size(128) fn main(@builtin(local_invocation_index) lane: u32, @builtin(workgroup_id) group: vec3<u32>) { ";
+        for (code, expected) in [
+            (
+                "var x: u32; loop { workgroupBarrier(); x = x + 1u; if (x >= 4u) { break; } }",
+                true,
+            ),
+            (
+                "var x: u32; loop { x = x + 1u; if (x >= 4u) { break; } } workgroupBarrier();",
+                true,
+            ),
+            (
+                "var x: u32; x = lane; loop { workgroupBarrier(); x = x + 1u; if (x >= 4u) { break; } }",
+                false,
+            ),
+            (
+                "var x: u32; if (lane < 4u) { x = 1u; } loop { workgroupBarrier(); x = x + 1u; if (x >= 4u) { break; } }",
+                false,
+            ),
+            (
+                "var x: u32; loop { workgroupBarrier(); x = x + 1u; if (lane < 4u) { break; } }",
+                false,
+            ),
+            (
+                "var x: u32; if (lane < 4u) { return; } loop { x = x + 1u; if (x >= 4u) { break; } } workgroupBarrier();",
+                false,
+            ),
+        ] {
+            let module = naga::front::wgsl::parse_str(&format!("{prefix}{code} }}")).unwrap();
+            assert_eq!(barriers_are_workgroup_uniform(&module), expected, "{code}");
+        }
+        let helper = "fn overwrite(p: ptr<function, u32>, lane: u32) { *p = lane; }";
+        let code = "var x: u32; overwrite(&x, lane); loop { workgroupBarrier(); x = x + 1u; if (x >= 4u) { break; } }";
+        let module = naga::front::wgsl::parse_str(&format!("{helper}{prefix}{code} }}")).unwrap();
+        assert!(!barriers_are_workgroup_uniform(&module));
+    }
+
+    #[test]
+    fn loop_proof_preserves_barrier_ordinals_and_conservative_fallback() {
+        let prefix = "@compute @workgroup_size(128) fn main(@builtin(local_invocation_index) lane: u32) { ";
+        let good = "var x: u32; storageBarrier(); loop { storageBarrier(); x = x + 1u; if (x >= 4u) { break; } } storageBarrier();";
+        let mut module = naga::front::wgsl::parse_str(&format!("{prefix}{good} }}")).unwrap();
+        assert_eq!(drop_unproven_barriers(&mut module, naga::Barrier::STORAGE), 0);
+        assert!(barriers_are_workgroup_uniform(&module));
+        let bad = "var x: u32; storageBarrier(); loop { storageBarrier(); x = x + 1u; if (lane < 4u) { break; } } storageBarrier();";
+        let mut module = naga::front::wgsl::parse_str(&format!("{prefix}{bad} }}")).unwrap();
+        assert_eq!(drop_unproven_barriers(&mut module, naga::Barrier::STORAGE), 2);
+        assert!(barriers_are_workgroup_uniform(&module));
     }
 
     const NGG_PRELUDE: &str = "var<workgroup> lds: array<u32, 4>;

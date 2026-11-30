@@ -344,6 +344,7 @@ impl Planner<'_> {
                 is_entry: matches!(fn_ref, FnRef::Entry(_)),
                 memo: HashMap::new(),
                 allow_readonly_storage: true,
+                uniform_locals: BTreeSet::new(),
             };
             if oracle.is_uniform(argument) {
                 let helper = HelperKey::Identity { ty };
