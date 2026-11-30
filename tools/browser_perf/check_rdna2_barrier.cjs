@@ -57,6 +57,12 @@ async function main() {
       const adapter = await navigator.gpu?.requestAdapter();
       if (!adapter) throw Error('No WebGPU adapter');
       const device = await adapter.requestDevice();
+      let lost = null;
+      const uncaptured = [];
+      device.lost.then(info => { lost = {reason: info.reason, message: info.message}; });
+      device.addEventListener('uncapturederror', event => {
+        uncaptured.push(event.error?.message || String(event.error));
+      });
       const outputs = {};
       for (const [mode, source] of Object.entries(${JSON.stringify(sources)})) {
         device.pushErrorScope('validation');
@@ -83,7 +89,7 @@ async function main() {
         const error = await device.popErrorScope(); if (error) throw Error(error.message);
       }
       return {adapter: {vendor: adapter.info.vendor, architecture: adapter.info.architecture,
-        device: adapter.info.device, description: adapter.info.description}, outputs};
+        device: adapter.info.device, description: adapter.info.description}, outputs, lost, uncaptured};
     })()`;
     const result = await Promise.race([
       send('Runtime.evaluate', {expression, awaitPromise: true, returnByValue: true}, sessionId),
@@ -101,7 +107,8 @@ async function main() {
       });
       results[mode] = {count: data.length, mismatches: mismatches.length, examples: mismatches.slice(0, 8)};
     }
-    console.log(JSON.stringify({adapter: value.adapter, results}));
+    console.log(JSON.stringify({adapter: value.adapter, results, lost: value.lost, uncaptured: value.uncaptured}));
+    if (value.lost || value.uncaptured.length) throw new Error('WebGPU device loss or uncaptured error');
     if (Object.values(results).some(r => r.count !== 512 || r.mismatches)) {
       throw new Error('GPU readback differs from independent oracle');
     }
