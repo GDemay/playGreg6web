@@ -86,6 +86,10 @@ async function main() {
       if (!adapter) throw Error('No WebGPU adapter');
       const device = await adapter.requestDevice();
       let lost = null; device.lost.then(info => { lost = info.message || info.reason; });
+      const uncaptured = [];
+      device.addEventListener('uncapturederror', event => {
+        uncaptured.push(event.error?.message || String(event.error));
+      });
       const outputs = {};
       for (const [mode, source] of Object.entries(${JSON.stringify(sources)})) {
         device.pushErrorScope('validation');
@@ -106,9 +110,9 @@ async function main() {
         readback.unmap(); readback.destroy(); buffer.destroy();
         const error = await device.popErrorScope(); if (error) throw Error(error.message);
       }
-      if (lost) throw Error('WebGPU device lost: ' + lost);
+      if (lost || uncaptured.length) throw Error('WebGPU device loss or uncaptured error: ' + JSON.stringify({lost, uncaptured}));
       return {adapter: {vendor: adapter.info.vendor, architecture: adapter.info.architecture,
-        device: adapter.info.device, description: adapter.info.description}, outputs};
+        device: adapter.info.device, description: adapter.info.description}, outputs, lost, uncaptured};
     })()`;
     const result = await Promise.race([
       send('Runtime.evaluate', {expression, awaitPromise: true, returnByValue: true}, sessionId),
@@ -119,7 +123,8 @@ async function main() {
     const actual = value.outputs[mode === 'special' ? 'vop1' : mode];
     const oracle = mode === 'special' ? value.outputs.original : expected;
     const mismatches = actual.flatMap((v, i) => v === oracle[i] ? [] : [{i, bits: words[i].toString(16), actual: v, expected: oracle[i]}]);
-    console.log(JSON.stringify({adapter: value.adapter, mode, count: words.length, mismatches}));
+    console.log(JSON.stringify({adapter: value.adapter, mode, count: actual.length, mismatches, lost: value.lost, uncaptured: value.uncaptured}));
+    if (actual.length !== words.length) throw Error(`${mode}: unexpected GPU readback size`);
     if (mismatches.length) throw new Error(`${mode}: GPU readback differs from the ${mode === 'special' ? 'old path' : 'independent oracle'}`);
   } finally {
     ws?.close(); browser.kill(); await sleep(500); server.close();
