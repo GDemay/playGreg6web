@@ -1907,6 +1907,12 @@ def inspect_wgsl_pack_file(pack_name: str, pack_path: Path) -> tuple[dict[str, A
                                     idx = processed
                                     if is_v2:
                                         for _h, stage_raw, _res, length, offset in entry_struct.iter_unpack(chunk):
+                                            if _res != b"\0\0\0":
+                                                if entry_errors_reported < WGPK_MAX_ENTRY_ERRORS:
+                                                    errors.append(f"{safe_name} entry {idx} has non-zero reserved bytes")
+                                                    entry_errors_reported += 1
+                                                else:
+                                                    suppressed_entry_errors += 1
                                             if stage_raw not in valid_stages:
                                                 invalid_stage_entries += 1
                                                 if entry_errors_reported < WGPK_MAX_ENTRY_ERRORS:
@@ -1953,6 +1959,12 @@ def inspect_wgsl_pack_file(pack_name: str, pack_path: Path) -> tuple[dict[str, A
                                             idx += 1
                                     else:
                                         for _h, stage_raw, _res, offset, length in entry_struct.iter_unpack(chunk):
+                                            if _res != b"\0\0\0":
+                                                if entry_errors_reported < WGPK_MAX_ENTRY_ERRORS:
+                                                    errors.append(f"{safe_name} entry {idx} has non-zero reserved bytes")
+                                                    entry_errors_reported += 1
+                                                else:
+                                                    suppressed_entry_errors += 1
                                             if stage_raw not in valid_stages:
                                                 invalid_stage_entries += 1
                                                 if entry_errors_reported < WGPK_MAX_ENTRY_ERRORS:

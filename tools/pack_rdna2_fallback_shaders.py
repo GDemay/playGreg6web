@@ -1351,6 +1351,9 @@ def verify_wgpk_pack(
         base = PACK_HEADER_BYTES + idx * PACK_ENTRY_BYTES
         shader_hash, stage_raw, _reserved, offset, length = PACK_ENTRY_STRUCT.unpack_from(mv, base)
 
+        if _reserved != b"\0\0\0":
+            raise PackerError(f"non-zero reserved bytes at entry {idx}", code="wgpk_invalid_reserved")
+
         try:
             stage = ShaderStage(stage_raw)
         except ValueError as exc:

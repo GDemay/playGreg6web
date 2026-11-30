@@ -120,14 +120,14 @@ class TestWgpkBinaryFormat(unittest.TestCase):
         self.assertEqual(bundle.entry_count, 0)
         self.assertEqual(bundle.total_wgsl_bytes, 0)
 
-    def test_nonzero_reserved_bytes_tolerated_for_forward_compat(self) -> None:
+    def test_nonzero_reserved_bytes_rejected(self) -> None:
         raw = bytearray(
             wgpk.build_wgpk([(0x1122334455667788, "compute", MINIMAL_COMPUTE_WGSL)])
         )
         raw[16 + 9 : 16 + 12] = b"\xAA\xBB\xCC"
-        bundle = wgpk.parse_wgpk(bytes(raw))
-        self.assertEqual(bundle.entry_count, 1)
-        self.assertEqual(bundle.entries[0].wgsl, MINIMAL_COMPUTE_WGSL)
+        with self.assertRaises(wgpk.WgpkParseError) as ctx:
+            wgpk.parse_wgpk(bytes(raw))
+        self.assertEqual(ctx.exception.code, "invalid_reserved")
 
     def test_parse_errors_corrupted_header_table_bounds_and_utf8(self) -> None:
         valid = wgpk.build_wgpk(

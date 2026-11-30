@@ -857,6 +857,12 @@ def validate_shader_pack_header(pack_path: Path) -> dict[str, Any]:
                                         _h, stage_raw, _res, offset, length = (
                                             WGPK_ENTRY_STRUCT_V1.unpack_from(chunk, base)
                                         )
+                                    if _res != b"\0\0\0":
+                                        if reported < WGPK_MAX_ENTRY_ERRORS:
+                                            errors.append(f"{label}: entry {idx} has non-zero reserved bytes")
+                                            reported += 1
+                                        else:
+                                            suppressed += 1
                                     if stage_raw not in WGPK_VALID_STAGES:
                                         if reported < WGPK_MAX_ENTRY_ERRORS:
                                             errors.append(

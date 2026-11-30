@@ -387,6 +387,38 @@ void test_pack() {
         CHECK(p.get(0x1111) == a);
     }
     std::remove(path2);
+
+    // Both native pack loading formats reject all reserved bytes without exposing
+    // earlier entries of the rejected file. A v3 artifact is never loaded here.
+    const char* invalid_path = "test_native_exec_model_invalid.pack";
+    for (const auto& valid : {pack, v2}) {
+        for (size_t reserved = 9; reserved < 12; ++reserved) {
+            auto invalid = valid;
+            // Corrupt the second entry to catch partial-index publication.
+            const size_t entry_bytes = invalid[4] == 1 ? 20 : 24;
+            invalid[16 + entry_bytes + reserved] = 1;
+            FILE* out = std::fopen(invalid_path, "wb");
+            CHECK(out != nullptr);
+            if (!out) return;
+            std::fwrite(invalid.data(), 1, invalid.size(), out);
+            std::fclose(out);
+            WgslPack rejected;
+            std::string err;
+            CHECK(!rejected.load(invalid_path, &err));
+            CHECK(!rejected.loaded() && rejected.size() == 0);
+        }
+    }
+    auto v3 = v2; v3[4] = 3;
+    FILE* out = std::fopen(invalid_path, "wb");
+    CHECK(out != nullptr);
+    if (!out) return;
+    std::fwrite(v3.data(), 1, v3.size(), out);
+    std::fclose(out);
+    WgslPack rejected;
+    std::string err;
+    CHECK(!rejected.load(invalid_path, &err));
+    CHECK(!rejected.loaded() && rejected.size() == 0);
+    std::remove(invalid_path);
 }
 
 void test_formats() {

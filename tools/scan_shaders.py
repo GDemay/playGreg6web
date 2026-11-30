@@ -1248,6 +1248,8 @@ def _validate_wgpk_at(
         shader_hash_u64, stage_raw, _reserved, offset, length = WGPK_ENTRY_STRUCT.unpack_from(
             buf, entry_pos
         )
+        if _reserved != b"\0\0\0":
+            return None
         stage_name = WGPK_STAGE_NAMES.get(stage_raw)
         if stage_name is None:
             return None

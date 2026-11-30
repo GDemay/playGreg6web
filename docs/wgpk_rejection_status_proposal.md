@@ -32,10 +32,10 @@ inside a nonempty range. All offsets, including empty payloads, must be at or
 after the end of the table.
 
 For v1/v2, bytes 9–11 of every entry remain reserved and must be zero. The Rust,
-native index, and browser readers now reject previously tolerated nonzero values;
-other legacy semantics remain unchanged. Several offline Python tools still need
-the same validation in follow-up work. Version 3 must not be passed through a
-legacy index or cache.
+native, browser, and inspected offline Python readers now reject previously
+tolerated nonzero values; other legacy semantics remain unchanged. The signature
+scanner inspects only a bounded sample and cannot validate the whole pack.
+Version 3 must not be passed through a legacy index or cache.
 
 ## Capability and follow-up
 

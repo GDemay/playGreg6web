@@ -689,6 +689,8 @@ class _WgpkTocValidator:
 
         if is_v2:
             for hash_int, stage_code, _reserved, length, offset in WGPK_ENTRY_STRUCT_V2.iter_unpack(chunk_view):
+                if _reserved != b"\0\0\0":
+                    raise ValueError(f"non-zero reserved bytes at WGPK entry {idx}")
                 stage = stage_get(stage_code)
                 if stage is None:
                     raise ValueError(f"invalid WGPK shader stage code {stage_code} at entry {idx} (expected 1..3)")
@@ -722,6 +724,8 @@ class _WgpkTocValidator:
                 idx += 1
         else:
             for hash_int, stage_code, _reserved, offset, length in WGPK_ENTRY_STRUCT.iter_unpack(chunk_view):
+                if _reserved != b"\0\0\0":
+                    raise ValueError(f"non-zero reserved bytes at WGPK entry {idx}")
                 stage = stage_get(stage_code)
                 if stage is None:
                     raise ValueError(f"invalid WGPK shader stage code {stage_code} at entry {idx} (expected 1..3)")
