@@ -189,7 +189,7 @@ class TestServeLocalRangeFastpath(unittest.TestCase):
                 return getattr(self._st, name)
 
         with (
-            mock.patch.object(serve_local, "_FILE_IDENTITY_USES_CTIME", False),
+            mock.patch.object(serve_local._range_cache, "_FILE_IDENTITY_USES_CTIME", False),
             mock.patch.object(serve_local.os, "fstat", side_effect=lambda fd: FstatProxy(real_fstat(fd))),
         ):
             head_status, head_headers, _ = self._request("HEAD", "/data/same-file.wgsl.pack")
