@@ -931,7 +931,7 @@ pub(super) fn compute_call_contexts(
 #[cfg(test)]
 mod barrier_tests {
     use super::{
-        barriers_are_workgroup_uniform, drop_unproven_barriers, retain_barriers,
+        BarrierWalker, barriers_are_workgroup_uniform, drop_unproven_barriers, retain_barriers,
         split_paired_branch_barriers,
     };
 
@@ -997,15 +997,39 @@ mod barrier_tests {
     }
 
     #[test]
-    fn loop_proof_preserves_barrier_ordinals_and_conservative_fallback() {
+    fn loop_proof_keeps_proven_barriers_and_drops_unproven_loop_barriers() {
         let prefix = "@compute @workgroup_size(128) fn main(@builtin(local_invocation_index) lane: u32) { ";
         let good = "var x: u32; storageBarrier(); loop { storageBarrier(); x = x + 1u; if (x >= 4u) { break; } } storageBarrier();";
         let mut module = naga::front::wgsl::parse_str(&format!("{prefix}{good} }}")).unwrap();
+        assert_eq!(
+            BarrierWalker::run(&module, &module.entry_points[0].function, true),
+            vec![true, true, true]
+        );
         assert_eq!(drop_unproven_barriers(&mut module, naga::Barrier::STORAGE), 0);
         assert!(barriers_are_workgroup_uniform(&module));
         let bad = "var x: u32; storageBarrier(); loop { storageBarrier(); x = x + 1u; if (lane < 4u) { break; } } storageBarrier();";
         let mut module = naga::front::wgsl::parse_str(&format!("{prefix}{bad} }}")).unwrap();
+        // The varying break is rejected before speculative loop walking; this
+        // checks conservative fallback, not the defensive rollback path.
+        assert_eq!(
+            BarrierWalker::run(&module, &module.entry_points[0].function, true),
+            vec![true, false, false]
+        );
         assert_eq!(drop_unproven_barriers(&mut module, naga::Barrier::STORAGE), 2);
+        let body = &module.entry_points[0].function.body;
+        let barrier = body
+            .iter()
+            .position(|s| matches!(s, naga::Statement::ControlBarrier(_)))
+            .unwrap();
+        let loop_index = body
+            .iter()
+            .position(|s| matches!(s, naga::Statement::Loop { .. }))
+            .unwrap();
+        assert!(barrier < loop_index, "the retained barrier must precede the loop");
+        assert_eq!(
+            BarrierWalker::run(&module, &module.entry_points[0].function, true),
+            vec![true]
+        );
         assert!(barriers_are_workgroup_uniform(&module));
     }
 
