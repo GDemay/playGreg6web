@@ -14,6 +14,12 @@ self.onmessage = async ({ data: { variant } }) => {
     const adapter = await navigator.gpu.requestAdapter();
     if (!adapter) throw Error('No WebGPU adapter');
     device = await adapter.requestDevice();
+    let vertexCompatModules = 0;
+    const createShaderModule = device.createShaderModule.bind(device);
+    device.createShaderModule = descriptor => {
+      if (String(descriptor.label || '').endsWith(':interstage-compat')) vertexCompatModules += 1;
+      return createShaderModule(descriptor);
+    };
     let lost = null;
     const uncaptured = [];
     device.lost.then(info => { if (info.reason !== 'destroyed') lost = info.message; });
@@ -52,6 +58,7 @@ self.onmessage = async ({ data: { variant } }) => {
       });
     }
     async function run(mode, asyncMode) {
+      const compatBefore = vertexCompatModules;
       device.pushErrorScope('validation');
       const context = new OffscreenCanvas(1, 1).getContext('webgpu');
       context.configure({ device, format: 'rgba8unorm' });
@@ -99,7 +106,8 @@ self.onmessage = async ({ data: { variant } }) => {
       output.unmap(); output.destroy();
       const gpuError = (await device.popErrorScope())?.message || null;
       const result = { pixel, validPipeline, gpuError, errors: processor.getValidationErrors(),
-        shaderSources: [10, 11].map(id => processor.shaderModules.get(id)?.source), lost, uncaptured };
+        shaderSources: [10, 11].map(id => processor.shaderModules.get(id)?.source), lost, uncaptured,
+        vertexCompatModules: vertexCompatModules - compatBefore };
       processor.destroy();
       return result;
     }

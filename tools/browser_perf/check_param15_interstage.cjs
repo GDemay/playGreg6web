@@ -126,6 +126,7 @@ async function main() {
         const legacyRed = variant === 'reverse' ? 64 : 191;
         const expected = [mode === 'identity' || mode === 'missing' ? legacyRed : 191, 0, 0, 255];
         if (!result.validPipeline || result.gpuError || result.errors.length || result.lost ||
+            result.vertexCompatModules !== 0 ||
             result.uncaptured.length || result.shaderSources.some(source => source !== 'pack') ||
             JSON.stringify(result.pixel) !== JSON.stringify(expected)) failures.push(`${variant}/${mode}`);
         const guestRed = mode === 'identity' ? 64 : 191;
