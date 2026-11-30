@@ -1,0 +1,68 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Synthetic Wasm queue upload readback</title>
+<script>
+'use strict';
+const variant = new URL(location.href).searchParams.get('variant');
+const profile = new URL(location.href).searchParams.get('profile');
+const expectMissing = new URL(location.href).searchParams.get('negative') === '1';
+const messages = [];
+const progress = new BroadcastChannel('game-progress');
+progress.onmessage = event => messages.push(event.data);
+const loader = new Worker(`/${variant}/loader.js`);
+loader.onmessage = event => messages.push(event.data);
+loader.onerror = event => messages.push({error: event.message});
+const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
+const hasText = text => messages.some(message => JSON.stringify(message).includes(text));
+
+(async () => {
+  try {
+    const canvas = new OffscreenCanvas(4, 4);
+    loader.postMessage({canvas, width: 4, height: 4, enableSwapchain: false, memoryProfile: profile}, [canvas]);
+    let deadline = Date.now() + 50000;
+    while (!hasText('SYNTHETIC_TRANSPORT_OK') && !hasText('SYNTHETIC_TRANSPORT_ERROR') &&
+           !hasText('INDIRECT_CALL_MISS') && Date.now() < deadline) await delay(25);
+    if (hasText('INDIRECT_CALL_MISS')) throw Error('INDIRECT_CALL_MISS');
+    if (expectMissing) {
+      if (!hasText('SYNTHETIC_TRANSPORT_ERROR readback stage 0 mismatch at 4096 got 0 expected 1')) {
+        throw Error('missing-write negative control did not reach the expected GPU readback mismatch');
+      }
+      window.result = {correct: true, negativeControl: true, profile};
+      return;
+    }
+    if (!hasText('SYNTHETIC_TRANSPORT_OK') || hasText('SYNTHETIC_TRANSPORT_ERROR')) {
+      throw Error('synthetic queue run failed or timed out');
+    }
+    // A telemetry reply also establishes that the worker processed the ordered readback and
+    // subsequent resource teardown; report deferred resources rather than claiming they vanished.
+    const before = messages.length;
+    loader.postMessage({type: 'request-gpu-telemetry', id: 123, includeMissingShaders: false});
+    deadline = Date.now() + 10000;
+    let telemetry;
+    while (!telemetry && Date.now() < deadline) {
+      telemetry = messages.slice(before).find(message => message.type === 'gpu-telemetry');
+      if (!telemetry) await delay(25);
+    }
+    if (!telemetry || !telemetry.frameStats) throw Error('missing GPU telemetry');
+    const frames = telemetry.frameStats;
+    if (frames.packetCount < 11 || frames.drawCalls !== 0 || frames.computeDispatches !== 0 ||
+        frames.droppedFrames !== 0 || frames.fallbackDrawCount !== 0 || telemetry.deviceLostCount !== 0) {
+      throw Error('unexpected GPU work or device loss');
+    }
+    const errors = messages.filter(message => message.error || message.type === 'gpu-device-lost' ||
+      message.type === 'gpu-validation-error');
+    if (errors.length || hasText('INDIRECT_CALL_MISS')) throw Error('loader or GPU reported an error');
+    window.result = {
+      correct: true, marker: 'SYNTHETIC_TRANSPORT_OK', profile, bytes: 2097152, readbacks: 4,
+      packets: frames.packetCount,
+      deviceLostCount: telemetry.deviceLostCount, pendingDeferredDestroys: telemetry.gpuMemory?.pendingDeferredDestroys,
+      pendingDeferredDestroyBytes: telemetry.gpuMemory?.pendingDeferredDestroyBytes, errors
+    };
+  } catch (error) {
+    window.result = {correct: false, error: String(error), messages};
+  } finally {
+    loader.terminate();
+    progress.close();
+  }
+})();
+</script>
