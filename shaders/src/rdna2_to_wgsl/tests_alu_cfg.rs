@@ -2982,3 +2982,50 @@ fn s40_propagates_cmov_cselect_multi_lane_descriptor_spills_and_branch_isolation
     assert_naga_wgsl_valid(&out.wgsl);
 }
 
+
+#[path = "../../tests/fixtures/align_mods_shader.rs"]
+mod align_mods_shader;
+
+#[test]
+fn align_source_one_modifiers_execute_like_rdna2() {
+    use crate::wave_emul::interp::{Memory, Val, run_compute};
+    // gfx1036 measurements show ABS clears, then NEG flips, src1 bit 31;
+    // the other two sign bits cannot affect these masked funnel shifts.
+    let cases = [
+        (0x1234_5678, 0x89ab_cdef, 0),
+        (0xfedc_ba98, 0x0123_4567, 1),
+        (0x8123_4567, 0x8000_0000, 7),
+        (0xffff_ffff, 0x7fff_ffff, 31),
+    ];
+    for mode in ["bit", "byte"] {
+        for modifier in ["none", "abs1", "neg1", "absneg1", "absall", "negall", "absnegall"] {
+            for dst in [0, 1, 2, 4] {
+                let words = align_mods_shader::words(mode, modifier, dst);
+                let opts = Rdna2TranslateOptions { stage: Rdna2StageOverride::Compute,
+                    workgroup_size: [1, 1, 1], workgroup_id_sgpr_base: Some(8), ..Default::default() };
+                let out = translate_rdna2_to_wgsl(&words_to_bytes(&words), &opts).unwrap();
+                assert_eq!(out.unsupported_op_count, 0);
+                let module = naga::front::wgsl::parse_str(&out.wgsl).unwrap();
+                let buffer = module.global_variables.iter().find_map(|(_, global)| {
+                    global.binding.as_ref().filter(|b| b.group == 0 && b.binding == 3)
+                        .and_then(|_| global.name.as_deref())
+                }).expect("storage binding 0:3");
+                for (hi, lo, shift) in cases {
+                    let mut expected_lo = lo;
+                    if modifier.starts_with("abs") { expected_lo &= 0x7fff_ffff; }
+                    if modifier.contains("neg") { expected_lo ^= 0x8000_0000; }
+                    let amount = if mode == "bit" { shift & 31 } else { (shift & 3) * 8 };
+                    let expected = (((u64::from(hi) << 32) | u64::from(expected_lo)) >> amount) as u32;
+                    let memory = Memory::new(&module);
+                    let mut data = vec![Val::U(0); 64];
+                    data[0] = Val::U(hi); data[1] = Val::U(lo); data[2] = Val::U(shift);
+                    data[3] = Val::U(0xdead_beef);
+                    memory.set(&module, buffer, Val::C(data));
+                    run_compute(&module, &memory, "cs_main", [1, 1, 1]);
+                    assert_eq!(memory.get(&module, buffer).comps()[3].u(), expected,
+                        "mode={mode} modifier={modifier} dst={dst} input=({hi:#x},{lo:#x},{shift:#x})");
+                }
+            }
+        }
+    }
+}
