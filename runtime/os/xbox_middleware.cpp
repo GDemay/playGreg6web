@@ -1,4 +1,5 @@
 #include "os/xbox_middleware.h"
+#include "os/xbox_middleware_test_clock.h"
 
 #include <algorithm>
 #include <array>
@@ -235,6 +236,7 @@ struct BinkEntry {
 
 struct BinkGlobals {
     std::mutex mutex;
+    BinkTestClock test_clock = nullptr;
     void* alloc_fn = nullptr;
     void* free_fn = nullptr;
     void* os_file_open_fn = nullptr;
@@ -283,6 +285,10 @@ BinkGlobals& bink_globals() {
     return g;
 }
 
+std::chrono::steady_clock::time_point bink_now_locked(BinkGlobals& g) {
+    return g.test_clock ? g.test_clock() : std::chrono::steady_clock::now();
+}
+
 BinkEntry* find_bink_locked(BinkGlobals& g, Pg6HBink bink) {
     if (bink == nullptr) {
         return nullptr;
@@ -296,14 +302,14 @@ BinkEntry* find_bink_locked(BinkGlobals& g, Pg6HBink bink) {
 }
 
 // Frame `frame_num` of `bink` becomes due now (after a goto or a loop back to the first frame).
-void restart_clock_locked(BinkEntry& entry, Pg6HBink bink) {
+void restart_clock_locked(BinkGlobals& g, BinkEntry& entry, Pg6HBink bink) {
     if (bink->frame_rate == 0u) {
         return;
     }
     const double period = entry.period_sec > 0.0
                               ? entry.period_sec
                               : (static_cast<double>(bink->frame_rate_div) / static_cast<double>(bink->frame_rate));
-    const auto now = std::chrono::steady_clock::now();
+    const auto now = bink_now_locked(g);
     const auto back = std::chrono::duration<double>(static_cast<double>(bink->frame_num - 1u) * period);
     entry.start = now - std::chrono::duration_cast<std::chrono::steady_clock::duration>(back);
     if (bink->paused != 0) {
@@ -743,6 +749,15 @@ const MwExportSpec* middleware_export_table(size_t* out_count) {
 }
 
 }  // namespace
+
+bool set_bink_test_clock(BinkTestClock clock) {
+    auto& g = bink_globals();
+    std::lock_guard<std::mutex> lock(g.mutex);
+    if (!g.live.empty()) return false;
+    g.test_clock = clock;
+    return true;
+}
+
 }  // namespace playgta6::os::middleware
 
 namespace mw = playgta6::os::middleware;
@@ -1532,7 +1547,7 @@ Pg6HBink pg6_mw_bink_open_with_options(const char* name,
         auto& g = mw::bink_globals();
         std::lock_guard<std::mutex> lock(g.mutex);
         ++g.open_calls;
-        g.live.push_back(mw::BinkEntry{bink, std::chrono::steady_clock::now(), {}, period_sec});
+        g.live.push_back(mw::BinkEntry{bink, mw::bink_now_locked(g), {}, period_sec});
         mw::record_open_locked(g, name, flags, from_memory, true);
     }
     std::fprintf(stderr, "Bink2: opened an in-memory movie: %ux%u, %u frames at %u/%u fps (not decoded)\n",
@@ -1613,7 +1628,7 @@ void pg6_mw_bink_next_frame(Pg6HBink bink) {
         ++bink->frame_num;
     } else if (bink->will_loop != 0) {
         bink->frame_num = 1u;
-        mw::restart_clock_locked(*entry, bink);
+        mw::restart_clock_locked(g, *entry, bink);
     } else {
         bink->frame_num = bink->frames;
         bink->finished = 1;
@@ -1637,7 +1652,7 @@ int32_t pg6_mw_bink_wait(Pg6HBink bink) {
     const double period = entry->period_sec > 0.0
                               ? entry->period_sec
                               : (static_cast<double>(bink->frame_rate_div) / static_cast<double>(bink->frame_rate));
-    const double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - entry->start).count();
+    const double elapsed = std::chrono::duration<double>(mw::bink_now_locked(g) - entry->start).count();
     const double due = static_cast<double>(bink->frame_num > 0 ? bink->frame_num - 1 : 0) * period;
     return elapsed >= due ? 0 : 1;
 }
@@ -1651,7 +1666,7 @@ int32_t pg6_mw_bink_pause(Pg6HBink bink, int32_t pause) {
     }
     const int32_t now_paused = (pause != 0) ? 1 : 0;
     if (now_paused != bink->paused) {
-        const auto now = std::chrono::steady_clock::now();
+        const auto now = mw::bink_now_locked(g);
         if (now_paused != 0) {
             entry->paused_at = now;
         } else {
@@ -1676,7 +1691,7 @@ void pg6_mw_bink_goto(Pg6HBink bink, uint32_t frame, int32_t) {
     }
     bink->frame_num = frame;
     bink->finished = 0;
-    mw::restart_clock_locked(*entry, bink);
+    mw::restart_clock_locked(g, *entry, bink);
 }
 
 uint32_t pg6_mw_bink_get_key_frame(Pg6HBink bink, uint32_t frame, int32_t) {

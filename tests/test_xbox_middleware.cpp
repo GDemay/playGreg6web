@@ -12,6 +12,7 @@
 #include "os/win32_loader.h"
 #include "os/xasync_provider.h"
 #include "os/xbox_middleware.h"
+#include "os/xbox_middleware_test_clock.h"
 #include "os/xgameruntime.h"
 
 namespace {
@@ -368,6 +369,9 @@ void test_libhttpclient() {
 // 3. Bink2Scarlett.dll lifecycle
 // ---------------------------------------------------------------------------
 
+std::chrono::steady_clock::time_point fake_bink_time{};
+std::chrono::steady_clock::time_point fake_bink_now() { return fake_bink_time; }
+
 void test_bink2() {
     pg6_mw_bink_set_memory(nullptr, nullptr);
     pg6_mw_bink_set_os_file_callbacks(nullptr);
@@ -431,6 +435,8 @@ void test_bink2() {
 
     // A movie in memory (BINKFROMMEMORY) opens with its own header: 320x180, 3 frames at 10 fps.
     // It is not decoded; BinkWait paces it at the real frame rate.
+    fake_bink_time = {};
+    CHECK(set_bink_test_clock(fake_bink_now));
     uint32_t header[16] = {};
     std::memcpy(header, "KB2j", 4);
     header[1] = 1000 - 8;  // file size - 8
@@ -451,20 +457,49 @@ void test_bink2() {
         pg6_mw_bink_next_frame(bink);
         CHECK(bink->frame_num == 2u);
         CHECK(pg6_mw_bink_wait(bink) == 1);  // frame 2 is due 100 ms after frame 1
-        std::this_thread::sleep_for(std::chrono::milliseconds(130));
+        fake_bink_time += std::chrono::milliseconds(99);
+        CHECK(pg6_mw_bink_wait(bink) == 1);
+        fake_bink_time += std::chrono::milliseconds(1);
         CHECK(pg6_mw_bink_wait(bink) == 0);
         // Paused time does not count.
         CHECK(pg6_mw_bink_pause(bink, 1) == 1);
         CHECK(pg6_mw_bink_wait(bink) == 1);
+        fake_bink_time += std::chrono::seconds(10);
         pg6_mw_bink_next_frame(bink);
         CHECK(bink->frame_num == 2u);  // no advance while paused
         CHECK(pg6_mw_bink_pause(bink, 0) == 0);
         pg6_mw_bink_next_frame(bink);
         CHECK(bink->frame_num == 3u);
-        CHECK(pg6_mw_bink_wait(bink) == 1);  // frame 3 is due 200 ms after the start
+        CHECK(pg6_mw_bink_wait(bink) == 1);  // paused time does not count
+        fake_bink_time += std::chrono::milliseconds(100);
+        CHECK(pg6_mw_bink_wait(bink) == 0);
         // Not looping: the movie ends at its last frame.
         pg6_mw_bink_next_frame(bink);
         CHECK(bink->frame_num == 3u && bink->finished == 1);
+        pg6_mw_bink_goto(bink, 1u, 0);
+        CHECK(pg6_mw_bink_wait(bink) == 0);
+        pg6_mw_bink_next_frame(bink);
+        CHECK(pg6_mw_bink_wait(bink) == 1);
+        fake_bink_time += std::chrono::milliseconds(100);
+        CHECK(pg6_mw_bink_wait(bink) == 0);
+        pg6_mw_bink_set_will_loop(bink, 1);
+        pg6_mw_bink_goto(bink, 3u, 0);
+        pg6_mw_bink_next_frame(bink);
+        CHECK(bink->frame_num == 1u && pg6_mw_bink_wait(bink) == 0);
+        pg6_mw_bink_next_frame(bink);
+        CHECK(pg6_mw_bink_wait(bink) == 1);
+        CHECK(!set_bink_test_clock(nullptr));  // do not mix clock domains for live handles
+        pg6_mw_bink_close(bink);
+    }
+    CHECK(set_bink_test_clock(nullptr));
+    // Keep an integration control for the real steady clock as well. Extra host delay cannot make
+    // the second frame early; it can only make it more overdue.
+    bink = pg6_mw_bink_open_with_options(reinterpret_cast<const char*>(header), nullptr, 0x04000000u);
+    CHECK(bink != nullptr);
+    if (bink != nullptr) {
+        pg6_mw_bink_next_frame(bink);
+        std::this_thread::sleep_for(std::chrono::milliseconds(130));
+        CHECK(pg6_mw_bink_wait(bink) == 0);
         pg6_mw_bink_close(bink);
     }
 
