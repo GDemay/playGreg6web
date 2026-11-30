@@ -112,6 +112,8 @@ class TestServeLocalRangeFastpath(unittest.TestCase):
         self.assertEqual(new.st_size, old.st_size)
         self.assertEqual(new.st_mtime_ns, old.st_mtime_ns)
         if not old.st_ino or not new.st_ino:
+            if os.environ.get("PG6_TEST_REQUIRE_FILE_ID") == "1":
+                self.fail("filesystem did not provide the file IDs required for this CI test")
             self.skipTest("filesystem does not provide the file IDs required for this test")
         self.assertNotEqual((new.st_dev, new.st_ino), (old.st_dev, old.st_ino))
 
