@@ -53,3 +53,65 @@ After transplanting this change to original main `e036c3ac3dc1a7d546782b2cc0faf1
 Sparse median time changed from 0.124700 to 0.123948 ms/flush, with ranges 0.122792–0.128036 and 0.122096–0.125472 ms; the contiguous control changed from 0.119080 to 0.119512 ms, and the quarter-dirty control from 0.381568 to 0.380976 ms. Ranges overlap and the host's background load was not controlled; timing remains inconclusive. This test does not execute WebGPU or measure game FPS. Candidate Wasm CTest passed the sparse, unaligned-tail, alias/remap and dense cases; baseline and candidate alias/remap outputs matched. [Full samples and binary hashes](packed-sparse-upstream-2026-11-29.json).
 
 A fresh Chrome 158 Wasm64 run against the original-main builds also passed once per variant: over eight flushes the largest C++ `new` request was 67,108,864→65,536 B, total requests were 536,904,744→558,120 B, and compared/uploaded bytes and packet digest `a81aff9e06b97d4d` matched. This browser fixture exercises the production flush path but does not submit GPU work. It is not a timing comparison. [Browser results and binary hashes](packed-sparse-upstream-browser-2026-11-29.json).
+
+## Synthetic browser GPU readback
+
+The optional browser GPU check uses the same fragmented Wasm fixture and actual
+`Device::flush_cpu_buffers` path. For each variant it captures eight production
+`WriteBuffer` packets, sends them in order to that checkout's real
+`wgpu_worker.js`, and reads back a 2 MiB GPU buffer through the worker's
+`ReadbackBuffer` opcode without a Present. An independent oracle checks every
+byte, including untouched zeroes. The test rejects wrong packet offsets/order,
+missing writes, validation errors, device loss, pending shader work and worker
+errors. The synthetic workload requests no draws, dispatches or shaders. It does
+not measure frame time, game output, or GPU performance.
+
+To reproduce on a WebGPU-capable machine, use Node 24+, Chrome and Emscripten
+4.0.10. Set `CAND_REF` to this PR's exact head and run from a repository checkout;
+`BASE_REF` is the original-main parent against which this candidate was tested.
+The fixture source is copied into the baseline scratch worktree so both variants
+run identical test code. The temporary CMake edits only select the browser test
+link environment; production source is unchanged.
+
+```sh
+BASE_REF=e5fb84e3cc87cfb7e9eedd7b4fd018a5e3187d76
+CAND_REF=<exact-pr-head>
+CHROME=<path-to-chrome>
+scratch=$(mktemp -d)
+git worktree add --detach "$scratch/base" "$BASE_REF"
+git worktree add --detach "$scratch/candidate" "$CAND_REF"
+cp "$scratch/candidate/tests/bench_fragmented_buffer_flush.cpp" "$scratch/base/tests/bench_fragmented_buffer_flush.cpp"
+python3 - "$scratch/base" "$scratch/candidate" <<'PY'
+from pathlib import Path
+import sys
+for root in sys.argv[1:]:
+    p = Path(root) / 'runtime/CMakeLists.txt'
+    text = p.read_text()
+    assert text.count('-sENVIRONMENT=node') == 1 and text.count('-sNODERAWFS=1') == 1
+    p.write_text(text.replace('-sENVIRONMENT=node', '-sENVIRONMENT=web,worker')
+                     .replace('-sNODERAWFS=1', '-sNODERAWFS=0'))
+PY
+for variant in base candidate; do
+  emcmake cmake -S "$scratch/$variant/runtime" -B "$scratch/$variant-build" -G Ninja \
+    -DCMAKE_BUILD_TYPE=Release -DPLAYGTA6_WASM_TESTS=ON -DPLAYGTA6_OPUS=OFF
+  cmake --build "$scratch/$variant-build" --target test_fragmented_buffer_flush --parallel 4
+done
+node "$scratch/candidate/tools/browser_perf/check_wasm_fragmented_flush.cjs" \
+  "$scratch/base-build" "$scratch/candidate-build" "$CHROME" --gpu \
+  "$scratch/base" "$scratch/candidate"
+```
+
+The runner serves each variant's own worker files with cross-origin isolation,
+checks the readback and worker diagnostics, and rejects baseline/candidate
+packet digest or work-counter differences. Build artifacts stay in the scratch
+directory; remove the scratch worktrees with `git worktree remove --force` after
+use.
+
+On Apple M5/macOS, Chrome 158 and Emscripten 4.0.10, the baseline
+`e5fb84e3` and candidate `be171853` runtime trees both passed this GPU check:
+eight packets and 32,768 uploaded bytes, 524,288 shadow bytes compared, matching
+packet digest `a81aff9e06b97d4d`, and all 2,097,152 readback bytes correct.
+Both worker reports had zero validation errors, device losses, skipped draws,
+fallback draw/sampler bindings and pending shader work. As a negative control,
+zeroing the first captured packet in a separate scratch copy failed at byte
+4096. These checks are synthetic and make no timing or game-playability claim.

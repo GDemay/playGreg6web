@@ -1,17 +1,25 @@
 'use strict';
 const fs=require('fs'),http=require('http'),os=require('os'),path=require('path'),{spawn}=require('child_process');
 // Run original synthetic Wasm64 test binaries in headless Chrome; no game data.
-// Usage: node tools/browser_perf/check_wasm_fragmented_flush.cjs BASE_DIR CANDIDATE_DIR CHROME
-const [baseDir, candidateDir, chrome] = process.argv.slice(2);
+// With --gpu, both worktree roots are also required to serve the actual GPU worker modules.
+const [baseDir, candidateDir, chrome, gpuFlag, baseRoot, candidateRoot] = process.argv.slice(2);
 if (!baseDir || !candidateDir || !chrome) throw Error('Provide BASE_DIR CANDIDATE_DIR CHROME');
+const gpu = gpuFlag === '--gpu';
+if (gpuFlag && (!gpu || !baseRoot || !candidateRoot)) throw Error('Use --gpu BASE_ROOT CANDIDATE_ROOT');
 const dirs={base:path.resolve(baseDir),candidate:path.resolve(candidateDir)};
+const roots=gpu ? {base:path.resolve(baseRoot),candidate:path.resolve(candidateRoot)} : null;
 const sleep=ms=>new Promise(r=>setTimeout(r,ms));
 async function main(){
  const server=http.createServer((req,res)=>{
   res.setHeader('Cross-Origin-Opener-Policy','same-origin');res.setHeader('Cross-Origin-Embedder-Policy','require-corp');res.setHeader('Cache-Control','no-store');
   const u=new URL(req.url,'http://localhost');
   if(u.pathname==='/'){const variant=u.searchParams.get('variant');if(!dirs[variant]){res.writeHead(400).end();return;}
-   res.setHeader('Content-Type','text/html');res.end(`<!doctype html><script>var Module={arguments:['64','8','fragmented'],print:(v)=>{try{window.result=JSON.parse(v)}catch{}},printErr:(v)=>console.error(v),onAbort:(x)=>window.result={error:String(x)}};<\/script><script src="/${variant}/test_fragmented_buffer_flush.js"><\/script>`);return;}
+   res.setHeader('Content-Type','text/html');
+   if(gpu)res.end(fs.readFileSync(path.join(__dirname,'wasm_fragmented_gpu.html')));
+   else res.end(`<!doctype html><script>var Module={arguments:['64','8','fragmented'],print:(v)=>{try{window.result=JSON.parse(v)}catch{}},printErr:(v)=>console.error(v),onAbort:(x)=>window.result={error:String(x)}};<\/script><script src="/${variant}/test_fragmented_buffer_flush.js"><\/script>`);return;}
+  const worker=u.pathname.match(/^\/(base|candidate)\/workers\/([\w.-]+\.js)$/);
+  if(worker && gpu){const file=path.join(roots[worker[1]],'web/workers',worker[2]);if(!fs.existsSync(file)){res.writeHead(404).end();return;}
+   res.setHeader('Content-Type','application/javascript');fs.createReadStream(file).pipe(res);return;}
   const match=u.pathname.match(/^\/(base|candidate)\/(test_fragmented_buffer_flush\.(?:js|wasm))$/);if(!match){res.writeHead(404).end();return;}
   const file=path.join(dirs[match[1]],match[2]);if(!fs.existsSync(file)){res.writeHead(404).end();return;}
   res.setHeader('Content-Type',match[2].endsWith('.wasm')?'application/wasm':'application/javascript');fs.createReadStream(file).pipe(res);
@@ -32,7 +40,7 @@ async function main(){
    if(!result || result.correct!==true)throw Error(`${variant}: Wasm fixture failed or timed out`);
    outputs.push(result);
   }
-  for(const key of ['bytes','flushes','written_bytes_per_flush','compared_bytes','digest'])
+  for(const key of (gpu ? ['bytes','flushes','uploadedBytes','compared_bytes','digest'] : ['bytes','flushes','written_bytes_per_flush','compared_bytes','digest']))
    if(outputs[0][key]!==outputs[1][key])throw Error(`Wasm fixture ${key} differs`);
  }finally{ws?.close();browser.kill();await sleep(500);server.close();fs.rmSync(profile,{recursive:true,force:true,maxRetries:5,retryDelay:100})}
 }

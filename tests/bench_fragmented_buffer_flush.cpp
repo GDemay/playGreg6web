@@ -12,6 +12,7 @@
 #include <iterator>
 #include <new>
 #include <stdexcept>
+#include <string>
 #include <thread>
 #include <vector>
 #ifdef __EMSCRIPTEN__
@@ -54,13 +55,14 @@ int main(int argc,char** argv) {
  const bool half=std::strcmp(argv[3],"fragmented-half")==0;
  const bool nearly=std::strcmp(argv[3],"fragmented-nearly-dense")==0;
  const bool alias_remap=std::strcmp(argv[3],"fragmented-alias-remap")==0;
+ const bool gpu_readback=std::strcmp(argv[3],"fragmented-gpu-readback")==0;
  const bool dense_resident=quarter||half||nearly||std::strcmp(argv[3],"fragmented-dense-resident")==0;
  const bool dense=dense_resident||std::strcmp(argv[3],"fragmented-dense")==0;
  const bool unaligned=std::strcmp(argv[3],"fragmented-unaligned")==0;
  const size_t bytes=mapped_bytes-(unaligned?246:0);
  const size_t dirty_bytes=quarter?bytes/4:half?bytes/2:nearly?bytes-gw::kSlotBytes:bytes;
  const size_t frames=std::strtoull(argv[2],nullptr,0);
- const bool scattered=dense||unaligned||alias_remap||std::strcmp(argv[3],"fragmented")==0;
+ const bool scattered=dense||unaligned||alias_remap||gpu_readback||std::strcmp(argv[3],"fragmented")==0;
  if(!mapped_bytes||mapped_bytes%gw::kSlotBytes||!frames||(!scattered&&std::strcmp(argv[3],"contiguous")))return 2;
  try {
  os::set_write_tracking(false); gw::reset_for_testing();gw::set_enabled(true);
@@ -108,6 +110,14 @@ int main(int argc,char** argv) {
   else if(!com::write_guest(cpu+at,value))throw std::runtime_error("write failed");
   gpu::CommandEncoder e;const auto t=std::chrono::steady_clock::now();count_allocations.store(true,std::memory_order_relaxed);flush(e);count_allocations.store(false,std::memory_order_relaxed);
   ms+=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-t).count();
+  if(gpu_readback){
+   // The browser GPU test replays the exact production flush packets, in order.
+   static constexpr char hex[]="0123456789abcdef";
+   std::string line="PACKET ";line.reserve(7+2*e.size());
+   const auto* p=static_cast<const uint8_t*>(e.data());
+   for(size_t k=0;k<e.size();++k){line.push_back(hex[p[k]>>4]);line.push_back(hex[p[k]&15]);}
+   std::puts(line.c_str());
+  }
   // Wasm linear memory cannot shrink; sampling after each flush catches growth from malloc,
   // realloc and any other source, including allocations that bypass C++ operator new.
   linear_peak=std::max(linear_peak,linear_bytes());

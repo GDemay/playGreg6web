@@ -1,0 +1,116 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Synthetic fragmented Wasm upload readback</title>
+<script>
+'use strict';
+// The synthetic fixture prints the exact WriteBuffer packets from Device::flush_cpu_buffers.
+const packets = [];
+const messages = [];
+let fixture;
+const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
+function decode(hex) {
+  if (hex.length % 2 || !/^[0-9a-f]*$/.test(hex)) throw Error('invalid packet encoding');
+  const bytes = new Uint8Array(hex.length / 2);
+  for (let i = 0; i < bytes.length; ++i) bytes[i] = parseInt(hex.slice(2 * i, 2 * i + 2), 16);
+  return bytes;
+}
+async function runGpu() {
+  let worker;
+  try {
+    if (!navigator.gpu) throw Error('WebGPU unavailable');
+    const adapter = await navigator.gpu.requestAdapter();
+    if (!adapter) throw Error('WebGPU adapter unavailable');
+    if (!fixture.correct || packets.length !== 8) throw Error('fixture or packet count failed');
+    const size = 2 * 1024 * 1024;
+    let id;
+    for (let i = 0; i < packets.length; ++i) {
+      const packet = packets[i];
+      const view = new DataView(packet.buffer, packet.byteOffset, packet.byteLength);
+      if (packet.length !== 8 + 16 + 4096 || view.getUint16(0, true) !== 4 ||
+          view.getUint32(4, true) !== 16 + 4096) throw Error('unexpected WriteBuffer packet');
+      const packetId = view.getUint32(8, true);
+      if (id === undefined) id = packetId;
+      if (packetId !== id || view.getUint32(12, true) !== i * 65536 + 4096 ||
+          view.getUint32(16, true) !== 4096) throw Error('write id, offset, or order differs');
+    }
+    const shared = new SharedArrayBuffer(size + 4096);
+    const canvas = new OffscreenCanvas(4, 4);
+    const variant = new URL(location.href).searchParams.get('variant');
+    worker = new Worker(`/${variant}/workers/wgpu_worker.js`);
+    worker.onmessage = event => messages.push(event.data);
+    worker.onerror = event => messages.push({error: event.message});
+    worker.postMessage({init: true, canvas, width: 4, height: 4, enableSwapchain: false}, [canvas]);
+    let deadline = Date.now() + 30000;
+    while (!messages.some(m => m.ready) && Date.now() < deadline) await delay(25);
+    if (!messages.some(m => m.ready)) throw Error('GPU worker did not become ready');
+    worker.postMessage({type: 'attach-guest-memory', buffer: shared});
+
+    // Create a matching zero-initialized GPU buffer, replay every captured production packet,
+    // then use the worker's readback opcode. No Present is sent.
+    const length = 24 + packets.reduce((n, packet) => n + packet.length, 0) + 48;
+    const commands = new ArrayBuffer(length);
+    const view = new DataView(commands);
+    const bytes = new Uint8Array(commands);
+    view.setUint16(0, 3, true); view.setUint32(4, 16, true);
+    view.setUint32(8, id, true); view.setUint32(12, 12, true); view.setBigUint64(16, BigInt(size), true);
+    let offset = 24;
+    for (const packet of packets) { bytes.set(packet, offset); offset += packet.length; }
+    view.setUint16(offset, 39, true); view.setUint32(offset + 4, 40, true);
+    view.setUint32(offset + 8, 1, true); view.setUint32(offset + 12, id, true);
+    view.setBigUint64(offset + 16, 0n, true); view.setBigUint64(offset + 24, BigInt(size), true);
+    view.setBigUint64(offset + 32, 1024n, true); view.setBigUint64(offset + 40, 64n, true);
+    worker.postMessage({cmdBuffer: commands}, [commands]);
+    const done = new Int32Array(shared, 64, 1);
+    deadline = Date.now() + 30000;
+    while (Atomics.load(done, 0) !== 1 && Date.now() < deadline) await delay(20);
+    if (Atomics.load(done, 0) !== 1) throw Error('GPU readback timed out');
+
+    // Independent oracle: each of eight different slots received one 32-bit value. Check every
+    // byte, including untouched zeroes, so a dropped or misdirected write cannot pass.
+    const actual = new Uint8Array(shared, 1024, size);
+    for (let i = 0; i < size; ++i) {
+      const relative = i - 4096;
+      const frame = relative >= 0 && relative % 65536 === 0 ? relative / 65536 : -1;
+      const expected = frame >= 0 && frame < 8 ? frame + 1 : 0;
+      if (actual[i] !== expected) throw Error(`GPU readback mismatch at byte ${i}`);
+    }
+    worker.postMessage({type: 'request-gpu-stats'});
+    deadline = Date.now() + 10000;
+    while (!messages.some(m => m.type === 'gpu-stats') && Date.now() < deadline) await delay(20);
+    const report = messages.find(m => m.type === 'gpu-stats');
+    if (!report || !report.stats) throw Error('missing GPU worker stats');
+    const stats = report.stats;
+    const zeroFields = ['validationErrorCount', 'deviceLostCount', 'skippedDrawCount',
+      'fallbackDrawCount', 'computeDispatches', 'asyncShaderPendingCount',
+      'pendingRangedPipelinesCount', 'fallbackSamplerBindingsSynthesized'];
+    for (const field of zeroFields) if (stats[field] !== 0) throw Error(`${field}: ${stats[field]}`);
+    const errors = messages.filter(m => m.error || m.type === 'device-lost');
+    if (errors.length) throw Error(`worker errors: ${JSON.stringify(errors)}`);
+    window.result = {
+      correct: true, bytes: size, flushes: packets.length, uploadedBytes: 8 * 4096,
+      compared_bytes: fixture.compared_bytes, digest: fixture.digest, readbackDone: Atomics.load(done, 0),
+      adapter: adapter.info ? {vendor: adapter.info.vendor, architecture: adapter.info.architecture} : null,
+      stats: Object.fromEntries(zeroFields.map(field => [field, stats[field]])), errors
+    };
+  } catch (error) {
+    window.result = {correct: false, error: String(error), messages: messages.slice(-5)};
+  } finally {
+    if (worker) worker.terminate();
+  }
+}
+var Module = {
+  arguments: ['2', '8', 'fragmented-gpu-readback'],
+  print: value => {
+    try {
+      if (value.startsWith('PACKET ')) packets.push(decode(value.slice(7)));
+      else { fixture = JSON.parse(value); runGpu(); }
+    } catch (error) { window.result = {correct: false, error: String(error)}; }
+  },
+  printErr: value => console.error(value),
+  onAbort: error => { window.result = {correct: false, error: String(error)}; }
+};
+const variant = new URL(location.href).searchParams.get('variant');
+const script = document.createElement('script');
+script.src = `/${variant}/test_fragmented_buffer_flush.js`;
+document.head.appendChild(script);
+</script>
