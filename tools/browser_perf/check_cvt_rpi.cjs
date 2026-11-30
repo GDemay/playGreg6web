@@ -2,17 +2,31 @@
 // Synthetic RDNA2 -> production translator -> Chrome WebGPU -> GPU readback.
 // Usage: node tools/browser_perf/check_cvt_rpi.cjs /path/to/chrome [vop1|vop3|abs|neg|absneg|special]
 // Requires Node 24+, Cargo and a working WebGPU adapter. No game data is used.
+// For `special`, build the old-path shader with a separate checkout of the
+// upstream baseline 5a78bf8f5812add36b89c610bc030293e13ffb97. Copy the
+// same synthetic fixture there, then run:
+//   cp shaders/examples/cvt_rpi_probe.rs "$PG6_BASELINE_TREE/shaders/examples/"
+//   CARGO_TARGET_DIR="$PG6_BASELINE_TARGET" cargo run -q --manifest-path "$PG6_BASELINE_TREE/Cargo.toml" -p playgta6-shaders --example cvt_rpi_probe -- original > "$PG6_RPI_BASELINE_WGSL"
+//   PG6_RPI_BASELINE_WGSL="$PG6_RPI_BASELINE_WGSL" node tools/browser_perf/check_cvt_rpi.cjs /path/to/chrome special
+// Never use a candidate-built `original` shader as the historical oracle:
+// another instruction's lowering may have changed since that baseline.
+// The independent Apple Metal run observed baseline SHA-256
+// 4c76737baaf44a8c57e954cf378f7ce3c91ce943dba1691caf0957922bb2dfac;
+// generated text can vary with the compiler build, so verify provenance too.
 const fs = require('node:fs');
 const http = require('node:http');
 const os = require('node:os');
 const path = require('node:path');
 const { spawn, execFileSync } = require('node:child_process');
+const { createHash } = require('node:crypto');
 const chrome = process.argv[2];
 if (!chrome) throw new Error('Provide Chrome executable path');
 const root = path.resolve(__dirname, '../..');
 const mode = process.argv[3] || 'vop1';
 if (!['vop1', 'vop3', 'abs', 'neg', 'absneg', 'special'].includes(mode)) throw Error('invalid conversion mode');
-const modes = mode === 'special' ? ['vop1', 'original'] : [mode];
+const baselinePath = mode === 'special' ? process.env.PG6_RPI_BASELINE_WGSL : null;
+if (mode === 'special' && !baselinePath) throw Error('For special, set PG6_RPI_BASELINE_WGSL to the independently built pinned-baseline old-path shader');
+const modes = mode === 'special' ? ['vop1'] : [mode];
 const sources = Object.fromEntries(modes.map(m => [m, execFileSync('cargo', ['run', '-q', '-p', 'playgta6-shaders', '--example', 'cvt_rpi_probe', '--', m], {cwd: root, encoding: 'utf8'})]));
 // Values near half-integer ties and selected exponents. The oracle performs
 // the f32-to-f64 promotion before adding 0.5, avoiding shader f32 rounding.
@@ -45,6 +59,12 @@ words = words.filter(b => modified(b) >= -2147483648 && modified(b) <= 214748352
 if (mode === 'special') words = [0x7f800000, 0xff800000, 0x7fc00000, 0xffc00000,
   0x7f800001, 0xff800001, 0x4f000000, 0xcf000001, 0x7f7fffff, 0xff7fffff];
 const expected = mode === 'special' ? null : words.map(b => Math.floor(modified(b) + 0.5));
+
+let baselineSha256 = null;
+if (mode === 'special') {
+  sources.original = fs.readFileSync(baselinePath, 'utf8');
+  baselineSha256 = createHash('sha256').update(sources.original).digest('hex');
+}
 
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 async function main() {
@@ -123,7 +143,7 @@ async function main() {
     const actual = value.outputs[mode === 'special' ? 'vop1' : mode];
     const oracle = mode === 'special' ? value.outputs.original : expected;
     const mismatches = actual.flatMap((v, i) => v === oracle[i] ? [] : [{i, bits: words[i].toString(16), actual: v, expected: oracle[i]}]);
-    console.log(JSON.stringify({adapter: value.adapter, mode, count: actual.length, mismatches, lost: value.lost, uncaptured: value.uncaptured}));
+    console.log(JSON.stringify({adapter: value.adapter, mode, count: actual.length, mismatches, lost: value.lost, uncaptured: value.uncaptured, ...(baselineSha256 ? {baselineSha256} : {})}));
     if (actual.length !== words.length) throw Error(`${mode}: unexpected GPU readback size`);
     if (mismatches.length) throw new Error(`${mode}: GPU readback differs from the ${mode === 'special' ? 'old path' : 'independent oracle'}`);
   } finally {

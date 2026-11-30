@@ -1270,6 +1270,22 @@ void test_backpressure_and_leaks() {
     CHECK(st.requests_completed == 1000);
     CHECK(st.submits > 100);  // auto-submits when an enqueue finds the queue full
 
+    // The final status can complete before the worker drops its queue reference.
+    // Nothing is enqueued after that status, and the worker clears the batch's
+    // file/status references before dropping the queue. Wait for the guest to
+    // hold the sole queue reference while the scheduler is still running.
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    bool queue_idle = false;
+    do {
+        fx.vcall(queue, 1);  // AddRef: keep the guest's reference throughout the probe.
+        if (fx.vcall(queue, 2) == 1) {
+            queue_idle = true;
+            break;
+        }
+        std::this_thread::yield();
+    } while (std::chrono::steady_clock::now() < deadline);
+    CHECK(queue_idle);
+
     CHECK(fx.vcall(status, 2) == 0);
     CHECK(fx.vcall(queue, 2) == 0);
     CHECK(fx.vcall(file, 2) == 0);
