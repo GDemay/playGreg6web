@@ -3,12 +3,16 @@
 // Usage: node tools/browser_perf/check_cvt_rpi.cjs /path/to/chrome [vop1|vop3|abs|neg|absneg|special]
 // Requires Node 24+, Cargo and a working WebGPU adapter. No game data is used.
 // For `special`, build the old-path shader with a separate checkout of the
-// pinned baseline. Copy the same synthetic fixture there, then run:
+// pinned baseline e5fb84e3cc87cfb7e9eedd7b4fd018a5e3187d76. Copy the
+// same synthetic fixture there, then run:
 //   cp shaders/examples/cvt_rpi_probe.rs "$PG6_BASELINE_TREE/shaders/examples/"
 //   CARGO_TARGET_DIR="$PG6_BASELINE_TARGET" cargo run -q --manifest-path "$PG6_BASELINE_TREE/Cargo.toml" -p playgta6-shaders --example cvt_rpi_probe -- original > "$PG6_RPI_BASELINE_WGSL"
 //   PG6_RPI_BASELINE_WGSL="$PG6_RPI_BASELINE_WGSL" node tools/browser_perf/check_cvt_rpi.cjs /path/to/chrome special
 // Never use a candidate-built `original` shader as the historical oracle:
 // another instruction's lowering may have changed since that baseline.
+// The independent Apple Metal run observed baseline SHA-256
+// 4c76737baaf44a8c57e954cf378f7ce3c91ce943dba1691caf0957922bb2dfac;
+// generated text can vary with the compiler build, so verify provenance too.
 const fs = require('node:fs');
 const http = require('node:http');
 const os = require('node:os');
