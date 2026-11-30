@@ -90,15 +90,22 @@ admission mechanism and ABI encoding open for joint review.
 
 ## Reproduce the baseline findings
 
-On a clean checkout of the commit above, activate Emscripten 4.0.10 and set
-`CHROME` to a WebGPU-capable Chrome executable. The probes require Node 24+.
-They use only generated synthetic 4-byte buffers and 1×1 textures; they load the
-checkout's actual loader and GPU worker. All output and build files go to a
-scratch directory. Their success means the *baseline defect was reproduced*,
-not that readback behavior is correct.
+Run from the root of a clean checkout of this proposal's exact review head,
+which contains `tools/readback_probes/`. The pinned production baseline
+`873255a13a165895fc48430a856dac9f7fb78ea4` does not itself contain those probe
+files. The first command below verifies that the proposal checkout's production
+runtime and web sources are unchanged from that baseline. Activate Emscripten
+4.0.10 and set `CHROME` to a WebGPU-capable Chrome executable. The probes
+require Node 24+. They use only synthetic 4-byte buffers and 1×1 textures and
+load that checkout's actual loader and GPU worker. All output and build files
+go to a scratch directory. Their success means the *baseline defect was
+reproduced*, not that readback behavior is correct.
 
 ```sh
 : "${CHROME:?Set CHROME to the Chrome executable}"
+BASELINE=873255a13a165895fc48430a856dac9f7fb78ea4
+git diff --exit-code "$BASELINE" -- runtime web
+test -r tools/readback_probes/wasm_order.cpp && test -r tools/readback_probes/sentinel.cpp
 scratch=$(mktemp -d)
 emcmake cmake -S runtime -B "$scratch/wasm-build" -G Ninja \
   -DCMAKE_BUILD_TYPE=Release -DPLAYGTA6_WASM_TESTS=ON -DPLAYGTA6_OPUS=OFF
