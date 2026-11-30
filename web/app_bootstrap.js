@@ -134,6 +134,25 @@ export {
   shouldRelaunchGuest,
 };
 
+const SIDE_MODULE_HOOKS = Object.freeze([
+  'setSideModules',
+  'updateSideModules',
+  'onSideModulesDiscovered',
+  'recordSideModules',
+  'setSplitModuleInfo',
+  'updateSplitModuleStatus',
+]);
+const FAST_BOOT_PLAN_HOOKS = Object.freeze(['setFastBootPlan', 'updateFastBootPlan']);
+
+function hasOwnKeys(obj) {
+  for (const key in obj) {
+    if (Object.prototype.hasOwnProperty.call(obj, key)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 /**
  * Bootstraps all core browser client subsystems for playgta6web and wires them into
  * a single testable `PlayGta6AppHandle`.
@@ -269,6 +288,21 @@ export function bootstrapPlayGta6App(options = {}) {
             : ''
         : '';
   const parsedUrlOptions = parseBootUrlOptions(rawUrlSearch);
+  // The boot launcher sets ramProfile=low. Restrict it to the profiles supported
+  // by both GPU resource owners before crossing the worker boundary.
+  const memoryProfile = (() => {
+    try {
+      const qs = String(rawUrlSearch || '');
+      const q = qs.indexOf('?');
+      const params = new URLSearchParams(q >= 0 ? qs.slice(q + 1) : qs);
+      const raw = options.memoryProfile ?? getQueryParamInsensitive(params, 'ramProfile');
+      const name = typeof raw === 'string' ? raw.trim().toLowerCase() : '';
+      return ['default', 'balanced', 'high', 'low', 'low-ram', '16gb'].includes(name)
+        ? name : null;
+    } catch {
+      return null;
+    }
+  })();
   const parsedSplashHold = parseSplashHoldQuery(rawUrlSearch);
   const initialPerfResolution = resolveBootstrapPerfProfile({
     options,
@@ -520,34 +554,43 @@ export function bootstrapPlayGta6App(options = {}) {
   }
 
   function resolveSanitizedPreferredShaderPackUrl() {
-    const candidates = [
-      state.startOverrideShaderPackUrl,
-      explicitShaderPackUrl,
-      state.loaderTelemetry.preferredShaderPackUrl,
-      state.latestDiscoveredBootAssets.shaderPackUrl,
-      DEFAULT_SHADER_PACK_URL,
-    ];
-    for (let i = 0; i < candidates.length; i += 1) {
-      const clean = sanitizeTelemetryUrl(candidates[i]);
-      if (clean) {
-        return clean;
-      }
-    }
-    return DEFAULT_SHADER_PACK_URL;
+    let clean = sanitizeTelemetryUrl(state.startOverrideShaderPackUrl);
+    if (clean) return clean;
+    clean = sanitizeTelemetryUrl(explicitShaderPackUrl);
+    if (clean) return clean;
+    clean = sanitizeTelemetryUrl(state.loaderTelemetry.preferredShaderPackUrl);
+    if (clean) return clean;
+    clean = sanitizeTelemetryUrl(state.latestDiscoveredBootAssets.shaderPackUrl);
+    if (clean) return clean;
+    clean = sanitizeTelemetryUrl(DEFAULT_SHADER_PACK_URL);
+    return clean || DEFAULT_SHADER_PACK_URL;
   }
 
+  let cachedWinHudController = undefined;
+  let cachedHudTargets = null;
+
   function resolveHudTargets() {
-    const targets = [];
-    const pushUnique = (candidate) => {
-      if (candidate && typeof candidate === 'object' && !targets.includes(candidate)) {
-        targets.push(candidate);
-      }
-    };
-    pushUnique(hud);
-    pushUnique(options.hudController);
-    if (windowObj && typeof windowObj === 'object') {
-      pushUnique(windowObj.playgta6HudController);
+    const winCtrl =
+      windowObj && typeof windowObj === 'object' ? windowObj.playgta6HudController : null;
+    if (cachedHudTargets !== null && winCtrl === cachedWinHudController) {
+      return cachedHudTargets;
     }
+    cachedWinHudController = winCtrl;
+    const targets = [];
+    if (hud && typeof hud === 'object') {
+      targets.push(hud);
+    }
+    if (
+      options.hudController &&
+      typeof options.hudController === 'object' &&
+      !targets.includes(options.hudController)
+    ) {
+      targets.push(options.hudController);
+    }
+    if (winCtrl && typeof winCtrl === 'object' && !targets.includes(winCtrl)) {
+      targets.push(winCtrl);
+    }
+    cachedHudTargets = targets;
     return targets;
   }
 
@@ -575,35 +618,13 @@ export function bootstrapPlayGta6App(options = {}) {
     });
 
     if (state.session) {
-      invokeFirstHook(
-        state.session,
-        [
-          'setSideModules',
-          'updateSideModules',
-          'onSideModulesDiscovered',
-          'recordSideModules',
-          'setSplitModuleInfo',
-          'updateSplitModuleStatus',
-        ],
-        payload
-      );
+      invokeFirstHook(state.session, SIDE_MODULE_HOOKS, payload);
     }
 
     const hudTargets = resolveHudTargets();
     for (let i = 0; i < hudTargets.length; i += 1) {
       const target = hudTargets[i];
-      const handled = invokeFirstHook(
-        target,
-        [
-          'setSideModules',
-          'updateSideModules',
-          'onSideModulesDiscovered',
-          'recordSideModules',
-          'setSplitModuleInfo',
-          'updateSplitModuleStatus',
-        ],
-        payload
-      );
+      const handled = invokeFirstHook(target, SIDE_MODULE_HOOKS, payload);
       if (!handled && target === hud && typeof target.updateMetrics === 'function') {
         try {
           target.updateMetrics({ sideModuleCount: count, sideModuleUrls: urls.slice() });
@@ -625,7 +646,7 @@ export function bootstrapPlayGta6App(options = {}) {
     const fromAssets = extractBootAssetUrls(payload.assets);
     const fromStatus = extractBootAssetUrls(payload.status || payload.serverStatus);
     const merged = { ...fromDirect, ...fromAssets, ...fromStatus };
-    if (Object.keys(merged).length > 0) {
+    if (hasOwnKeys(merged)) {
       state.latestDiscoveredBootAssets = { ...state.latestDiscoveredBootAssets, ...merged };
       if (merged.sideModuleUrls !== undefined || merged.sideModuleCount !== undefined) {
         notifySideModulePreflight(state.latestDiscoveredBootAssets);
@@ -683,6 +704,7 @@ export function bootstrapPlayGta6App(options = {}) {
       ...fromLaunchStatus,
     };
     const fields = {
+      ...(memoryProfile ? { memoryProfile } : {}),
       bootBase: explicitBootBase || merged.bootBase || defaultBootBase,
       gameBase: explicitGameBase || merged.gameBase || defaultGameBase,
       shaderPackUrl:
@@ -1263,11 +1285,13 @@ export function bootstrapPlayGta6App(options = {}) {
         : resolvedPgimOpfsCache === true && storageObj
           ? storageObj
           : undefined;
+  let ownsPgimPreloader = false;
   const pgimPreloader =
     options.pgimPreloader !== undefined
       ? options.pgimPreloader
       : typeof PgimPreloaderCtor === 'function'
-        ? new PgimPreloaderCtor({
+        ? ((ownsPgimPreloader = true),
+          new PgimPreloaderCtor({
             ...buildPreloaderStreamOptions(baseStreamConfig, baseStreamExplicitDisabled),
             ...pgimPreloaderOptions,
             ...(resolvedPgimOpfsCache !== undefined ? { opfsCache: resolvedPgimOpfsCache } : {}),
@@ -1285,7 +1309,7 @@ export function bootstrapPlayGta6App(options = {}) {
               : {}),
             nowFn: pgimPreloaderOptions.nowFn || now,
             fetchImpl: fetchImpl || undefined,
-          })
+          }))
         : null;
 
   const BootOrchestratorCtor =
@@ -1683,7 +1707,7 @@ export function bootstrapPlayGta6App(options = {}) {
       : createCapabilityProbe({ windowObj, navigatorObj, webgpuAdapterFactory });
 
   const fallbackReclaimHooks = new Set();
-  const reclaimUnregisters = [];
+  const reclaimUnregisters = new Set();
 
   const userMemoryReclaimHooks = [];
   if (typeof options.onMemoryReclaim === 'function') {
@@ -1905,8 +1929,17 @@ export function bootstrapPlayGta6App(options = {}) {
       return () => {};
     }
     if (state.session && typeof state.session.registerReclaimHook === 'function') {
-      const unregister = state.session.registerReclaimHook(hook);
-      reclaimUnregisters.push(unregister);
+      const innerUnregister = state.session.registerReclaimHook(hook);
+      let active = true;
+      const unregister = () => {
+        if (!active) return;
+        active = false;
+        reclaimUnregisters.delete(unregister);
+        if (typeof innerUnregister === 'function') {
+          innerUnregister();
+        }
+      };
+      reclaimUnregisters.add(unregister);
       return unregister;
     }
     fallbackReclaimHooks.add(hook);
@@ -1914,9 +1947,10 @@ export function bootstrapPlayGta6App(options = {}) {
     const unregister = () => {
       if (!active) return;
       active = false;
+      reclaimUnregisters.delete(unregister);
       fallbackReclaimHooks.delete(hook);
     };
-    reclaimUnregisters.push(unregister);
+    reclaimUnregisters.add(unregister);
     return unregister;
   }
 
@@ -2106,9 +2140,11 @@ export function bootstrapPlayGta6App(options = {}) {
     state.latestQuotaEviction = null;
 
     const planOpts = {};
+    let hasPlanOpts = false;
     const rawMemory = diagnosticsCtrl.readRawPerformanceMemory();
     if (rawMemory) {
       planOpts.memory = rawMemory;
+      hasPlanOpts = true;
     }
     if (
       navigatorObj &&
@@ -2118,14 +2154,14 @@ export function bootstrapPlayGta6App(options = {}) {
       navigatorObj.deviceMemory > 0
     ) {
       planOpts.deviceMemoryGb = navigatorObj.deviceMemory;
+      hasPlanOpts = true;
     }
 
     let rawPlan = null;
     try {
-      rawPlan =
-        Object.keys(planOpts).length > 0
-          ? await storageManager.getFastBootPlan(planOpts)
-          : await storageManager.getFastBootPlan();
+      rawPlan = hasPlanOpts
+        ? await storageManager.getFastBootPlan(planOpts)
+        : await storageManager.getFastBootPlan();
     } catch {
       return null;
     }
@@ -2172,11 +2208,7 @@ export function bootstrapPlayGta6App(options = {}) {
     if (!state.destroyed) {
       const hudTargets = resolveHudTargets();
       for (let i = 0; i < hudTargets.length; i += 1) {
-        invokeFirstHook(
-          hudTargets[i],
-          ['setFastBootPlan', 'updateFastBootPlan'],
-          state.latestFastBootPlan
-        );
+        invokeFirstHook(hudTargets[i], FAST_BOOT_PLAN_HOOKS, state.latestFastBootPlan);
       }
     }
 
@@ -2243,6 +2275,15 @@ export function bootstrapPlayGta6App(options = {}) {
         pickBootUrl(options.preferredShaderPackUrl, options.shaderPackUrl)
       );
       const bootResult = await state.bootOrchestrator.start();
+      if (state.destroyed) {
+        return {
+          ok: false,
+          destroyed: true,
+          state: SESSION_STATE.STOPPED,
+          mode: SESSION_MODE.NONE,
+          error: new Error('PlayGta6AppHandle has been destroyed'),
+        };
+      }
       recordDiscoveredBootAssets(bootResult);
       if (lastBootSessionResult) {
         if (lastBootSessionResult.serverStatus) {
@@ -2316,15 +2357,22 @@ export function bootstrapPlayGta6App(options = {}) {
     }
 
     state.destroyed = true;
+    cachedHudTargets = null;
+    cachedWinHudController = undefined;
+    pendingStartOpts = undefined;
+    lastBootSessionResult = null;
     destroyPromise = (async () => {
       audioRingMgr.destroy();
 
-      while (reclaimUnregisters.length > 0) {
-        const unregister = reclaimUnregisters.pop();
-        try {
-          unregister();
-        } catch {
-          // Ignore reclaim hook unregister errors.
+      if (reclaimUnregisters.size > 0) {
+        const pendingUnregisters = Array.from(reclaimUnregisters);
+        reclaimUnregisters.clear();
+        for (let i = pendingUnregisters.length - 1; i >= 0; i -= 1) {
+          try {
+            pendingUnregisters[i]();
+          } catch {
+            // Ignore reclaim hook unregister errors.
+          }
         }
       }
       fallbackReclaimHooks.clear();
@@ -2409,6 +2457,14 @@ export function bootstrapPlayGta6App(options = {}) {
       }
 
       try {
+        if (ownsPgimPreloader && pgimPreloader && typeof pgimPreloader.dispose === 'function') {
+          pgimPreloader.dispose();
+        }
+      } catch {
+        // Ignore teardown errors.
+      }
+
+      try {
         if (ownsSplashOverlay && splashOverlay && typeof splashOverlay.destroy === 'function') {
           splashOverlay.destroy();
         }
@@ -2416,6 +2472,7 @@ export function bootstrapPlayGta6App(options = {}) {
         // Ignore teardown errors.
       }
 
+      syncCrashReporterDiagnosticsRef = null;
       while (crashReporterCleanupFns.length > 0) {
         const cleanup = crashReporterCleanupFns.pop();
         try {

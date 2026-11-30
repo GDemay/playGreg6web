@@ -4,9 +4,10 @@
 //
 // Copies into CPU-visible memory (readback-heap buffers, texture regions copied into a placed
 // footprint), occlusion queries, GPU pass timestamps, and compute readbacks (auto-exposure / GPU
-// culling) become ReadbackBuffer / ReadbackTexture packets (playgta6_abi.h). The consumer runs
-// them in stream order, writes the bytes into guest memory and then adds 1 to a u32 completion
-// counter this gate owns. Fences are signalled on the CPU at submission (CommandQueue::Signal), so
+// culling) become ReadbackBuffer / ReadbackTexture packets (playgta6_abi.h). The existing u32
+// completion counter assumes the consumer delivers these writes in stream order. Async consumer
+// maps can settle out of order; producer-side ordering alone does not fix that separate ABI gap.
+// Fences are signalled on the CPU at submission (CommandQueue::Signal), so
 // without a hold the title would see a fence complete before its read-back data arrived.
 //
 // The gate counts the read-backs it issued and tracks bounded ring metadata per readback kind so
@@ -18,8 +19,8 @@
 // (DeviceOptions::fence_publish_lag) apply unchanged afterwards: this is an extra hold in front of
 // them, not a change to them.
 //
-// A held signal is only ever released by the consumer's completion: nothing is published before the
-// bytes landed. `timeout` is a diagnostic: a signal held longer logs a loud warning once and is
+// A held signal is released only when its assumed ordered completions arrive. `timeout` is a
+// diagnostic: a signal held longer logs a loud warning once and is
 // counted (ReadbackTimeouts), but stays held. Builds without a consumer construct the gate with
 // hold = false, so they never park.
 
@@ -226,11 +227,18 @@ private:
         const size_t ring_capacity_;
         const bool hold_;
         alignas(8) std::atomic<uint32_t> done_{0};
+        // Lock-free mirrors of hot idle-check state (updated under mutex_, read on park/poll/is_complete).
+        std::atomic<uint64_t> fast_issued_{0};
+        std::atomic<uint64_t> fast_reconciled_{0};
+        std::atomic<uint64_t> fast_parked_or_releasing_{0};
+        std::atomic<uint32_t> fast_done_last_{0};
+        // Covers unnumbered reservations and sticky failures that fast_issued_ cannot represent.
+        std::atomic<bool> fast_reservation_barrier_{false};
         mutable std::mutex mutex_;
         std::condition_variable cv_;
         bool stop_ = false;
         bool releasing_ = false;
-        bool poller_configuration_closed_ = false;
+        std::atomic<bool> poller_configuration_closed_{false};
         bool poller_disabled_for_testing_ = false;
         std::thread::id releasing_thread_{};
         uint64_t wake_gen_ = 0;
@@ -254,17 +262,28 @@ private:
         std::array<uint64_t, kKindCount> issued_by_kind_{};
         std::array<uint64_t, kKindCount> completed_by_kind_{};
         std::array<uint64_t, kKindCount> bytes_by_kind_{};
-        std::vector<ReadbackSlot> ring_;          // fixed-size metadata ring indexed by seq % ring_capacity_
-        std::deque<PendingRange> ranges_;         // issued, not yet marked written
+        std::vector<ReadbackSlot> ring_;            // fixed-size metadata ring indexed by seq % ring_capacity_
+        std::deque<PendingRange> ranges_;           // issued, not yet marked written
         std::vector<std::shared_ptr<SubmissionTicket>> preparing_; // not yet numbered submissions
-        std::deque<ReadbackSlot> completed_ring_; // bounded FIFO of newly completed slots for drain_completed_slots
+        std::vector<ReadbackSlot> completed_ring_;  // fixed-size circular FIFO for drain_completed_slots
+        size_t completed_head_ = 0;
+        size_t completed_count_ = 0;
         std::deque<Parked> parked_;
 
         State(bool hold, std::chrono::milliseconds timeout, size_t ring_capacity)
-            : timeout_(timeout), ring_capacity_(ring_capacity), hold_(hold), ring_(ring_capacity) {}
+            : timeout_(timeout),
+              ring_capacity_(ring_capacity),
+              hold_(hold),
+              ring_(ring_capacity),
+              completed_ring_(ring_capacity) {}
     };
     static void discard_failed_parked(State& st, std::unique_lock<std::mutex>& lock,
                                       const std::shared_ptr<SubmissionTicket>& ticket);
+    static void sync_parked_atomic_locked(State& st) noexcept {
+        st.fast_parked_or_releasing_.store(
+            static_cast<uint64_t>(st.parked_.size()) + (st.releasing_ ? 1ull : 0ull),
+            std::memory_order_release);
+    }
     static uint64_t peek_completed_locked(const State& st);
     static uint64_t completed_locked(State& st);
     static ReadbackSlot issue_slot_locked(State& st, uint64_t done, uint64_t guest_va, uint64_t bytes,

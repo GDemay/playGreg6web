@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <mutex>
 #include <thread>
 #include <vector>
 
@@ -381,6 +382,110 @@ void test_gate_submission_wraps_32_bit_sequence() {
     CHECK(signalled.load());
     CHECK(gate.completed_count() == 0x100000000ULL);
 }
+
+void test_gate_idle_fast_paths_respect_batch_and_failure() {
+    using Gate = d3d12_guest::ReadbackGate;
+    Gate gate(/*hold=*/true, std::chrono::milliseconds(5000));
+    auto ticket = gate.reserve_submission();
+    std::atomic<unsigned> callbacks{0};
+    std::vector<Gate::SubmissionIssue> issues(1);
+    issues[0].on_complete = [&] { callbacks.fetch_add(1); };
+    std::vector<std::function<void()>> retired;
+    CHECK(issue_submission(gate, ticket, issues, retired));
+    reinterpret_cast<std::atomic<uint32_t>*>(gate.done_address())->fetch_add(1);
+    gate.poll(); // No parked signal: the fast path must still reconcile batch-issued work.
+    CHECK(callbacks.load() == 1 && gate.is_complete(1));
+
+    Gate failed(/*hold=*/true, std::chrono::milliseconds(5000));
+    failed.fail_unreserved_submission();
+    bool released = false;
+    CHECK(failed.park([&] { released = true; }));
+    CHECK(!released && failed.stats().signals_pending == 0);
+}
+
+// Exercises ReadbackGate lock-free idle park/poll/is_complete fast paths, fixed-size circular
+// completed_ring_ wraparound, 32-bit sequence wraparound, and concurrent park/release FIFO order.
+void test_readback_gate_fast_paths_and_ring_wrap() {
+    d3d12_guest::ReadbackGate gate(/*hold=*/true, std::chrono::milliseconds(5000), /*ring_capacity=*/16);
+    auto* done = reinterpret_cast<std::atomic<uint32_t>*>(gate.done_address());
+
+    // 1. Idle fast path: park() returns false and poll() returns 0 with zero readbacks issued.
+    bool ran = false;
+    CHECK(!gate.park([&] { ran = true; }));
+    CHECK(!ran);
+    CHECK(gate.poll() == 0);
+    CHECK(gate.is_complete(0));
+    CHECK(!gate.is_complete(1));
+
+    // 2. Issue 24 readbacks (> ring_capacity 16), complete them all, verify circular completed_ring_
+    //    retains the newest 16 in exact FIFO order and lock-free is_complete() returns true.
+    for (uint32_t i = 1; i <= 24; ++i) {
+        const uint64_t seq = gate.issue64(0, 64, d3d12_guest::ReadbackKind::ComputeReadback, i);
+        CHECK(seq == i);
+    }
+    CHECK(gate.pending_count() == 24);
+    CHECK(!gate.is_complete(1));
+    done->fetch_add(24, std::memory_order_release);
+    CHECK(gate.try_poll_slot(24));
+    CHECK(gate.is_complete(1));
+    CHECK(gate.is_complete(24));
+    CHECK(gate.pending_count() == 0);
+
+    // Partial drain (6 slots), then full drain (10 slots) -> total 16 newest (seq 9..24).
+    std::vector<d3d12_guest::ReadbackSlot> drained;
+    CHECK(gate.drain_completed_slots(&drained, 6) == 6);
+    CHECK(drained.size() == 6);
+    CHECK(gate.drain_completed_slots(&drained, 0) == 10);
+    CHECK(drained.size() == 16);
+    for (size_t i = 0; i < drained.size(); ++i) {
+        CHECK(drained[i].seq == 9u + i);
+        CHECK(drained[i].tag == 9u + i);
+        CHECK(drained[i].completed);
+    }
+    CHECK(gate.drain_completed_slots(nullptr, 0) == 0);
+
+    // Now completely idle again -> lock-free park() returns false!
+    CHECK(!gate.park([&] { ran = true; }));
+    CHECK(!ran);
+
+    // 3. 32-bit wraparound across 0xFFFFFFFF -> 0x100000000 with parked FIFO signals.
+    CHECK(gate.seed_sequence_for_testing(0xFFFFFFFEull));
+    const uint64_t w1 = gate.issue64(0, 16, d3d12_guest::ReadbackKind::Buffer, 101);
+    const uint64_t w2 = gate.issue64(0, 16, d3d12_guest::ReadbackKind::Buffer, 102);
+    const uint64_t w3 = gate.issue64(0, 16, d3d12_guest::ReadbackKind::Buffer, 103);
+    CHECK(w1 == 0xFFFFFFFFull && w2 == 0x100000000ull && w3 == 0x100000001ull);
+    struct Released { std::mutex mutex; std::vector<int> values; std::atomic<unsigned> count{0}; };
+    auto released = std::make_shared<Released>();
+    auto release = [released](int value) {
+        std::lock_guard<std::mutex> lock(released->mutex);
+        released->values.push_back(value);
+        released->count.fetch_add(1, std::memory_order_release);
+    };
+    CHECK(gate.park([release] { release(1); }));
+    CHECK(gate.park([release] { release(2); }));
+    {
+        std::lock_guard<std::mutex> lock(released->mutex);
+        CHECK(released->values.empty());
+    }
+    done->fetch_add(3, std::memory_order_release);
+    gate.notify();
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (released->count.load(std::memory_order_acquire) != 2 && std::chrono::steady_clock::now() < deadline) {
+        gate.poll();
+        std::this_thread::yield();
+    }
+    CHECK(gate.stats().signals_pending == 0);
+    CHECK(gate.is_complete(w3));
+    {
+        std::lock_guard<std::mutex> lock(released->mutex);
+        CHECK(released->values.size() == 2 && released->values[0] == 1 && released->values[1] == 2);
+    }
+
+    // Drain with null out pointer resets completed_count_ cleanly.
+    CHECK(gate.drain_completed_slots(nullptr, 2) == 2);
+    CHECK(gate.drain_completed_slots(nullptr, 0) == 1);
+    CHECK(gate.drain_completed_slots(nullptr, 0) == 0);
+}
 }  // namespace
 
 int main() {
@@ -395,6 +500,8 @@ int main() {
     test_gate_reservation_failure_without_consumer();
     test_gate_failed_handoff_does_not_retire_missing_readbacks();
     test_gate_submission_wraps_32_bit_sequence();
+    test_gate_idle_fast_paths_respect_batch_and_failure();
+    test_readback_gate_fast_paths_and_ring_wrap();
     if (g_failures != 0) {
         std::fprintf(stderr, "%d failure(s)\n", g_failures);
         return 1;

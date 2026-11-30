@@ -59,6 +59,7 @@ ReadbackGate::~ReadbackGate() {
         std::lock_guard<std::mutex> lock(state_->mutex_);
         state_->stop_ = true;
         dropped.swap(state_->parked_);
+        sync_parked_atomic_locked(*state_);
         if (poller_.joinable()) {
             poller_to_finish = std::move(poller_);
         }
@@ -102,6 +103,7 @@ ReadbackSlot ReadbackGate::issue_slot_locked(State& st, uint64_t done, uint64_t 
     range.tag = tag;
     range.on_complete = std::move(on_complete);
     const uint64_t seq = ++st.issued_;
+    st.fast_issued_.store(seq, std::memory_order_release);
     st.bytes_ += bytes;
     const size_t kidx = kind_index(kind);
     ++st.issued_by_kind_[kidx];
@@ -140,6 +142,7 @@ ReadbackSlot ReadbackGate::issue_slot_locked(State& st, uint64_t done, uint64_t 
 std::shared_ptr<ReadbackGate::SubmissionTicket> ReadbackGate::reserve_submission() {
     State& st = *state_;
     std::lock_guard<std::mutex> lock(st.mutex_);
+    st.fast_reservation_barrier_.store(true, std::memory_order_release);
     try {
         if (st.fail_reservation_) {
             st.fail_reservation_ = false;
@@ -163,6 +166,7 @@ std::shared_ptr<ReadbackGate::SubmissionTicket> ReadbackGate::reserve_submission
 void ReadbackGate::fail_unreserved_submission() {
     State& st = *state_;
     std::lock_guard<std::mutex> lock(st.mutex_);
+    st.fast_reservation_barrier_.store(true, std::memory_order_release);
     st.preparation_failed_ = true;
     ++st.preparation_failures_;
     count_work(Work::ReadbackPreparationFailures);
@@ -265,6 +269,7 @@ bool ReadbackGate::try_issue_submission(const std::shared_ptr<SubmissionTicket>&
     ticket->first_seq = st.issued_ - issues.size() + 1;
     ticket->last_seq = st.issued_;
     ticket->registered = true;
+    st.fast_issued_.store(st.issued_, std::memory_order_release);
     ++st.wake_gen_;
     st.cv_.notify_all();
     return true;
@@ -275,6 +280,9 @@ void ReadbackGate::finish_submission(const std::shared_ptr<SubmissionTicket>& ti
     std::lock_guard<std::mutex> lock(st.mutex_);
     ticket->handed_off = true;
     st.preparing_.erase(std::remove(st.preparing_.begin(), st.preparing_.end(), ticket), st.preparing_.end());
+    if (st.preparing_.empty() && !st.preparation_failed_ && !st.handoff_failed_.load(std::memory_order_acquire)) {
+        st.fast_reservation_barrier_.store(false, std::memory_order_release);
+    }
     ++st.wake_gen_;
     st.cv_.notify_all();
 }
@@ -306,6 +314,7 @@ void ReadbackGate::discard_failed_parked(State& st, std::unique_lock<std::mutex>
         if (first == st.parked_.end()) break;
         auto release = std::move(st.parked_.back().release);
         st.parked_.pop_back();
+        sync_parked_atomic_locked(st);
         lock.unlock();
         release = {};
         lock.lock();
@@ -374,6 +383,7 @@ uint64_t ReadbackGate::completed_locked(State& st) {
         ++st.done_wraps_;
     }
     st.done_last_ = v;
+    st.fast_done_last_.store(v, std::memory_order_release);
     const uint64_t raw = (st.done_wraps_ << 32) | static_cast<uint64_t>(v);
     const uint64_t limit = st.completion_limit_.load(std::memory_order_acquire);
     const uint64_t reported = std::max(std::min(raw, limit), st.reported_seen_);
@@ -408,13 +418,19 @@ uint64_t ReadbackGate::completed_locked(State& st) {
         finished.tag = r.tag;
         finished.ring_index = ridx;
         finished.completed = true;
-        if (st.completed_ring_.size() >= st.ring_capacity_) {
-            st.completed_ring_.pop_front();
+        if (st.completed_count_ >= st.ring_capacity_) {
+            st.completed_head_ = (st.completed_head_ + 1) % st.ring_capacity_;
+            --st.completed_count_;
         }
-        st.completed_ring_.push_back(finished);
+        const size_t tail = (st.completed_head_ + st.completed_count_) % st.ring_capacity_;
+        st.completed_ring_[tail] = finished;
+        ++st.completed_count_;
         st.seen_ = std::max(st.seen_, r.seq);
     }
     st.seen_ = std::max(st.seen_, done);
+    const uint64_t reconciled =
+        st.ranges_.empty() ? st.seen_ : (st.ranges_.front().seq > 0 ? st.ranges_.front().seq - 1 : 0);
+    st.fast_reconciled_.store(reconciled, std::memory_order_release);
     return done;
 }
 
@@ -423,6 +439,10 @@ bool ReadbackGate::is_complete(uint64_t seq) const {
         return true;
     }
     const State& st = *state_;
+    if (seq <= st.fast_reconciled_.load(std::memory_order_acquire) &&
+        seq <= st.fast_issued_.load(std::memory_order_acquire)) {
+        return true;
+    }
     std::lock_guard<std::mutex> lock(st.mutex_);
     return seq <= st.issued_ && peek_completed_locked(st) >= seq;
 }
@@ -460,18 +480,22 @@ size_t ReadbackGate::drain_completed_slots(std::vector<ReadbackSlot>* out, size_
     State& st = *state_;
     std::lock_guard<std::mutex> lock(st.mutex_);
     completed_locked(st);
-    const size_t available = st.completed_ring_.size();
+    const size_t available = st.completed_count_;
     const size_t take = (max_slots == 0 || max_slots > available) ? available : max_slots;
-    if (out != nullptr) {
+    if (out != nullptr && take != 0) {
         out->reserve(out->size() + take);
+        size_t idx = st.completed_head_;
         for (size_t i = 0; i < take; ++i) {
-            out->push_back(st.completed_ring_.front());
-            st.completed_ring_.pop_front();
+            out->push_back(st.completed_ring_[idx]);
+            if (++idx == st.ring_capacity_) {
+                idx = 0;
+            }
         }
-    } else {
-        for (size_t i = 0; i < take; ++i) {
-            st.completed_ring_.pop_front();
-        }
+        st.completed_head_ = idx;
+        st.completed_count_ -= take;
+    } else if (take != 0) {
+        st.completed_head_ = (st.completed_head_ + take) % st.ring_capacity_;
+        st.completed_count_ -= take;
     }
     return take;
 }
@@ -503,23 +527,37 @@ bool ReadbackGate::park(std::function<void()> release) {
         return false;
     }
     State& st = *state_;
-    {
-        std::lock_guard<std::mutex> lock(st.mutex_);
-        st.poller_configuration_closed_ = true;
-        if (st.stop_) return false;
-        if (st.preparation_failed_ || st.handoff_failed_.load(std::memory_order_acquire)) {
-            ++st.signals_held_;
-            count_work(Work::ReadbackSignalsHeld);
-            return true;
+    st.poller_configuration_closed_.store(true, std::memory_order_release);
+    // Lock-free fast path when no signals are parked/releasing and every issued readback has
+    // already been reconciled. The reservation barrier also covers unnumbered and failed work.
+    if (!st.fast_reservation_barrier_.load(std::memory_order_acquire) &&
+        st.fast_parked_or_releasing_.load(std::memory_order_acquire) == 0) {
+        const uint64_t issued = st.fast_issued_.load(std::memory_order_acquire);
+        const uint64_t reconciled = st.fast_reconciled_.load(std::memory_order_acquire);
+        if (reconciled >= issued &&
+            st.fast_parked_or_releasing_.load(std::memory_order_acquire) == 0 &&
+            !st.fast_reservation_barrier_.load(std::memory_order_acquire) &&
+            st.fast_issued_.load(std::memory_order_acquire) == issued) {
+            return false;
         }
     }
-    poll();  // signals already due go first (keeps the order)
-    std::lock_guard<std::mutex> lock(st.mutex_);
+    if (st.fast_parked_or_releasing_.load(std::memory_order_acquire) != 0) {
+        poll_state(st);  // signals already due go first (keeps the order)
+    }
+    std::unique_lock<std::mutex> lock(st.mutex_);
     if (st.stop_) {
         return false;
     }
-    // No outcome ABI exists to recover this timeline. Suppress subsequent signals without
-    // allocating or retaining callbacks; previously parked signals retain their own tickets.
+    if (!st.releasing_ && !st.parked_.empty()) {
+        lock.unlock();
+        poll_state(st);
+        lock.lock();
+        if (st.stop_) {
+            return false;
+        }
+    }
+    // There is no outcome ABI to recover this timeline. Suppress later signals without
+    // retaining callbacks; signals already parked retain their own dependency tickets.
     if (st.preparation_failed_ || st.handoff_failed_.load(std::memory_order_acquire)) {
         ++st.signals_held_;
         count_work(Work::ReadbackSignalsHeld);
@@ -532,6 +570,7 @@ bool ReadbackGate::park(std::function<void()> release) {
         return false;
     }
     st.parked_.push_back({st.issued_, std::chrono::steady_clock::now(), std::move(release), false, st.preparing_});
+    sync_parked_atomic_locked(st);
     ++st.signals_held_;
     ++st.wake_gen_;
     count_work(Work::ReadbackSignalsHeld);
@@ -541,8 +580,6 @@ bool ReadbackGate::park(std::function<void()> release) {
 }
 
 size_t ReadbackGate::poll_state(State& st) {
-    std::vector<std::function<void()>> ready;
-    size_t total_released = 0;
     std::unique_lock<std::mutex> lock(st.mutex_);
     if (st.releasing_) {
         // Another thread is actively draining parked callbacks (or this is a re-entrant call from
@@ -551,38 +588,52 @@ size_t ReadbackGate::poll_state(State& st) {
         completed_locked(st);
         return 0;
     }
+    if (st.parked_.empty()) {
+        // Common idle path: advance completion tracking without touching releasing_ or steady_clock.
+        completed_locked(st);
+        return 0;
+    }
+    std::vector<std::function<void()>> ready;
+    size_t total_released = 0;
     st.releasing_ = true;
     st.releasing_thread_ = std::this_thread::get_id();
+    sync_parked_atomic_locked(st);
     for (;;) {
         ready.clear();
         bool log_timeout = false;
         const uint64_t done = completed_locked(st);
-        const auto now = std::chrono::steady_clock::now();
-        while (!st.parked_.empty()) {
-            Parked& p = st.parked_.front();
-            uint64_t needed = p.needed;
-            bool preparing = false;
-            for (const auto& ticket : p.tickets) {
-                if (!ticket->handed_off || ticket->failed.load(std::memory_order_acquire)) preparing = true;
-                else needed = std::max(needed, ticket->last_seq);
-            }
-            if (preparing || done < needed) {
-                // Never publish a completion before the bytes arrived: the signal stays held. The
-                // timeout is a diagnostic only (once per held signal, logged loudly outside lock).
-                if (!p.warned && timeout_elapsed(now, p.at, st.timeout_)) {
-                    p.warned = true;
-                    ++st.timeouts_;
-                    count_work(Work::ReadbackTimeouts);
-                    log_timeout = true;
+        if (!st.parked_.empty()) {
+            const auto now = std::chrono::steady_clock::now();
+            while (!st.parked_.empty()) {
+                Parked& p = st.parked_.front();
+                uint64_t needed = p.needed;
+                bool preparing = false;
+                for (const auto& ticket : p.tickets) {
+                    if (!ticket->handed_off || ticket->failed.load(std::memory_order_acquire)) preparing = true;
+                    else needed = std::max(needed, ticket->last_seq);
                 }
-                break;
+                if (preparing || done < needed) {
+                    // Never publish a completion before the bytes arrived: the signal stays held. The
+                    // timeout is a diagnostic only (once per held signal, logged loudly outside lock).
+                    if (!p.warned && timeout_elapsed(now, p.at, st.timeout_)) {
+                        p.warned = true;
+                        ++st.timeouts_;
+                        count_work(Work::ReadbackTimeouts);
+                        log_timeout = true;
+                    }
+                    break;
+                }
+                ready.push_back(std::move(p.release));
+                st.parked_.pop_front();
             }
-            ready.push_back(std::move(p.release));
-            st.parked_.pop_front();
+            if (!ready.empty()) {
+                sync_parked_atomic_locked(st);
+            }
         }
         if (ready.empty() && !log_timeout) {
             st.releasing_ = false;
             st.releasing_thread_ = {};
+            sync_parked_atomic_locked(st);
             break;
         }
         const int64_t timeout_ms = st.timeout_.count();
@@ -601,12 +652,14 @@ size_t ReadbackGate::poll_state(State& st) {
         if (st.stop_) {
             st.releasing_ = false;
             st.releasing_thread_ = {};
+            sync_parked_atomic_locked(st);
             break;
         }
         // If no callbacks ran (only a timeout warning was logged), avoid re-checking immediately.
         if (ready.empty()) {
             st.releasing_ = false;
             st.releasing_thread_ = {};
+            sync_parked_atomic_locked(st);
             break;
         }
     }
@@ -614,7 +667,18 @@ size_t ReadbackGate::poll_state(State& st) {
 }
 
 size_t ReadbackGate::poll() {
-    return poll_state(*state_);
+    State& st = *state_;
+    if (st.fast_parked_or_releasing_.load(std::memory_order_acquire) == 0) {
+        const uint64_t issued = st.fast_issued_.load(std::memory_order_acquire);
+        const uint64_t reconciled = st.fast_reconciled_.load(std::memory_order_acquire);
+        const uint32_t done_now = st.done_.load(std::memory_order_acquire);
+        if (reconciled >= issued && done_now == st.fast_done_last_.load(std::memory_order_acquire) &&
+            st.fast_parked_or_releasing_.load(std::memory_order_acquire) == 0 &&
+            st.fast_issued_.load(std::memory_order_acquire) == issued) {
+            return 0;
+        }
+    }
+    return poll_state(st);
 }
 
 void ReadbackGate::start_poller_locked() {
@@ -723,7 +787,12 @@ bool ReadbackGate::seed_sequence_for_testing(uint64_t base_seq) {
     st.issued_ = base_seq;
     st.seen_ = base_seq;
     st.reported_seen_ = base_seq;
-    st.completed_ring_.clear();
+    st.fast_done_last_.store(low, std::memory_order_release);
+    st.fast_issued_.store(base_seq, std::memory_order_release);
+    st.fast_reconciled_.store(base_seq, std::memory_order_release);
+    sync_parked_atomic_locked(st);
+    st.completed_head_ = 0;
+    st.completed_count_ = 0;
     for (ReadbackSlot& slot : st.ring_) {
         slot = ReadbackSlot{};
     }
@@ -734,9 +803,8 @@ bool ReadbackGate::disable_background_poller_for_testing() {
     if (!hold_) return false;
     State& st = *state_;
     std::lock_guard<std::mutex> lock(st.mutex_);
-    if (st.stop_ || st.poller_configuration_closed_ || poller_.joinable()) return false;
+    if (st.stop_ || poller_.joinable() || st.poller_configuration_closed_.exchange(true, std::memory_order_acq_rel)) return false;
     st.poller_disabled_for_testing_ = true;
-    st.poller_configuration_closed_ = true;
     return true;
 }
 

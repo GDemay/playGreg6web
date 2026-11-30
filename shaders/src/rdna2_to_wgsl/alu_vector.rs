@@ -78,24 +78,80 @@ impl IrEmitter {
             }
             // v_cvt_u32_f32
             0x07 => {
-                let f = self.read_src_f32(src0, literal, abs0, neg0);
+                // Apply source modifiers to the bits before classification so a
+                // floating-point NaN operation cannot hide a NaN from the guard.
+                let mut bits = self.read_src_u32(src0, literal);
+                if abs0 {
+                    let mask = self.lit_u32(0x7fff_ffff);
+                    bits = self.emit_bin(BinaryOperator::And, bits, mask);
+                }
+                if neg0 {
+                    let sign = self.lit_u32(0x8000_0000);
+                    bits = self.emit_bin(BinaryOperator::ExclusiveOr, bits, sign);
+                }
+                let f = self.bitcast_u32_to_f32(bits);
+                let magnitude_mask = self.lit_u32(0x7fff_ffff);
+                let magnitude = self.emit_bin(BinaryOperator::And, bits, magnitude_mask);
+                let infinity = self.lit_u32(0x7f80_0000);
+                let is_nan = self.emit_bin(BinaryOperator::Greater, magnitude, infinity);
+                let sign_mask = self.lit_u32(0x8000_0000);
+                let sign = self.emit_bin(BinaryOperator::And, bits, sign_mask);
+                let zero_u = self.lit_u32(0);
+                let negative = self.emit_bin(BinaryOperator::NotEqual, sign, zero_u);
+                let limit = self.lit_u32(0x4f80_0000); // 2^32
+                let overflow = self.emit_bin(BinaryOperator::GreaterEqual, magnitude, limit);
+                let invalid = self.emit_bin(BinaryOperator::LogicalOr, negative, overflow);
+                // Do not execute a WGSL conversion on an out-of-range or NaN value.
+                let zero_f = self.lit_f32(0.0);
+                let safe = self.emit_select(invalid, zero_f, f);
                 let u = self.emit_expr(Expression::As {
-                    expr: f,
+                    expr: safe,
                     kind: ScalarKind::Uint,
                     convert: Some(4),
                 });
-                self.store_vgpr_u32(vdst, u);
+                let max_u = self.lit_u32(u32::MAX);
+                let saturated = self.emit_select(overflow, max_u, u);
+                let nonnegative = self.emit_select(negative, zero_u, saturated);
+                let result = self.emit_select(is_nan, zero_u, nonnegative);
+                self.store_vgpr_u32(vdst, result);
                 true
             }
             // v_cvt_i32_f32
             0x08 => {
-                let f = self.read_src_f32(src0, literal, abs0, neg0);
+                let mut bits = self.read_src_u32(src0, literal);
+                if abs0 {
+                    let mask = self.lit_u32(0x7fff_ffff);
+                    bits = self.emit_bin(BinaryOperator::And, bits, mask);
+                }
+                if neg0 {
+                    let sign = self.lit_u32(0x8000_0000);
+                    bits = self.emit_bin(BinaryOperator::ExclusiveOr, bits, sign);
+                }
+                let f = self.bitcast_u32_to_f32(bits);
+                let magnitude_mask = self.lit_u32(0x7fff_ffff);
+                let magnitude = self.emit_bin(BinaryOperator::And, bits, magnitude_mask);
+                let infinity = self.lit_u32(0x7f80_0000);
+                let is_nan = self.emit_bin(BinaryOperator::Greater, magnitude, infinity);
+                let sign_mask = self.lit_u32(0x8000_0000);
+                let sign = self.emit_bin(BinaryOperator::And, bits, sign_mask);
+                let zero_u = self.lit_u32(0);
+                let negative = self.emit_bin(BinaryOperator::NotEqual, sign, zero_u);
+                let limit = self.lit_u32(0x4f00_0000); // 2^31
+                let overflow = self.emit_bin(BinaryOperator::GreaterEqual, magnitude, limit);
+                let zero_f = self.lit_f32(0.0);
+                let safe = self.emit_select(overflow, zero_f, f);
                 let i = self.emit_expr(Expression::As {
-                    expr: f,
+                    expr: safe,
                     kind: ScalarKind::Sint,
                     convert: Some(4),
                 });
-                self.store_vgpr_i32(vdst, i);
+                let min_i = self.lit_i32(i32::MIN);
+                let max_i = self.lit_i32(i32::MAX);
+                let bound = self.emit_select(negative, min_i, max_i);
+                let saturated = self.emit_select(overflow, bound, i);
+                let zero_i = self.lit_i32(0);
+                let result = self.emit_select(is_nan, zero_i, saturated);
+                self.store_vgpr_i32(vdst, result);
                 true
             }
             // v_cvt_f16_f32: convert f32 -> f16 stored in low 16 bits of vdst
@@ -115,25 +171,46 @@ impl IrEmitter {
             // v_cvt_rpi_i32_f32 / v_cvt_flr_i32_f32
             0x0C | 0x0D => {
                 let f = self.read_src_f32(src0, literal, abs0, neg0);
-                let shifted = if op == 0x0C {
-                    let half = self.lit_f32(0.5);
-                    self.emit_expr(Expression::Binary {
-                        op: BinaryOperator::Add,
-                        left: f,
-                        right: half,
-                    })
-                } else {
-                    f
-                };
                 let floored = self.emit_expr(Expression::Math {
                     fun: MathFunction::Floor,
-                    arg: shifted,
+                    arg: f,
                     arg1: None,
                     arg2: None,
                     arg3: None,
                 });
+                // RPI rounds to nearest, with exact half ties towards +infinity.
+                // Adding 0.5 in f32 first can round a value just below a tie up to
+                // the next integer before floor() sees it (e.g. 0x3effffff).
+                let rounded = if op == 0x0C {
+                    let frac = self.emit_bin(BinaryOperator::Subtract, f, floored);
+                    let half = self.lit_f32(0.5);
+                    let round_up = self.emit_bin(BinaryOperator::GreaterEqual, frac, half);
+                    let one = self.lit_f32(1.0);
+                    let next = self.emit_bin(BinaryOperator::Add, floored, one);
+                    let finite_rounded = self.emit_select(round_up, next, floored);
+
+                    // Keep the existing exceptional/out-of-range conversion path:
+                    // the ISA's RPI entry does not specify those results. In
+                    // particular, do not infer its NaN behavior from CVT_I32_F32.
+                    let bits = self.bitcast_f32_to_u32(f);
+                    let magnitude_mask = self.lit_u32(0x7fff_ffff);
+                    let magnitude = self.emit_bin(BinaryOperator::And, bits, magnitude_mask);
+                    let limit = self.lit_u32(0x4f00_0000); // |f| >= 2^31, Inf, NaN
+                    let outside = self.emit_bin(BinaryOperator::GreaterEqual, magnitude, limit);
+                    let old_input = self.emit_bin(BinaryOperator::Add, f, half);
+                    let old_rounded = self.emit_expr(Expression::Math {
+                        fun: MathFunction::Floor,
+                        arg: old_input,
+                        arg1: None,
+                        arg2: None,
+                        arg3: None,
+                    });
+                    self.emit_select(outside, old_rounded, finite_rounded)
+                } else {
+                    floored
+                };
                 let i = self.emit_expr(Expression::As {
-                    expr: floored,
+                    expr: rounded,
                     kind: ScalarKind::Sint,
                     convert: Some(4),
                 });

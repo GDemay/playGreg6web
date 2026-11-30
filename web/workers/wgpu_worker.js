@@ -225,6 +225,7 @@ const {
   DEFAULT_OVERSIZED_RT_RECLAIM_IDLE_FRAMES,
   DEFAULT_OVERSIZED_RT_RECLAIM_INTERVAL_FRAMES,
   DEFAULT_MAX_WGSL_COMPILE_BYTES,
+  DEFAULT_MAX_GRAPHICS_WGSL_COMPILE_BYTES,
   DEFAULT_MAX_CONCURRENT_SHADER_COMPILES,
   DEFAULT_SHADER_COMPILE_SLICE_BUDGET_MS,
   DEFAULT_SHADER_COMPILE_INFO_TIMEOUT_MS,
@@ -1365,12 +1366,23 @@ class WgpuCommandProcessor {
     // Wave-11 Track 4 (#2309): Extracted staging-pool & present-surface helpers.
     const StagingHelperCtor =
       typeof options.WgpuStagingPool === 'function' ? options.WgpuStagingPool : WgpuStagingPool;
+    const profileName = typeof options.memoryProfile === 'string'
+      ? options.memoryProfile.trim().toLowerCase() : 'default';
+    const profiles = wgpuStagingPoolMod.MEMORY_PROFILES || {};
+    const memoryProfile = Object.prototype.hasOwnProperty.call(profiles, profileName)
+      ? profileName : 'default';
+    if (options.memoryProfile !== undefined && this.resourceTable && typeof this.resourceTable.setMemoryProfile === 'function') {
+      this.resourceTable.setMemoryProfile(memoryProfile);
+    }
     this._stagingHelper =
       options.wgpuStagingPool && typeof options.wgpuStagingPool === 'object'
         ? options.wgpuStagingPool
         : typeof StagingHelperCtor === 'function'
-          ? new StagingHelperCtor({ device })
+          ? new StagingHelperCtor({ device, memoryProfile })
           : null;
+    if (options.memoryProfile !== undefined && options.wgpuStagingPool && typeof this._stagingHelper.setMemoryProfile === 'function') {
+      this._stagingHelper.setMemoryProfile(memoryProfile);
+    }
     const PresentSurfaceCtor =
       typeof options.WgpuPresentSurface === 'function'
         ? options.WgpuPresentSurface
@@ -1808,6 +1820,16 @@ class WgpuCommandProcessor {
       options.maxWgslCompileBytes === 0
         ? 0
         : resolvePositiveIntOption(options.maxWgslCompileBytes, DEFAULT_MAX_WGSL_COMPILE_BYTES);
+    this._maxGraphicsWgslCompileBytes =
+      options.maxGraphicsWgslCompileBytes === 0
+        ? 0
+        : options.maxGraphicsWgslCompileBytes !== undefined
+          ? resolvePositiveIntOption(
+              options.maxGraphicsWgslCompileBytes,
+              DEFAULT_MAX_GRAPHICS_WGSL_COMPILE_BYTES
+            )
+          : this._maxWgslCompileBytes;
+    this._promoteStorageBufferUniform = options.promoteStorageBufferUniform === true;
     this._oversizedWgslFallbacks = 0;
     this._oversizedShaderHashes = new Set();
     this._maxConcurrentShaderCompiles =
@@ -2077,8 +2099,17 @@ class WgpuCommandProcessor {
         './staging_pool.js'
       );
       if (StagingCtor) {
+        const lowRam = memoryProfile === 'low' || memoryProfile === 'low-ram' || memoryProfile === '16gb';
+        const suppliedPoolOptions = options.stagingPoolOptions || {};
+        const poolOptions = {
+          ...(lowRam ? { chunkSize: 1024 * 1024,
+            ...(suppliedPoolOptions.maxPooledBytes === undefined ? { maxPoolBytes: 16 * 1024 * 1024 } : {}),
+            maxWriteChunkBytes: 1024 * 1024 } : {}),
+          ...suppliedPoolOptions,
+        };
+        // Capture the options for recreation after device loss.
         this._ownedSubsystemFactories.stagingPool = (dev) =>
-          new StagingCtor({ ...(options.stagingPoolOptions || {}), device: dev });
+          new StagingCtor({ ...poolOptions, device: dev });
         this.stagingPool = this._ownedSubsystemFactories.stagingPool(device);
         this._ownsStagingPool = true;
       }
@@ -5412,6 +5443,7 @@ class WgpuCommandProcessor {
       rangedShaderErrors: this._rangedShaderErrors,
       oversizedWgslFallbacks: this._oversizedWgslFallbacks,
       maxWgslCompileBytes: this._maxWgslCompileBytes,
+      maxGraphicsWgslCompileBytes: this._maxGraphicsWgslCompileBytes,
       coalescedPresents: this._coalescedPresents,
       maxConcurrentShaderCompiles: this._maxConcurrentShaderCompiles,
       activeRangedShaderCompiles: this._activeRangedShaderCompiles,
@@ -7671,6 +7703,18 @@ function createWgpuWorkerHandler(options = {}) {
     if (tasks.length > 0) {
       await Promise.all(tasks);
     }
+    if (
+      summary.shaderPackShaders >= 1000 &&
+      summary.interstageReflectionLoaded &&
+      summary.interstageReflectionStages === 0
+    ) {
+      summary.shaderPackStaleWarning =
+        `Loaded shader pack (${summary.shaderPackShaders} shaders) has 0 FSSM inter-stage reflection stages; ` +
+        'pack/reflect.json predates #2077/#2085 (UI/calibration blits may not render). Rebuild/overlay the pack and .reflect.json.';
+      if (typeof targetProcessor._logDiagnostic === 'function') {
+        targetProcessor._logDiagnostic('warn', `[wgpu_worker] ${summary.shaderPackStaleWarning}`);
+      }
+    }
     return summary;
   }
 
@@ -7714,6 +7758,9 @@ function createWgpuWorkerHandler(options = {}) {
       if (texturePacketsApi && typeof texturePacketsApi.installTexturePackets === 'function') {
         texturePacketsApi.installTexturePackets(targetProcessor, {
           promote1DTo2D: targetProcessor._promote1DTo2D,
+          maxWriteChunkBytes: targetProcessor._stagingHelper &&
+            ['low', 'low-ram', '16gb'].includes(targetProcessor._stagingHelper.memoryProfile)
+            ? targetProcessor._stagingHelper.maxDirectWriteTextureChunkBytes : undefined,
         });
       }
       return true;
@@ -8157,6 +8204,7 @@ function createWgpuWorkerHandler(options = {}) {
           ? initPayload.reuseDrawResult
           : options.reuseDrawResult,
       resourceTable: initPayload.resourceTable ?? options.resourceTable,
+      memoryProfile: initPayload.memoryProfile ?? options.memoryProfile,
       oversizedRtReclaimIdleFrames:
         initPayload.oversizedRtReclaimIdleFrames ?? options.oversizedRtReclaimIdleFrames,
       oversizedRtReclaimIntervalFrames:
@@ -8329,6 +8377,7 @@ function createWgpuWorkerHandler(options = {}) {
         options.splashFrameBridgeOptions ??
         options.splashBridgeOptions,
       enableStagingPool: initPayload.enableStagingPool ?? options.enableStagingPool,
+      stagingPoolOptions: initPayload.stagingPoolOptions ?? options.stagingPoolOptions,
       enableUniformRing: initPayload.enableUniformRing ?? options.enableUniformRing,
       enablePassTimer:
         initPayload.enablePassTimer ??
@@ -8386,6 +8435,21 @@ function createWgpuWorkerHandler(options = {}) {
         initPayload.maxWgslCompileBytes !== undefined
           ? initPayload.maxWgslCompileBytes
           : options.maxWgslCompileBytes,
+      maxGraphicsWgslCompileBytes:
+        initPayload.maxGraphicsWgslCompileBytes !== undefined
+          ? initPayload.maxGraphicsWgslCompileBytes
+          : options.maxGraphicsWgslCompileBytes !== undefined
+            ? options.maxGraphicsWgslCompileBytes
+            : initPayload.maxWgslCompileBytes !== undefined ||
+                options.maxWgslCompileBytes !== undefined
+              ? undefined
+              : DEFAULT_MAX_GRAPHICS_WGSL_COMPILE_BYTES,
+      promoteStorageBufferUniform:
+        initPayload.promoteStorageBufferUniform !== undefined
+          ? Boolean(initPayload.promoteStorageBufferUniform)
+          : options.promoteStorageBufferUniform !== undefined
+            ? Boolean(options.promoteStorageBufferUniform)
+            : true,
       maxConcurrentShaderCompiles:
         initPayload.maxConcurrentShaderCompiles !== undefined
           ? initPayload.maxConcurrentShaderCompiles
@@ -9610,6 +9674,7 @@ const exportedApi = {
   buildGpuTelemetrySnapshot,
   compactWgslForMetadata,
   DEFAULT_MAX_WGSL_COMPILE_BYTES,
+  DEFAULT_MAX_GRAPHICS_WGSL_COMPILE_BYTES,
   DEFAULT_MAX_CONCURRENT_SHADER_COMPILES,
   DEFAULT_SHADER_COMPILE_SLICE_BUDGET_MS,
   DEFAULT_MAX_PENDING_RANGED_PIPELINES,

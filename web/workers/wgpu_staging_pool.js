@@ -817,6 +817,10 @@
       return this._maxDirectWriteChunkBytes;
     }
 
+    get maxDirectWriteTextureChunkBytes() {
+      return this._maxDirectWriteTextureChunkBytes;
+    }
+
     get effectiveMaxPoolBytes() {
       return this._effectiveMaxPoolBytes;
     }
@@ -1812,85 +1816,96 @@
         const fmtKey =
           texMeta && typeof texMeta.format === 'string'
             ? texMeta.format.trim().toLowerCase()
-            : '';
+            : texture && typeof texture.format === 'string' ? texture.format.trim().toLowerCase() : '';
         const blockH = TEXTURE_BLOCK_FORMAT_BYTES[fmtKey] > 0 ? 4 : 1;
 
-        // Chunk 2D uploads BEFORE copying SAB payloads so a huge SAB texture never allocates
-        // an unbounded full-size temporary Uint8Array; each strip reuses _directWriteScratch.
-        if (
-          dataLen > maxTexChunk &&
-          bytesPerRow > 0 &&
-          depthOrArrayLayers === 1 &&
-          height > 1 &&
-          originY % blockH === 0
-        ) {
-          const maxBlockRows = Math.max(1, Math.floor(maxTexChunk / bytesPerRow));
-          const chunkH = maxBlockRows * blockH;
-          if (chunkH < height) {
-            chunked = true;
-            for (let yOff = 0; yOff < height; yOff += chunkH) {
-              const sliceH = Math.min(chunkH, height - yOff);
-              const sliceBlockRows = Math.ceil(sliceH / blockH);
-              const byteStart = (yOff / blockH) * bytesPerRow;
-              const byteEnd = Math.min(dataLen, byteStart + sliceBlockRows * bytesPerRow);
-              if (byteStart >= byteEnd) {
-                break;
-              }
-              const rawSlice = data.subarray(byteStart, byteEnd);
-              let stripUpload = rawSlice;
+        // Split by layers, block rows and, when needed, block columns. A write
+        // must contain its last row but need not include trailing row/slice padding.
+        // Validate the complete source first: otherwise partial writes would turn
+        // an invalid upload into silently incomplete work.
+        const blockW = blockH;
+        const blockBytes = TEXTURE_BLOCK_FORMAT_BYTES[fmtKey] || TEXTURE_FORMAT_BPP[fmtKey] || 0;
+        const blocksWide = Math.ceil(width / blockW);
+        const blockRows = Math.ceil(height / blockH);
+        const rowBytes = blocksWide * blockBytes;
+        const rowsPerSlice = rowsPerImage > 0 ? rowsPerImage : blockRows;
+        const requiredBytes = (depthOrArrayLayers - 1) * rowsPerSlice * bytesPerRow +
+          (blockRows - 1) * bytesPerRow + rowBytes;
+        const texWidth = (texMeta && texMeta.width) || (texture && texture.width);
+        const texHeight = (texMeta && texMeta.height) || (texture && texture.height);
+        const texDepth = (texMeta && texMeta.depthOrArrayLayers) || (texture && texture.depthOrArrayLayers);
+        const texDimension = (texMeta && texMeta.dimension) || (texture && texture.dimension);
+        const mipCount = (texMeta && texMeta.mipLevelCount) || (texture && texture.mipLevelCount);
+        const usage = texture && Number.isInteger(texture.usage) ? texture.usage : texMeta && texMeta.usage;
+        const samples = texture && Number.isInteger(texture.sampleCount) ? texture.sampleCount : texMeta && texMeta.sampleCount;
+        const mipWidth = Math.max(1, Math.floor(texWidth / 2 ** mipLevel));
+        const mipHeight = Math.max(1, Math.floor(texHeight / 2 ** mipLevel));
+        const mipDepth = texDimension === '3d'
+          ? Math.max(1, Math.floor(texDepth / 2 ** mipLevel)) : texDepth;
+        const validBounds = Number.isInteger(texWidth) && Number.isInteger(texHeight) &&
+          Number.isInteger(texDepth) && Number.isInteger(mipLevel) && mipLevel >= 0 &&
+          (!mipCount || mipLevel < mipCount) &&
+          originX + width <= mipWidth && originY + height <= mipHeight &&
+          originZ + depthOrArrayLayers <= mipDepth;
+        if (dataLen > maxTexChunk && blockBytes > 0 && bytesPerRow > 0 && validBounds &&
+            Number.isInteger(usage) && (usage & 0x02) !== 0 && samples === 1 &&
+            !fmtKey.startsWith('depth') && fmtKey !== 'stencil8' &&
+            width > 0 && height > 0 && depthOrArrayLayers > 0 &&
+            originX % blockW === 0 && originY % blockH === 0 &&
+            width % blockW === 0 && height % blockH === 0 &&
+            (depthOrArrayLayers === 1 || rowsPerImage > 0) &&
+            bytesPerRow >= rowBytes && rowsPerSlice >= blockRows &&
+            Number.isSafeInteger(requiredBytes) && requiredBytes <= dataLen) {
+          chunked = true;
+          const blocksPerWrite = Math.max(1, Math.floor(maxTexChunk / blockBytes));
+          const sliceStride = rowsPerSlice * bytesPerRow;
+          const sliceDataBytes = (blockRows - 1) * bytesPerRow + rowBytes;
+          // Preserve batching for small array layers when each complete batch fits.
+          if (depthOrArrayLayers > 1 && sliceDataBytes <= maxTexChunk) {
+            const layersPerWrite = Math.max(1, Math.floor((maxTexChunk - sliceDataBytes) / sliceStride) + 1);
+            for (let z = 0; z < depthOrArrayLayers; z += layersPerWrite) {
+              const layers = Math.min(layersPerWrite, depthOrArrayLayers - z);
+              const byteStart = z * sliceStride;
+              const byteLength = (layers - 1) * sliceStride + sliceDataBytes;
+              const raw = data.subarray(byteStart, byteStart + byteLength);
+              let upload = raw;
               if (isShared) {
-                const stripLen = rawSlice.byteLength;
-                const scratch = this.acquireDirectWriteScratch(stripLen);
-                const copy = scratch
-                  ? scratch.byteLength === stripLen
-                    ? scratch
-                    : scratch.subarray(0, stripLen)
-                  : new Uint8Array(stripLen);
-                copy.set(rawSlice, 0);
-                stripUpload = copy;
+                const scratch = this.acquireDirectWriteScratch(byteLength);
+                upload = scratch ? scratch.subarray(0, byteLength) : new Uint8Array(byteLength);
+                upload.set(raw);
               }
-              origin.y = originY + yOff;
-              size.height = sliceH;
-              if (rowsPerImage > 0) {
-                dataLayout.rowsPerImage = Math.min(rowsPerImage, sliceBlockRows);
-              }
-              host.device.queue.writeTexture(dst, stripUpload, dataLayout, size);
+              origin.z = originZ + z;
+              size.depthOrArrayLayers = layers;
+              const layout = this._wtLayoutFullScratch;
+              layout.bytesPerRow = bytesPerRow;
+              layout.rowsPerImage = rowsPerSlice;
+              host.device.queue.writeTexture(dst, upload, layout, size);
             }
-          }
-        } else if (
-          dataLen > maxTexChunk &&
-          bytesPerRow > 0 &&
-          depthOrArrayLayers > 1
-        ) {
-          const sliceBlockRows = rowsPerImage > 0 ? rowsPerImage : Math.ceil(height / blockH);
-          const sliceBytes = bytesPerRow * sliceBlockRows;
-          if (sliceBytes > 0) {
-            const slicesPerChunk = Math.max(1, Math.floor(maxTexChunk / sliceBytes));
-            if (slicesPerChunk < depthOrArrayLayers) {
-              chunked = true;
-              for (let zOff = 0; zOff < depthOrArrayLayers; zOff += slicesPerChunk) {
-                const sliceCount = Math.min(slicesPerChunk, depthOrArrayLayers - zOff);
-                const byteStart = zOff * sliceBytes;
-                const byteEnd = Math.min(dataLen, byteStart + sliceCount * sliceBytes);
-                if (byteStart >= byteEnd) {
-                  break;
-                }
-                const rawSlice = data.subarray(byteStart, byteEnd);
-                let sliceUpload = rawSlice;
+          } else for (let z = 0; z < depthOrArrayLayers; ++z) {
+            origin.z = originZ + z;
+            size.depthOrArrayLayers = 1;
+            for (let x = 0; x < blocksWide; x += blocksPerWrite) {
+              const blocks = Math.min(blocksPerWrite, blocksWide - x);
+              const writeRowBytes = blocks * blockBytes;
+              const rowsPerWrite = Math.max(1, Math.floor((maxTexChunk - writeRowBytes) / bytesPerRow) + 1);
+              origin.x = originX + x * blockW;
+              size.width = Math.min(width - x * blockW, blocks * blockW);
+              for (let y = 0; y < blockRows; y += rowsPerWrite) {
+                const writeRows = Math.min(rowsPerWrite, blockRows - y);
+                const byteStart = (z * rowsPerSlice + y) * bytesPerRow + x * blockBytes;
+                const byteLength = (writeRows - 1) * bytesPerRow + writeRowBytes;
+                const rawSlice = data.subarray(byteStart, byteStart + byteLength);
+                let upload = rawSlice;
                 if (isShared) {
-                  const sliceLen = rawSlice.byteLength;
-                  const scratch = this.acquireDirectWriteScratch(sliceLen);
-                  const copy = scratch
-                    ? scratch.byteLength === sliceLen
-                      ? scratch
-                      : scratch.subarray(0, sliceLen)
-                    : new Uint8Array(sliceLen);
-                  copy.set(rawSlice, 0);
-                  sliceUpload = copy;
+                  const scratch = this.acquireDirectWriteScratch(byteLength);
+                  upload = scratch ? scratch.subarray(0, byteLength) : new Uint8Array(byteLength);
+                  upload.set(rawSlice);
                 }
-                origin.z = originZ + zOff;
-                size.depthOrArrayLayers = sliceCount;
-                host.device.queue.writeTexture(dst, sliceUpload, dataLayout, size);
+                origin.y = originY + y * blockH;
+                size.height = Math.min(height - y * blockH, writeRows * blockH);
+                const layout = writeRows === 1 ? this._wtLayoutOffsetOnlyScratch : this._wtLayoutBprScratch;
+                if (writeRows !== 1) layout.bytesPerRow = bytesPerRow;
+                host.device.queue.writeTexture(dst, upload, layout, size);
               }
             }
           }
