@@ -266,6 +266,7 @@ Device::Device(DeviceOptions options) : options_(std::move(options)) {
         return relocate_storage_buffer(va, size, id, offset, /*require_zero_offset=*/false);
     };
     bo.relocation_epoch = [this] { return relocation_evictions_.load(std::memory_order_relaxed); };
+    bo.present_count = [this] { return presents(); };
     bo.relocation_home = [this](uint32_t buffer_id) { return storage_relocation_home(buffer_id); };
     bo.storage_homes_unmoved = [this](const std::pair<uint32_t, uint64_t>* homes, size_t count, uint64_t since_epoch) {
         return storage_homes_unmoved(homes, count, since_epoch);
@@ -1934,21 +1935,6 @@ d3d::ViewDescriptor Device::MemorySlotSource::view(const d3d::DescriptorHeap& he
     d3d::ViewDescriptor v;
     bridge::DecodeStatus status = bridge::DecodeStatus::NotDescriptor;
     if (heap.increment() >= bridge::kViewSlotBytes && com::read_guest(address, words, bridge::kViewSlotBytes)) {
-        if (va_watch::active()) {
-            static constexpr const char* kRange[4] = {"SRV", "UAV", "CBV", "sampler"};
-            const char* what = kRange[static_cast<uint32_t>(range) & 3u];
-            const gfx10::SlotContent content = gfx10::classify_slot(words);
-            if (content == gfx10::SlotContent::Image) {
-                const gfx10::ImageResource img = gfx10::decode_image(words);
-                va_watch::touch("table slot (image)", img.base, 1,
-                                std::string(what) + " slot at " + hex(address) + ", " + std::to_string(img.width) + "x" +
-                                    std::to_string(img.height));
-            } else if (content == gfx10::SlotContent::Buffer) {
-                const gfx10::BufferResource b = gfx10::decode_buffer(words);
-                va_watch::touch("table slot (buffer)", b.base, std::max<uint64_t>(b.num_records, 1),
-                                std::string(what) + " slot at " + hex(address));
-            }
-        }
         status = bridge::decode_view_words(*device_.bridge_, words, range, &v);
         if (range != d3d::DescriptorRangeType::Cbv && gfx10::classify_slot(words) == gfx10::SlotContent::Buffer &&
             (status == bridge::DecodeStatus::UnresolvedAddress ||
@@ -2028,10 +2014,50 @@ d3d::ViewDescriptor Device::MemorySlotSource::view(const d3d::DescriptorHeap& he
                 }
             }
         }
+        // A constant-buffer V# whose address is in no ID3D12Resource (the title's own GPU-visible
+        // memory: the scene's camera / view constants) was bound null, so the 3D passes read zeros.
+        // Bind it as a relocated uniform home of its bytes instead (the SRV case above, as a uniform
+        // binding); the view keeps its GPU VA, the home is resource_id + counter_offset_in_bytes.
+        if (range == d3d::DescriptorRangeType::Cbv && status == bridge::DecodeStatus::UnresolvedAddress &&
+            v.first_element_or_address != 0) {
+            count_work(Work::CbvSlotsUnresolved);
+            const uint64_t size = std::clamp<uint64_t>(v.num_elements_or_size != 0 ? v.num_elements_or_size
+                                                                                    : bridge::kMaxUniformBindingSize,
+                                                       16u, bridge::kMaxUniformBindingSize);
+            uint32_t home_id = 0;
+            uint64_t home_offset = 0;
+            if (device_.relocate_uniform(v.first_element_or_address, size, 0, &home_id, &home_offset)) {
+                v.resource_id = home_id;
+                v.counter_offset_in_bytes = home_offset;
+                v.num_elements_or_size = static_cast<uint32_t>(size);
+                status = bridge::DecodeStatus::Ok;
+                count_work(Work::CbvSlotsRelocated);
+            }
+        }
     } else {
         v.kind = range == d3d::DescriptorRangeType::Cbv ? d3d::DescriptorKind::Cbv
                                                         : (range == d3d::DescriptorRangeType::Uav ? d3d::DescriptorKind::Uav
                                                                                                    : d3d::DescriptorKind::Srv);
+    }
+    if (status != bridge::DecodeStatus::NotDescriptor && va_watch::active()) {
+        // After the decode: the event names the resource the slot resolved to (aliased placed
+        // buffers share an address, so the id tells which one a dispatch reads or writes).
+        static constexpr const char* kRange[4] = {"SRV", "UAV", "CBV", "sampler"};
+        const char* what = kRange[static_cast<uint32_t>(range) & 3u];
+        const std::string resolved = status == bridge::DecodeStatus::Ok && v.resource_id != 0
+                                         ? ", res " + std::to_string(v.resource_id) + " +" + std::to_string(v.first_element_or_address)
+                                         : std::string(", ") + bridge::decode_status_name(status);
+        const gfx10::SlotContent content = gfx10::classify_slot(words);
+        if (content == gfx10::SlotContent::Image) {
+            const gfx10::ImageResource img = gfx10::decode_image(words);
+            va_watch::touch("table slot (image)", img.base, 1,
+                            std::string(what) + " slot at " + hex(address) + ", " + std::to_string(img.width) + "x" +
+                                std::to_string(img.height) + resolved);
+        } else if (content == gfx10::SlotContent::Buffer) {
+            const gfx10::BufferResource b = gfx10::decode_buffer(words);
+            va_watch::touch("table slot (buffer)", b.base, std::max<uint64_t>(b.num_records, 1),
+                            std::string(what) + " slot at " + hex(address) + resolved);
+        }
     }
     const uint32_t kind = range == d3d::DescriptorRangeType::Cbv ? 0u : (range == d3d::DescriptorRangeType::Uav ? 2u : 1u);
     note(kind, static_cast<uint32_t>(status), address);
