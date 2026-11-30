@@ -8911,6 +8911,9 @@ void test_g84_readback_ring_hardening() {
 
     // 1) Typed readback ring, non-blocking polling, batched completions, zero-byte ranges, overflow.
     {
+        // These outlive the gate, including any callback running during gate teardown.
+        std::vector<int> release_order;
+        std::mutex order_mu;
         dg::ReadbackGate gate(/*hold=*/true, std::chrono::milliseconds(5000), /*ring_capacity=*/16);
         CHECK(gate.ring_capacity() == 16);
         CHECK(gate.pending_count() == 0 && gate.completed_count() == 0);
@@ -8936,8 +8939,6 @@ void test_g84_readback_ring_hardening() {
         CHECK(gate.drain_completed_slots(&drained) == 0 && drained.empty());
 
         // Park FIFO signals behind specific sequence watermarks.
-        std::vector<int> release_order;
-        std::mutex order_mu;
         auto record_sig = [&](int id) {
             return [&, id] {
                 std::lock_guard<std::mutex> lk(order_mu);
@@ -8961,10 +8962,24 @@ void test_g84_readback_ring_hardening() {
         CHECK(gate.drain_completed_slots(&drained, 1) == 1);
         CHECK(drained.size() == 1 && drained[0].seq == 1 && drained[0].kind == dg::ReadbackKind::OcclusionQuery);
         CHECK(gate.poll() == 0);
+        CHECK(gate.stats().signals_pending == 2);
+        {
+            std::lock_guard<std::mutex> lk(order_mu);
+            CHECK(release_order.empty());
+        }
 
         // Batched completion (+3): reaches seq 4 -> releases signal 1, signal 2 stays held for seq 5.
         done->fetch_add(3, std::memory_order_release);
-        CHECK(gate.poll() == 1);
+        (void)gate.poll();  // The background poller may already have released it.
+        CHECK(wait_for([&] {
+            std::lock_guard<std::mutex> lk(order_mu);
+            return !release_order.empty();
+        }));
+        {
+            std::lock_guard<std::mutex> lk(order_mu);
+            CHECK((release_order == std::vector<int>{1}));
+        }
+        CHECK(gate.stats().signals_pending == 1);
         CHECK(gate.is_complete(zero_seq) && !gate.is_complete(tex_seq));
         drained.clear();
         CHECK(gate.drain_completed_slots(&drained) == 3);
@@ -8978,7 +8993,10 @@ void test_g84_readback_ring_hardening() {
             std::lock_guard<std::mutex> lk(order_mu);
             return release_order.size() == 2;
         }));
-        CHECK((release_order == std::vector<int>{1, 2}));
+        {
+            std::lock_guard<std::mutex> lk(order_mu);
+            CHECK((release_order == std::vector<int>{1, 2}));
+        }
 
         const auto st = gate.stats();
         CHECK(st.issued == 5 && st.completed == 5 && st.pending == 0);
@@ -9005,6 +9023,9 @@ void test_g84_readback_ring_hardening() {
 
     // 2) 32-bit -> 64-bit wraparound safety across 0xFFFFFFFF -> 0x00000000.
     {
+        // Callbacks may run on either poller; keep their storage alive through gate teardown.
+        std::vector<int> released;
+        std::mutex released_mu;
         dg::ReadbackGate gate(/*hold=*/true, std::chrono::milliseconds(5000));
         const uint64_t base = 0x00000000FFFFFFFEull;
         CHECK(gate.seed_sequence_for_testing(base));
@@ -9013,30 +9034,66 @@ void test_g84_readback_ring_hardening() {
         const uint64_t s3 = gate.issue64(0x40010, 8, dg::ReadbackKind::ComputeReadback, 3);  // 0x100000001 (u32 1)
         CHECK(s1 == 0xFFFFFFFFull && s2 == 0x100000000ull && s3 == 0x100000001ull);
 
-        std::vector<int> released;
-        CHECK(gate.park([&] { released.push_back(1); }));
+        CHECK(gate.park([&] {
+            std::lock_guard<std::mutex> lk(released_mu);
+            released.push_back(1);
+        }));
         const uint64_t s4 = gate.issue64(0x40018, 8, dg::ReadbackKind::Buffer, 4);  // 0x100000002 (u32 2)
         CHECK(s4 == 0x100000002ull);
-        CHECK(gate.park([&] { released.push_back(2); }));
+        CHECK(gate.park([&] {
+            std::lock_guard<std::mutex> lk(released_mu);
+            released.push_back(2);
+        }));
 
         auto* done = reinterpret_cast<std::atomic<uint32_t>*>(static_cast<uintptr_t>(gate.done_address()));
         // Advance across the 32-bit boundary BEFORE calling poll(): stats().completed must NEVER go backwards.
         done->fetch_add(1, std::memory_order_release);  // 0xFFFFFFFF
         CHECK(gate.stats().completed == 0xFFFFFFFFull);
         CHECK(gate.is_complete(s1) && !gate.is_complete(s2));
+        (void)gate.poll();
+        CHECK(gate.stats().signals_pending == 2);
+        {
+            std::lock_guard<std::mutex> lk(released_mu);
+            CHECK(released.empty());
+        }
 
         done->fetch_add(1, std::memory_order_release);  // wraps u32 to 0x00000000 -> 64-bit 0x100000000!
         CHECK(gate.stats().completed == 0x100000000ull);
         CHECK(gate.completed_count() == 0x100000000ull);
         CHECK(gate.pending_count() == 2);
         CHECK(gate.is_complete(s2) && !gate.is_complete(s3));
+        (void)gate.poll();
+        CHECK(gate.stats().signals_pending == 2);
+        {
+            std::lock_guard<std::mutex> lk(released_mu);
+            CHECK(released.empty());
+        }
 
-        done->fetch_add(1, std::memory_order_release);  // u32 1 -> 0x100000001 -> releases signal 1
-        CHECK(gate.poll() == 1 && released == std::vector<int>{1});
+        // Force the background poller to release signal 1 before the main thread polls.
+        done->fetch_add(1, std::memory_order_release);  // u32 1 -> 0x100000001
+        gate.notify();
+        CHECK(wait_for([&] {
+            std::lock_guard<std::mutex> lk(released_mu);
+            return !released.empty();
+        }));
+        CHECK(gate.poll() == 0);
+        {
+            std::lock_guard<std::mutex> lk(released_mu);
+            CHECK((released == std::vector<int>{1}));
+        }
+        CHECK(gate.stats().signals_pending == 1);
         CHECK(gate.stats().completed == 0x100000001ull);
 
         done->fetch_add(1, std::memory_order_release);  // u32 2 -> 0x100000002 -> releases signal 2
-        CHECK(gate.poll() == 1 && (released == std::vector<int>{1, 2}));
+        (void)gate.poll();  // Either caller may release the signal.
+        CHECK(wait_for([&] {
+            std::lock_guard<std::mutex> lk(released_mu);
+            return released.size() >= 2;
+        }));
+        {
+            std::lock_guard<std::mutex> lk(released_mu);
+            CHECK((released == std::vector<int>{1, 2}));
+        }
         CHECK(gate.pending_count() == 0 && gate.completed_count() == 0x100000002ull);
     }
 
