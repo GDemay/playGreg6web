@@ -2454,7 +2454,8 @@ class TestServeLocalRangeFastpath(unittest.TestCase):
         )
         etag1 = hdr1.get("ETag")
         self.assertTrue(etag1)
-        can_cache = serve_local._INTERSTAGE_METADATA_CACHE_RELIABLE and bool(reflect_path.stat().st_ino)
+        can_cache = (not serve_local._INTERSTAGE_METADATA_CACHE_RELIABLE
+                     or bool(reflect_path.stat().st_ino))
         self.assertEqual(self.httpd.interstage_sidecar_cache.stats()["misses"], int(can_cache))
         self.assertEqual(self.httpd.interstage_sidecar_cache.stats()["hits"], 0)
 

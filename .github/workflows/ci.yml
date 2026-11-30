@@ -92,6 +92,7 @@ jobs:
           tests.test_serve_local.TestServeLocalRangeFastpath.test_interstage_actual_windows_reparses_same_inode_same_mtime
           tests.test_serve_local.TestServeLocalRangeFastpath.test_interstage_global_read_limit_covers_distinct_paths
           tests.test_serve_local.TestServeLocalRangeFastpath.test_interstage_windows_burst_progresses_without_unsafe_sharing
+          tests.test_serve_local.TestServeLocalRangeFastpath.test_shaders_interstage_static_and_dynamic_fallback_with_cache
       - name: Configure (PLAYGTA6_NATIVE_EXECUTOR=ON)
         run: cmake -S runtime -B build-native-exec -DCMAKE_BUILD_TYPE=Release -DPLAYGTA6_NATIVE_EXECUTOR=ON "-DFETCHCONTENT_BASE_DIR=${{ github.workspace }}/.fc-cache"
       - name: Build everything (boot harness, executor, and all runtime unit tests)
