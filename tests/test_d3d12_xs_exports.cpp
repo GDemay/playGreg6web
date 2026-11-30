@@ -2417,6 +2417,9 @@ void test_readback_submission_signal_during_sink() {
     dx::set_device_options(options);
     Scene scene(fx);
     auto* dev = host_device(scene.device);
+    // Run the release callback on this thread so it has finished using the fence and device
+    // before scene teardown; the fence word alone does not prove the callback has returned.
+    CHECK(dev->readbacks().disable_background_poller_for_testing());
     auto* queue = object_of<dg::CommandQueue>(scene.queue);
     const uint64_t list = scene.new_list();
     const uint64_t gpu = committed(fx, scene.device, 1, buffer_desc(256), 0x800);
@@ -2439,14 +2442,11 @@ void test_readback_submission_signal_during_sink() {
     std::memset(reinterpret_cast<void*>(static_cast<uintptr_t>(packet.dst_addr)), 0x72, 4);
     auto* done = reinterpret_cast<std::atomic<uint32_t>*>(static_cast<uintptr_t>(packet.done_addr));
     done->fetch_add(1); // Consumer can complete before the sink call returns.
-    dev->readbacks().poll();
+    CHECK(dev->readbacks().poll() == 0);
     CHECK(load64(word) == 0); // The entire submission handoff is still in progress.
     release.store(true, std::memory_order_release);
     submitter.join();
-    dev->readbacks().poll();
-    while (load64(word) != 1 && std::chrono::steady_clock::now() < deadline) {
-        std::this_thread::yield();
-    }
+    CHECK(dev->readbacks().poll() == 1);
     CHECK(load64(word) == 1);
     active.store(false, std::memory_order_release);
     scene.release_all({list, gpu, rb, fence});
