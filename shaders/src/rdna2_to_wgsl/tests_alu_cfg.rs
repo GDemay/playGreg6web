@@ -1,4 +1,7 @@
 
+#[path = "../../tests/fixtures/wrexec_shader.rs"]
+mod wrexec_shader;
+
 use super::*;
 use crate::rdna2::decode_program;
 use crate::rdna2_cfg::{ControlFlowGraph, StructuredNode, classify_exec_mask_op, structure_cfg};
@@ -970,15 +973,31 @@ fn s_andn2_wrexec_b32_and_saveexec_b64_with_execz_translate_without_unsupported_
     let out = translate_as(&words, Rdna2StageOverride::Compute);
     assert_eq!(out.unsupported_op_count, 0, "WGSL:\n{}", out.wgsl);
     assert_eq!(out.translated_op_count, 7, "WGSL:\n{}", out.wgsl);
-    // Starting from `exec_mask == 1u`, `s_andn2_wrexec_b32` yields `((vcc & ~1u) & 1u) == 0u`,
-    // so `ir_opt` may fold the `s_cbranch_execz` guard cleanly into a dead branch.
-    assert!(
-        (out.wgsl.contains("if (") && out.wgsl.contains("& 1u"))
-            || out.ir_opt.dead_branches_folded > 0,
-        "WGSL:\n{}",
-        out.wgsl
-    );
     assert_naga_wgsl_valid(&out.wgsl);
+
+    // With one active lane, vcc_lo is either 0 or 1; vcc_lo & ~exec_lo
+    // is zero in both cases. Execute the optimized WGSL instead of relying on
+    // a particular textual spelling of the mask or on a dead-branch count.
+    use crate::wave_emul::interp::{Memory, Val, run_compute};
+    for input_one in [false, true] {
+        let bytes = words_to_bytes(&wrexec_shader::words(input_one));
+        let opts = Rdna2TranslateOptions { stage: Rdna2StageOverride::Compute,
+            workgroup_size: [1, 1, 1], ..Default::default() };
+        let translated = translate_rdna2_to_wgsl(&bytes, &opts).unwrap();
+        assert_eq!(translated.unsupported_op_count, 0);
+        let module = naga::front::wgsl::parse_str(&translated.wgsl).unwrap();
+        let memory = Memory::new(&module);
+        let buffer_name = module.global_variables.iter().find_map(|(_, global)| {
+            global.binding.as_ref().filter(|b| b.group == 0 && b.binding == 3)
+                .and_then(|_| global.name.as_deref())
+        }).expect("expected the storage buffer at binding 0:3");
+        let sentinel = 0xdead_beef;
+        memory.set(&module, buffer_name, Val::C(vec![Val::U(sentinel); 64]));
+        run_compute(&module, &memory, "cs_main", [1, 1, 1]);
+        let output = memory.get(&module, buffer_name);
+        assert_eq!(output.comps()[0].u(), sentinel, "input_one={input_one}");
+        assert_eq!(output.comps()[1].u(), 4.0f32.to_bits(), "input_one={input_one}");
+    }
 
     // Wave64 form: s_and_saveexec_b64 s[4:5], vcc ; s_cbranch_execnz T ; s_branch E
     // T: v_mov_b32 v1, 2.0 ; buffer_store_dword v1, v0, s[8:11]
