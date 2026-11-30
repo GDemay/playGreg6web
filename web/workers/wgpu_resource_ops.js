@@ -4741,6 +4741,12 @@
                 } else if (usedPendingEncoder) {
                   processor._hasPendingUploadCommands = true;
                   processor._hasPendingGpuDetile = true;
+                  // The default texture extension must submit this encoder before
+                  // a later direct queue.writeTexture to the same destination.
+                  const texturePackets = processor.extension;
+                  if (texturePackets && typeof texturePackets.trackPendingGpuDetile === 'function') {
+                    texturePackets.trackPendingGpuDetile(encoder, texture);
+                  }
                 }
                 const bytesDetiled =
                   typeof dispatchRes.bytesDetiled === 'number' &&

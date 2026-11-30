@@ -938,6 +938,41 @@ test('active _pendingEncoder reuse flushes before clobbering shared tiled stagin
   processor.destroy();
 });
 
+test('direct texture writes flush a pending GPU detile only for its destination', () => {
+  const gpu = createComputeCapableMockDevice();
+  const processor = new WgpuCommandProcessor(gpu.device, gpu.ctx, { format: 'bgra8unorm' });
+  require('../web/workers/render_state_packets.js').installRenderStatePackets(processor);
+  const texturePackets = require('../web/workers/texture_packets.js').installTexturePackets(processor);
+  processor.executeCommandBuffer(buildCreateTexturePacket(40, 16, 16, TEXTURE_FORMAT.RGBA8_UNORM));
+  processor.executeCommandBuffer(buildCreateTexturePacket(41, 16, 16, TEXTURE_FORMAT.RGBA8_UNORM));
+
+  const original = makeSyntheticLinear(16 * 16 * 4, 0xa01);
+  const tiled = tile2DReference(
+    { swizzleMode: GFX10_SWIZZLE_MODE.SW_64KB_S, blocksX: 16, blocksY: 16, bytesPerBlock: 4 },
+    original
+  );
+  processor._ensurePendingEncoder();
+  const detile = processor.writeTiledTextureToGpu(40, tiled.tiledBytes, {
+    swizzleMode: GFX10_SWIZZLE_MODE.SW_64KB_S,
+  });
+  assert.equal(detile.ok, true);
+  assert.equal(detile.usedGpu, true);
+  assert.equal(processor._hasPendingGpuDetile, true);
+  assert.equal(processor.extension, texturePackets);
+
+  processor.executeCommandBuffer(buildWriteTexturePacket(41, 16, 16, 64, new Uint8Array(1024).fill(33)));
+  assert.equal(gpu.submittedCommandBuffers.length, 0, 'unrelated texture must not force a flush');
+  assert.equal(processor._hasPendingGpuDetile, true);
+
+  processor.executeCommandBuffer(buildWriteTexturePacket(40, 16, 16, 64, new Uint8Array(1024).fill(22)));
+  assert.equal(gpu.submittedCommandBuffers.length, 1, 'destination upload must follow detile submission');
+  assert.equal(processor._hasPendingGpuDetile, false);
+  assert.equal(gpu.writeTextureCalls.length, 2);
+  assert.deepEqual(extractTightRows(gpu.copyBufferToTextureCalls[0].copiedBytes, 256, 64, 16), original);
+  assert.ok(gpu.writeTextureCalls[1].bytes.every(value => value === 22));
+  processor.destroy();
+});
+
 test('buildGpuTelemetrySnapshot() and worker handler surface sanitized detiler telemetry + preserve linear WriteTexture', async () => {
   const gpu = createComputeCapableMockDevice();
   const messages = [];

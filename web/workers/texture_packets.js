@@ -2638,6 +2638,8 @@
       this._reusableViewFormatsResult = { viewFormats: undefined, siblingAdded: false };
       this._reusableViewFormatsArr = [];
       this._pendingStagedTextures = new Set();
+      // Weak keys/values avoid retaining finished encoders or destroyed textures.
+      this._pendingDetileTargets = new WeakMap();
       this._sharedDirectQueue = null;
       this._sharedDirectSupported = null;
 
@@ -3414,6 +3416,16 @@
       }
     }
 
+    trackPendingGpuDetile(encoder, texture) {
+      if (!encoder || !texture) return;
+      let targets = this._pendingDetileTargets.get(encoder);
+      if (!targets) {
+        targets = new WeakSet();
+        this._pendingDetileTargets.set(encoder, targets);
+      }
+      targets.add(texture);
+    }
+
     _writeBufferChunked(device, buffer, bufferOffset, bytes) {
       const len = bytes.byteLength;
       if (len === 0) {
@@ -3462,8 +3474,8 @@
       rawSizeFallback
     ) {
       const src = toUint8Array(rawData, 'writeTexture');
-      // Prevent queue.writeTexture from overtaking an earlier staged copyBufferToTexture to
-      // the same texture recorded on processor._pendingEncoder (WebGPU queue timeline order).
+      // Prevent queue.writeTexture from overtaking an earlier staged upload or GPU detile
+      // to the same texture recorded on processor._pendingEncoder.
       const proc = this.processor;
       if (proc) {
         if (!proc._hasPendingUploadCommands) {
@@ -3472,7 +3484,8 @@
           }
         } else if (
           proc._pendingEncoder &&
-          this._pendingStagedTextures.has(texture) &&
+          (this._pendingStagedTextures.has(texture) ||
+            this._pendingDetileTargets.get(proc._pendingEncoder)?.has(texture)) &&
           typeof proc._flushPendingUploads === 'function'
         ) {
           this._pendingStagedTextures.clear();
