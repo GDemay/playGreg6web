@@ -115,3 +115,67 @@ Both worker reports had zero validation errors, device losses, skipped draws,
 fallback draw/sampler bindings and pending shader work. As a negative control,
 zeroing the first captured packet in a separate scratch copy failed at byte
 4096. These checks are synthetic and make no timing or game-playability claim.
+
+## Synthetic guest queue and loader transport
+
+A second synthetic runtime exercises the normal C++ `CommandQueue::execute`
+submission path: a closed empty command list causes each translated-buffer
+flush, and the default `os::wgpu_submit` sink calls the production Wasm host
+import. The real browser loader forwards the commands to its real GPU worker.
+A synthetic readback packet submitted through the same sink copies the complete
+2 MiB GPU buffer into shared Wasm memory; the fixture checks every byte against
+an independent oracle and checks actual upload and comparison counters. No
+Present is sent. This enters the queue implementation directly from synthetic
+C++; it does not exercise guest COM-vtable dispatch, a game's code, or the
+pthread MessagePort transport branch. It makes no timing or playability claim.
+
+On Apple M5/macOS with Chrome 158 and Emscripten 4.0.10, baseline main
+`57e4684f46f1f666c85ce40668b10e7db839f1d8` and the candidate runtime both passed
+with the default profile and with the loader asked for `memoryProfile=low`.
+Each observed eight uploads / 32,768 bytes, 524,288 compared bytes, 12 worker
+packets and a byte-exact readback. There were no reported errors, device losses,
+draws or dispatches. Telemetry after resource teardown still reported one
+2,097,152-byte deferred destroy in each run; this check does not establish when
+that resource is physically reclaimed. The low-profile run checks compatibility,
+not the profile's configured staging limits.
+
+The following uses fresh scratch worktrees and builds the same fixture against
+both variants. Activate Emscripten 4.0.10 first, set `CAND_REF` to the reviewed
+PR head, and set `CHROME` to a Chrome executable. Node 24+ and WebGPU are needed.
+The missing `host_log` and `host_wgpu_submit` linker warnings are expected: the
+real loader installs those imports, and the run fails if the transport does not
+complete. The 4 GiB guest arena is the existing Wasm test configuration.
+
+```sh
+: "${CAND_REF:?Set CAND_REF to the exact PR head}"
+: "${CHROME:?Set CHROME to the Chrome executable}"
+BASE_REF=57e4684f46f1f666c85ce40668b10e7db839f1d8
+scratch=$(mktemp -d)
+git worktree add --detach "$scratch/base" "$BASE_REF"
+git worktree add --detach "$scratch/candidate" "$CAND_REF"
+for variant in base candidate; do
+  emcmake cmake -S "$scratch/$variant/runtime" -B "$scratch/$variant-build" -G Ninja \
+    -DCMAKE_BUILD_TYPE=Release -DPLAYGTA6_WASM_TESTS=ON -DPLAYGTA6_OPUS=OFF
+  cmake --build "$scratch/$variant-build" --target playgta6_core --parallel 4
+  mkdir -p "$scratch/$variant-transport"
+  em++ -DPLAYGTA6_PROCESS_GUEST_SPACE_SIZE=4294967296ULL -I "$scratch/candidate/runtime" \
+    -O3 -DNDEBUG -std=c++20 -pthread -sMEMORY64=1 -fexceptions \
+    -sPTHREAD_POOL_SIZE=4 -sMODULARIZE=1 -sEXPORT_NAME=createRuntimeModule \
+    -sALLOW_MEMORY_GROWTH=1 -sMAXIMUM_MEMORY=16GB -Wl,--wrap=sbrk \
+    -sENVIRONMENT=worker -sERROR_ON_UNDEFINED_SYMBOLS=0 -lexports.js \
+    "$scratch/candidate/tests/wasm_fragmented_queue_transport.cpp" \
+    "$scratch/$variant-build/libplaygta6_core.a" -o "$scratch/$variant-transport/runtime.js"
+done
+for profile in default low; do
+  node "$scratch/candidate/tools/browser_perf/check_wasm_fragmented_flush.cjs" \
+    "$scratch/base-transport" "$scratch/candidate-transport" "$CHROME" --transport \
+    "$scratch/base" "$scratch/candidate" "$profile"
+done
+```
+
+For a negative control, compile the same fixture with
+`-DPG6_SYNTHETIC_DROP_WRITE` into a separate baseline transport directory and
+rerun the final command with that directory in place of `base-transport`. The
+runner must fail on the first missing value at GPU readback byte 4096. The
+fixture does not alter the oracle in that mode. Remove the scratch worktrees
+with `git worktree remove --force` when finished.
