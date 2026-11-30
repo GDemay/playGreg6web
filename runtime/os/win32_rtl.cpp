@@ -18,9 +18,11 @@
 #include <vector>
 
 #include "guest/com_bridge.h"
+#include "os/blocked_sync_diag.h"
 #include "os/guest_window.h"
 #include "os/vmem.h"
 #include "os/win32_loader.h"
+#include "os/win32_sync.h"
 
 namespace playgta6::os::win32 {
 
@@ -189,7 +191,12 @@ uint64_t read_init_once_window(uint64_t window_va, const InitOnce* fallback) {
 void write_init_once_window(uint64_t window_va, InitOnce* once, bool is_bounce, uint64_t val) {
     if (is_bounce) {
         once->ptr = val;
+        // Live guest memory is written below: a later Buffers::finish() must not copy this stale
+        // bounce over a state another thread has published since.
+        guest_window::disarm_bounce_writeback(once, sizeof(InitOnce));
     }
+    // Pin the slot so a concurrent run relocation cannot copy the frame mid-write.
+    const guest_window::WritePin pin(window_va, sizeof(uint64_t));
     if (void* live = guest_window::contiguous(window_va, sizeof(uint64_t))) [[likely]] {
         std::atomic_ref<uint64_t>(*static_cast<uint64_t*>(live))
             .store(val, std::memory_order_release);
@@ -216,13 +223,22 @@ bool init_once_run_window(InitOnce* once,
         return true;
     }
 
+    // Slow path (another thread is running `body`, or this one will run it): both may block for
+    // long, so suspend this thread's WritePins (e.g. the thunk's pin on this INIT_ONCE) for its
+    // whole duration so window run relocations never deadlock on us. Every access below
+    // re-translates `window_va`, so a relocation in between is harmless.
+    const guest_window::ScopedSuspendWritePins suspend_pins;
     const uint64_t key = window_va | guest_window::kSyncKeyWindowTag;
     InitOnceBucket& bucket = init_once_bucket(key);
     for (;;) {
         std::unique_lock<std::mutex> lock(bucket.mutex);
-        while (std::find(bucket.in_progress.begin(), bucket.in_progress.end(), key) !=
-               bucket.in_progress.end()) {
-            bucket.cv.wait(lock);
+        if (std::find(bucket.in_progress.begin(), bucket.in_progress.end(), key) !=
+            bucket.in_progress.end()) {
+            const ScopedBlockedSync diag(GetCurrentThreadId(), "init_once", key);
+            while (std::find(bucket.in_progress.begin(), bucket.in_progress.end(), key) !=
+                   bucket.in_progress.end()) {
+                bucket.cv.wait(lock);
+            }
         }
         const uint64_t v = read_init_once_window(window_va, once);
         if ((v & 3u) == 2u) {
@@ -637,7 +653,12 @@ bool InitOnceRun(InitOnce* once, const InitOnceBody& body, uint64_t* context_out
                 continue;
             }
             uint64_t context = 0;
-            const InitOnceOutcome outcome = body(&context);
+            InitOnceOutcome outcome = InitOnceOutcome::Failed;
+            {
+                // `body` may block (or wait on threads that wait on us): suspend WritePins.
+                const guest_window::ScopedSuspendWritePins suspend_pins;
+                outcome = body(&context);
+            }
             if (outcome == InitOnceOutcome::Completed) {
                 if ((context & 3u) != 0) {
                     state.store(0, std::memory_order_release);
@@ -658,9 +679,13 @@ bool InitOnceRun(InitOnce* once, const InitOnceBody& body, uint64_t* context_out
         }
         if ((v & 3u) == 1u) {
             InitOnceBucket& bucket = init_once_bucket(key);
+            const guest_window::ScopedSuspendWritePins suspend_pins;
             std::unique_lock<std::mutex> lock(bucket.mutex);
             bucket.waiters.fetch_add(1, std::memory_order_seq_cst);
-            bucket.cv.wait(lock, [&] { return (state.load(std::memory_order_acquire) & 3u) != 1u; });
+            if ((state.load(std::memory_order_acquire) & 3u) == 1u) {
+                const ScopedBlockedSync diag(GetCurrentThreadId(), "init_once", key);
+                bucket.cv.wait(lock, [&] { return (state.load(std::memory_order_acquire) & 3u) != 1u; });
+            }
             bucket.waiters.fetch_sub(1, std::memory_order_release);
             continue;
         }
@@ -674,6 +699,10 @@ bool InitOnceExecuteOnce(InitOnce* once, Pg6InitOnceFn fn, void* parameter, void
         SetLastError(ERROR_INVALID_PARAMETER);
         return false;
     }
+    bool context_is_bounce = false;
+    const uint64_t context_va = (context != nullptr && guest_window::enabled())
+                                    ? guest_window::resolve_window_va(context, &context_is_bounce)
+                                    : 0;
     uint64_t result = 0;
     const bool ok = InitOnceRun(
         once,
@@ -685,7 +714,24 @@ bool InitOnceExecuteOnce(InitOnce* once, Pg6InitOnceFn fn, void* parameter, void
         },
         &result);
     if (context != nullptr) {
-        *context = ok ? reinterpret_cast<void*>(static_cast<uintptr_t>(result)) : nullptr;
+        void* const out_val = ok ? reinterpret_cast<void*>(static_cast<uintptr_t>(result)) : nullptr;
+        *context = out_val;
+        // `context` may be a window pointer whose slot was relocated while this thread's pins were
+        // suspended (blocking body/wait), or a split-page bounce copy: re-translate its canonical
+        // window VA (resolved before running) and write live guest memory too, so the result never
+        // lands only in a retired frame.
+        if (const uint64_t va = context_va; va != 0) [[unlikely]] {
+            if (context_is_bounce) {
+                guest_window::disarm_bounce_writeback(context, sizeof(void*));
+            }
+            const guest_window::WritePin pin(va, sizeof(void*));
+            if (auto* live = static_cast<void**>(guest_window::contiguous(va, sizeof(void*)))) {
+                *live = out_val;
+                guest_window::mark_written(va, sizeof(void*));
+            } else {
+                guest_window::copy_to_guest(va, &out_val, sizeof(out_val));
+            }
+        }
     }
     return ok;
 }

@@ -21,6 +21,8 @@
 #include "guest/boot.h"
 #include "guest/program_loader.h"
 #include "guest/streaming_drain_probe.h"
+#include "os/blocked_sync_diag.h"
+#include "os/guest_window.h"
 #include "os/httpfs_mailbox.h"
 #include "os/httpfs_pgim_reader.h"
 #include "os/image_loader.h"
@@ -1306,8 +1308,9 @@ std::string escape_json_str(std::string_view s) {
 
 // Live post-legal / stall runtime diagnostics snapshot for browser diagnostic exports (additive
 // export, zero ABI break): returns a NUL-terminated sanitized JSON string (valid until next call)
-// containing DirectStorage counters/debug state, Win32 blocked waits (>= 1000 ms), and guest
-// streaming_drain counters when readable from the guest VirtualMemoryArena.
+// containing DirectStorage counters/debug state, Win32 blocked waits (>= 1000 ms), active
+// non-WaitFor* sync waits (CS/SRW/CV/InitOnce), live guest-thread snapshots, and guest
+// streaming_drain counters + threads_in_drain when readable from the guest VirtualMemoryArena.
 extern "C" PG6_WASM_BOOT_EXPORT const char* playgta6_runtime_diagnostics_json(void) {
     static std::mutex mutex;
     static std::string json;
@@ -1317,19 +1320,73 @@ extern "C" PG6_WASM_BOOT_EXPORT const char* playgta6_runtime_diagnostics_json(vo
         playgta6::os::scarlett::guest_api::dstorage_stats();
     const std::string ds_debug = playgta6::os::scarlett::guest_api::dstorage_debug_state();
     const std::string blocked = playgta6::os::win32::blocked_waits_json(1000);
+    const std::string blocked_sync = playgta6::os::win32::blocked_sync_json(0);
+
+    std::vector<uint32_t> drain_threads;
+    const std::string live_threads =
+        playgta6::guest::live_threads_diagnostics_json(&drain_threads);
 
     playgta6::guest::StreamingDrainState drain{};
     if (playgta6::os::VirtualMemoryArena* arena = playgta6::os::win32::get_vmem_arena();
         arena != nullptr) {
+        playgta6::os::VirtualMemoryArena::DiagnosticReads diagnostic_reads;
         drain = playgta6::guest::read_streaming_drain(
-            [arena](uint64_t va, void* dst, size_t len) { return arena->read(va, dst, len); },
+            [arena](uint64_t va, void* dst, size_t len) {
+                if (len == 0) {
+                    return true;
+                }
+                if (dst == nullptr || va == 0 || va + len < va) {
+                    return false;
+                }
+                if (playgta6::os::guest_window::translated(va)) {
+                    if (!playgta6::os::guest_window::in_window(va + len - 1)) {
+                        return false;
+                    }
+                    return playgta6::os::guest_window::copy_from_guest(dst, va, len);
+                }
+                return arena->read(va, dst, len);
+            },
             playgta6::guest::kDrainSingletonVa);
     }
-    const std::vector<uint32_t> empty_threads;
-    const std::string drain_json = playgta6::guest::streaming_drain_json(drain, empty_threads);
+    const std::string drain_json = playgta6::guest::streaming_drain_json(drain, drain_threads);
+    const bool gw_enabled = playgta6::os::guest_window::enabled();
+    const playgta6::os::guest_window::PinDiagnostics gw_pins =
+        playgta6::os::guest_window::pin_diagnostics();
+    std::string gw_json;
+    gw_json.reserve(256 + static_cast<size_t>(gw_pins.suspended_pin_count) * 64);
+    {
+        char gw_buf[256];
+        std::snprintf(gw_buf,
+                      sizeof(gw_buf),
+                      "{\"enabled\":%s,\"active_write_pins\":%u,\"suspended_write_pins\":%u,"
+                      "\"pin_waiters\":%u,\"pin_wait_count\":%llu,\"max_pin_wait_ms\":%.3f,"
+                      "\"current_max_pin_wait_ms\":%.3f,\"suspended_pins\":[",
+                      gw_enabled ? "true" : "false",
+                      gw_pins.active_write_pins,
+                      gw_pins.suspended_write_pins,
+                      gw_pins.pin_waiters,
+                      static_cast<unsigned long long>(gw_pins.pin_wait_count),
+                      gw_pins.max_pin_wait_ms,
+                      gw_pins.current_max_pin_wait_ms);
+        gw_json += gw_buf;
+        for (uint32_t i = 0; i < gw_pins.suspended_pin_count; ++i) {
+            const auto& entry = gw_pins.suspended_pins[i];
+            char entry_buf[96];
+            std::snprintf(entry_buf,
+                          sizeof(entry_buf),
+                          "%s{\"tid\":%u,\"first_va\":\"0x%llx\",\"last_va\":\"0x%llx\"}",
+                          i == 0 ? "" : ",",
+                          entry.tid,
+                          static_cast<unsigned long long>(entry.first_va),
+                          static_cast<unsigned long long>(entry.last_va));
+            gw_json += entry_buf;
+        }
+        gw_json += "]}";
+    }
 
     json.clear();
-    json.reserve(512 + ds_debug.size() + blocked.size() + drain_json.size());
+    json.reserve(768 + ds_debug.size() + blocked.size() + blocked_sync.size() +
+                 live_threads.size() + drain_json.size() + gw_json.size());
     json += "{\"dstorage\":{";
     json += "\"requests_completed\":" + std::to_string(ds.requests_completed);
     json += ",\"requests_failed\":" + std::to_string(ds.requests_failed);
@@ -1346,8 +1403,14 @@ extern "C" PG6_WASM_BOOT_EXPORT const char* playgta6_runtime_diagnostics_json(vo
     json += ",\"debug_state\":" + escape_json_str(ds_debug);
     json += "},\"blocked_waits\":";
     json += blocked;
+    json += ",\"blocked_sync\":";
+    json += blocked_sync;
+    json += ",\"live_threads\":";
+    json += live_threads;
     json += ",\"streaming_drain\":";
     json += drain_json;
+    json += ",\"guest_window\":";
+    json += gw_json;
     json += "}";
     return json.c_str();
 }

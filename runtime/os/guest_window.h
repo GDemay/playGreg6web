@@ -123,6 +123,12 @@ inline constexpr uint64_t kSyncKeyWindowTag = uint64_t{1} << 63;
 // `*out_is_bounce` is set to true iff `host` matched an active Buffers bounce copy.
 uint64_t resolve_window_va(const void* host, bool* out_is_bounce = nullptr);
 
+// When `host` is exactly the start of one of the calling thread's active Buffers bounce copies of
+// `bytes` bytes, stops Buffers::finish() from copying that bounce back to the guest: a sync
+// primitive that already synchronized with live guest memory must not have its newer fields (set
+// by other threads since the copy was taken) overwritten by the stale bounce bytes.
+void disarm_bounce_writeback(const void* host, size_t bytes);
+
 // Canonical synchronization identity for `host`: when the translated window is enabled and `host`
 // belongs to a window slot or an active bounce copy, returns `window_va | kSyncKeyWindowTag` so
 // slot relocations and bounce copies share one stable key that never collides with host pointers.
@@ -191,8 +197,68 @@ public:
 private:
     uint64_t id_ = 0;
 };
+
+// Temporarily suspends all active WritePins owned by the current thread for the duration of a
+// blocking wait (e.g. contended EnterCriticalSection, AcquireSRWLock*, SleepConditionVariable*,
+// WaitFor*, InitOnce*, Sleep) so concurrent XMemMapPhysicalPages run relocations never deadlock
+// waiting on a sleeping thread. On destruction, waits for any in-flight overlapping relocation to
+// publish its new window slots before restoring the thread's pins. Zero heap allocations for up
+// to 4 concurrent pins per thread; a single relaxed atomic load when the process has no pins.
+class ScopedSuspendWritePins {
+public:
+    ScopedSuspendWritePins();
+    ScopedSuspendWritePins(const ScopedSuspendWritePins&) = delete;
+    ScopedSuspendWritePins& operator=(const ScopedSuspendWritePins&) = delete;
+    ~ScopedSuspendWritePins();
+
+private:
+    static constexpr size_t kInlineCap = 4;
+    uint64_t inline_ids_[kInlineCap] = {};
+    size_t inline_count_ = 0;
+    std::vector<uint64_t> extra_ids_;
+};
+
+// Scoped relocation fence held by XMem run relocation while copying live window frames and
+// atomically publishing their new slot mappings. `try_begin` fails (without installing a fence)
+// if another thread holds an active overlapping WritePin; while held, new or restored WritePins
+// on overlapping slots wait until the relocation finishes publishing.
+class RelocationScope {
+public:
+    RelocationScope() = default;
+    RelocationScope(const RelocationScope&) = delete;
+    RelocationScope& operator=(const RelocationScope&) = delete;
+    RelocationScope(RelocationScope&& other) noexcept;
+    RelocationScope& operator=(RelocationScope&& other) noexcept;
+    ~RelocationScope();
+
+    bool try_begin(uint64_t first_va, uint64_t last_va_inclusive);
+    void end();
+
+private:
+    uint64_t id_ = 0;
+};
+
 bool has_other_thread_write_pin(uint64_t first_va, uint64_t last_va_inclusive);
 void wait_other_thread_write_pins(uint64_t first_va, uint64_t last_va_inclusive);
+
+struct PinEntryDiag {
+    uint32_t tid = 0;
+    uint64_t first_va = 0;
+    uint64_t last_va = 0;
+};
+
+struct PinDiagnostics {
+    static constexpr size_t kMaxEntryDiag = 16;
+    uint32_t active_write_pins = 0;
+    uint32_t suspended_write_pins = 0;
+    uint32_t pin_waiters = 0;
+    uint64_t pin_wait_count = 0;
+    double max_pin_wait_ms = 0.0;
+    double current_max_pin_wait_ms = 0.0;
+    uint32_t suspended_pin_count = 0;
+    PinEntryDiag suspended_pins[kMaxEntryDiag] = {};
+};
+PinDiagnostics pin_diagnostics();
 
 // Verification (tests, and real-program runs): a reader that uses the marks also compares the
 // unmarked slots and reports changes found there (note_verify_miss): a miss is a writer that did
@@ -333,6 +399,8 @@ public:
     size_t bounce_count() const { return bounces_.size(); }
     // Resolves `host` against any active bounce copies on the calling thread (0 if none match).
     static uint64_t active_bounce_guest_address(const void* host) noexcept;
+    // See guest_window::disarm_bounce_writeback(). True iff a matching bounce was disarmed.
+    static bool disarm_active_bounce(const void* host, size_t bytes) noexcept;
 
 private:
     struct Bounce {

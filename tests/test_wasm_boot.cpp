@@ -25,11 +25,15 @@
 #include "guest/com_bridge.h"
 #include "guest/guest_runtime.h"
 #include "guest/program_loader.h"
+#include "guest/streaming_drain_probe.h"
+#include "os/guest_window.h"
 #include "os/httpfs_mailbox.h"
 #include "os/image_loader.h"
 #include "os/vmem.h"
 #include "os/win32_kernel.h"
 #include "os/win32_loader.h"
+#include "os/win32_rtl.h"
+#include "os/win32_sync.h"
 #include "os/xbox_scarlett.h"
 #include "wasm_boot.h"
 
@@ -450,6 +454,7 @@ std::vector<uint8_t> make_valid_pgim(uint64_t base, uint32_t entry_rva) {
 bool g_test_dllmain_ran = false;
 bool g_test_entry_ran = false;
 std::function<void()> g_test_entry_hook;
+playgta6::GuestState* g_test_entry_state = nullptr;
 
 void fake_dll_main(playgta6::GuestState* s) {
     g_test_dllmain_ran = true;
@@ -459,9 +464,11 @@ void fake_dll_main(playgta6::GuestState* s) {
 
 void fake_exe_entry(playgta6::GuestState* s) {
     g_test_entry_ran = true;
+    g_test_entry_state = s;
     if (g_test_entry_hook) {
         g_test_entry_hook();
     }
+    g_test_entry_state = nullptr;
     s->gpr[playgta6::GuestReg::Rax] = 42;
     s->gpr[playgta6::GuestReg::Rsp] += 8;
 }
@@ -2266,6 +2273,560 @@ void test_program_boot_scoped_httpfs_bridge_concurrent_and_256k_chunks() {
     CHECK(fs.handles.empty());
 }
 
+// Minimal strict JSON syntax validator (no third-party JSON parser dependency).
+struct JsonValidator {
+    std::string_view s;
+    size_t pos = 0;
+
+    void skip_ws() {
+        while (pos < s.size() &&
+               (s[pos] == ' ' || s[pos] == '\t' || s[pos] == '\r' || s[pos] == '\n')) {
+            ++pos;
+        }
+    }
+
+    bool parse_string() {
+        if (pos >= s.size() || s[pos] != '"') {
+            return false;
+        }
+        ++pos;
+        while (pos < s.size()) {
+            const unsigned char c = static_cast<unsigned char>(s[pos++]);
+            if (c == '"') {
+                return true;
+            }
+            if (c < 0x20u) {
+                return false;
+            }
+            if (c == '\\') {
+                if (pos >= s.size()) {
+                    return false;
+                }
+                const char esc = s[pos++];
+                if (esc == 'u') {
+                    if (pos + 4 > s.size()) {
+                        return false;
+                    }
+                    for (int i = 0; i < 4; ++i) {
+                        const char h = s[pos++];
+                        const bool is_hex = (h >= '0' && h <= '9') || (h >= 'a' && h <= 'f') ||
+                                            (h >= 'A' && h <= 'F');
+                        if (!is_hex) {
+                            return false;
+                        }
+                    }
+                } else if (esc != '"' && esc != '\\' && esc != '/' && esc != 'b' &&
+                           esc != 'f' && esc != 'n' && esc != 'r' && esc != 't') {
+                    return false;
+                }
+            }
+        }
+        return false;
+    }
+
+    bool parse_number() {
+        if (pos < s.size() && s[pos] == '-') {
+            ++pos;
+        }
+        if (pos >= s.size()) {
+            return false;
+        }
+        if (s[pos] == '0') {
+            ++pos;
+        } else if (s[pos] >= '1' && s[pos] <= '9') {
+            while (pos < s.size() && s[pos] >= '0' && s[pos] <= '9') {
+                ++pos;
+            }
+        } else {
+            return false;
+        }
+        if (pos < s.size() && s[pos] == '.') {
+            ++pos;
+            if (pos >= s.size() || s[pos] < '0' || s[pos] > '9') {
+                return false;
+            }
+            while (pos < s.size() && s[pos] >= '0' && s[pos] <= '9') {
+                ++pos;
+            }
+        }
+        if (pos < s.size() && (s[pos] == 'e' || s[pos] == 'E')) {
+            ++pos;
+            if (pos < s.size() && (s[pos] == '+' || s[pos] == '-')) {
+                ++pos;
+            }
+            if (pos >= s.size() || s[pos] < '0' || s[pos] > '9') {
+                return false;
+            }
+            while (pos < s.size() && s[pos] >= '0' && s[pos] <= '9') {
+                ++pos;
+            }
+        }
+        return true;
+    }
+
+    bool parse_value() {
+        skip_ws();
+        if (pos >= s.size()) {
+            return false;
+        }
+        const char c = s[pos];
+        if (c == '"') {
+            return parse_string();
+        }
+        if (c == '{') {
+            ++pos;
+            skip_ws();
+            if (pos < s.size() && s[pos] == '}') {
+                ++pos;
+                return true;
+            }
+            for (;;) {
+                skip_ws();
+                if (!parse_string()) {
+                    return false;
+                }
+                skip_ws();
+                if (pos >= s.size() || s[pos] != ':') {
+                    return false;
+                }
+                ++pos;
+                if (!parse_value()) {
+                    return false;
+                }
+                skip_ws();
+                if (pos >= s.size()) {
+                    return false;
+                }
+                if (s[pos] == '}') {
+                    ++pos;
+                    return true;
+                }
+                if (s[pos] != ',') {
+                    return false;
+                }
+                ++pos;
+            }
+        }
+        if (c == '[') {
+            ++pos;
+            skip_ws();
+            if (pos < s.size() && s[pos] == ']') {
+                ++pos;
+                return true;
+            }
+            for (;;) {
+                if (!parse_value()) {
+                    return false;
+                }
+                skip_ws();
+                if (pos >= s.size()) {
+                    return false;
+                }
+                if (s[pos] == ']') {
+                    ++pos;
+                    return true;
+                }
+                if (s[pos] != ',') {
+                    return false;
+                }
+                ++pos;
+            }
+        }
+        if (s.compare(pos, 4, "true") == 0) {
+            pos += 4;
+            return true;
+        }
+        if (s.compare(pos, 5, "false") == 0) {
+            pos += 5;
+            return true;
+        }
+        if (s.compare(pos, 4, "null") == 0) {
+            pos += 4;
+            return true;
+        }
+        return parse_number();
+    }
+
+    static bool is_valid(std::string_view json) {
+        JsonValidator v{json, 0};
+        if (!v.parse_value()) {
+            return false;
+        }
+        v.skip_ws();
+        return v.pos == v.s.size();
+    }
+};
+
+std::string format_hex_u64(uint64_t v) {
+    char buf[24];
+    std::snprintf(buf, sizeof(buf), "0x%llx", static_cast<unsigned long long>(v));
+    return buf;
+}
+
+bool wait_for_diag_substring(const std::string& needle,
+                             std::string& matched_json,
+                             int timeout_ms = 2000) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+    while (std::chrono::steady_clock::now() < deadline) {
+        const char* raw = playgta6_runtime_diagnostics_json();
+        if (raw != nullptr) {
+            std::string snap(raw);
+            if (snap.find(needle) != std::string::npos) {
+                matched_json = std::move(snap);
+                return true;
+            }
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    return false;
+}
+
+void test_runtime_diagnostics_live_threads_and_blocked_sync() {
+    namespace win32 = playgta6::os::win32;
+
+    // 1. Idle snapshot (no active boot, no contended sync): valid JSON with empty arrays.
+    {
+        playgta6::guest::reset_boot();
+        const char* raw = playgta6_runtime_diagnostics_json();
+        CHECK(raw != nullptr);
+        const std::string idle(raw != nullptr ? raw : "");
+        CHECK(JsonValidator::is_valid(idle));
+        CHECK(idle.find("\"live_threads\":[]") != std::string::npos);
+        CHECK(idle.find("\"blocked_sync\":[]") != std::string::npos);
+        CHECK(idle.find("\"blocked_waits\":") != std::string::npos);
+        CHECK(idle.find("\"streaming_drain\":") != std::string::npos);
+    }
+
+    // 2. Multi-threaded contended EnterCriticalSection appears in blocked_sync and clears on leave.
+    {
+        win32::CriticalSection cs{};
+        win32::InitializeCriticalSection(&cs);
+        win32::EnterCriticalSection(&cs);
+
+        std::atomic<uint32_t> worker_tid{0};
+        std::atomic<bool> worker_entered{false};
+        std::thread worker([&]() {
+            worker_tid.store(win32::GetCurrentThreadId(), std::memory_order_release);
+            win32::EnterCriticalSection(&cs);
+            worker_entered.store(true, std::memory_order_release);
+            win32::LeaveCriticalSection(&cs);
+        });
+
+        const std::string key_hex =
+            format_hex_u64(static_cast<uint64_t>(reinterpret_cast<uintptr_t>(&cs)));
+        std::string snap;
+        const bool saw_cs = wait_for_diag_substring("\"kind\":\"cs\",\"key\":\"" + key_hex + "\"", snap);
+        CHECK(saw_cs);
+        CHECK(JsonValidator::is_valid(snap));
+        const uint32_t tid = worker_tid.load(std::memory_order_acquire);
+        CHECK(tid != 0);
+        CHECK(snap.find("\"tid\":" + std::to_string(tid) + ",\"kind\":\"cs\",\"key\":\"" +
+                        key_hex + "\",\"blocked_ms\":") != std::string::npos);
+
+        win32::LeaveCriticalSection(&cs);
+        worker.join();
+        CHECK(worker_entered.load(std::memory_order_acquire));
+
+        const std::string after(playgta6_runtime_diagnostics_json());
+        CHECK(JsonValidator::is_valid(after));
+        CHECK(after.find("\"blocked_sync\":[]") != std::string::npos);
+        win32::DeleteCriticalSection(&cs);
+    }
+
+    // 3. Contended SRWLock (shared & exclusive), ConditionVariable (cv_cs & cv_srw), and InitOnce.
+    {
+        // 3a. SRW shared blocked by exclusive holder.
+        win32::SrwLock srw{};
+        win32::InitializeSRWLock(&srw);
+        win32::AcquireSRWLockExclusive(&srw);
+        std::thread srw_reader([&]() {
+            win32::AcquireSRWLockShared(&srw);
+            win32::ReleaseSRWLockShared(&srw);
+        });
+        const std::string srw_key =
+            format_hex_u64(static_cast<uint64_t>(reinterpret_cast<uintptr_t>(&srw)));
+        std::string snap;
+        CHECK(wait_for_diag_substring("\"kind\":\"srw_shared\",\"key\":\"" + srw_key + "\"", snap));
+        CHECK(JsonValidator::is_valid(snap));
+        win32::ReleaseSRWLockExclusive(&srw);
+        srw_reader.join();
+
+        // 3b. SRW exclusive blocked by shared holder.
+        win32::AcquireSRWLockShared(&srw);
+        std::thread srw_writer([&]() {
+            win32::AcquireSRWLockExclusive(&srw);
+            win32::ReleaseSRWLockExclusive(&srw);
+        });
+        CHECK(wait_for_diag_substring("\"kind\":\"srw_excl\",\"key\":\"" + srw_key + "\"", snap));
+        CHECK(JsonValidator::is_valid(snap));
+        win32::ReleaseSRWLockShared(&srw);
+        srw_writer.join();
+
+        // 3c. SleepConditionVariableCS.
+        win32::CriticalSection cv_cs{};
+        win32::InitializeCriticalSection(&cv_cs);
+        win32::ConditionVariable cv{};
+        win32::InitializeConditionVariable(&cv);
+        std::atomic<bool> cv_ready{false};
+        std::thread cv_waiter([&]() {
+            win32::EnterCriticalSection(&cv_cs);
+            while (!cv_ready.load(std::memory_order_acquire)) {
+                win32::SleepConditionVariableCS(&cv, &cv_cs, win32::INFINITE_TIMEOUT);
+            }
+            win32::LeaveCriticalSection(&cv_cs);
+        });
+        const std::string cv_key =
+            format_hex_u64(static_cast<uint64_t>(reinterpret_cast<uintptr_t>(&cv)));
+        CHECK(wait_for_diag_substring("\"kind\":\"cv_cs\",\"key\":\"" + cv_key + "\"", snap));
+        CHECK(JsonValidator::is_valid(snap));
+        win32::EnterCriticalSection(&cv_cs);
+        cv_ready.store(true, std::memory_order_release);
+        win32::WakeAllConditionVariable(&cv);
+        win32::LeaveCriticalSection(&cv_cs);
+        cv_waiter.join();
+        win32::DeleteCriticalSection(&cv_cs);
+
+        // 3d. SleepConditionVariableSRW.
+        win32::ConditionVariable cv2{};
+        win32::InitializeConditionVariable(&cv2);
+        std::atomic<bool> cv2_ready{false};
+        std::thread cv2_waiter([&]() {
+            win32::AcquireSRWLockExclusive(&srw);
+            while (!cv2_ready.load(std::memory_order_acquire)) {
+                win32::SleepConditionVariableSRW(&cv2, &srw, win32::INFINITE_TIMEOUT, 0);
+            }
+            win32::ReleaseSRWLockExclusive(&srw);
+        });
+        const std::string cv2_key =
+            format_hex_u64(static_cast<uint64_t>(reinterpret_cast<uintptr_t>(&cv2)));
+        CHECK(wait_for_diag_substring("\"kind\":\"cv_srw\",\"key\":\"" + cv2_key + "\"", snap));
+        CHECK(JsonValidator::is_valid(snap));
+        win32::AcquireSRWLockExclusive(&srw);
+        cv2_ready.store(true, std::memory_order_release);
+        win32::WakeAllConditionVariable(&cv2);
+        win32::ReleaseSRWLockExclusive(&srw);
+        cv2_waiter.join();
+
+        // 3e. Contended InitOnceExecuteOnce.
+        struct InitOnceTestCtx {
+            std::atomic<bool> in_callback{false};
+            std::atomic<bool> release{false};
+        } init_ctx;
+        win32::InitOnce once{};
+        auto init_fn = [](Pg6InitOnce*, void* param, void**) -> int32_t {
+            auto* c = static_cast<InitOnceTestCtx*>(param);
+            c->in_callback.store(true, std::memory_order_release);
+            while (!c->release.load(std::memory_order_acquire)) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            return 1;
+        };
+        std::thread init_first([&]() { win32::InitOnceExecuteOnce(&once, init_fn, &init_ctx, nullptr); });
+        while (!init_ctx.in_callback.load(std::memory_order_acquire)) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        std::thread init_second([&]() { win32::InitOnceExecuteOnce(&once, init_fn, &init_ctx, nullptr); });
+        const std::string once_key =
+            format_hex_u64(static_cast<uint64_t>(reinterpret_cast<uintptr_t>(&once)));
+        CHECK(wait_for_diag_substring("\"kind\":\"init_once\",\"key\":\"" + once_key + "\"", snap));
+        CHECK(JsonValidator::is_valid(snap));
+        init_ctx.release.store(true, std::memory_order_release);
+        init_first.join();
+        init_second.join();
+
+        const std::string cleared(playgta6_runtime_diagnostics_json());
+        CHECK(JsonValidator::is_valid(cleared));
+        CHECK(cleared.find("\"blocked_sync\":[]") != std::string::npos);
+    }
+
+    // 4. Live guest boot: live_threads populated with rip/rsp/last_import/stack_scan,
+    //    threads_in_drain populated when rip is inside the drain function, and unmapped
+    //    windowed [16 GiB, 40 GiB) rsp never faults.
+    {
+        FakeFs fs;
+        setup_synthetic_program_fs(fs);
+        WasmBootConfig cfg = make_cfg(fs);
+        cfg.read_chunk_bytes = 4096;
+
+        const Pg6ProgramModule mods[] = {
+            {"game_scarlett_master.exe", "main", kTestExeBase, kTestImageSize,
+             kTestExeBase + kTestTextRva, kPg6ProgramModuleMain, 0, kTestExeTable,
+             &kTestExeTableCount, nullptr, nullptr},
+        };
+        const Pg6Program prog{kPg6ProgramVersion, 1, mods, nullptr, nullptr};
+
+        std::string snap_normal;
+        std::string snap_drain;
+        std::string snap_windowed_rsp;
+        uint32_t main_tid = 0;
+
+        g_test_entry_hook = [&]() {
+            main_tid = win32::GetCurrentThreadId();
+            snap_normal = playgta6_runtime_diagnostics_json();
+
+            if (g_test_entry_state != nullptr) {
+                const uint64_t saved_rip = g_test_entry_state->rip;
+                const uint64_t saved_rsp = g_test_entry_state->gpr[playgta6::GuestReg::Rsp];
+
+                // Simulate RIP inside the streaming-drain loop (rebased to kTestExeBase).
+                g_test_entry_state->rip =
+                    kTestExeBase +
+                    (playgta6::guest::kDrainFunctionVa - playgta6::guest::kDrainLinkBase) + 0x10;
+                snap_drain = playgta6_runtime_diagnostics_json();
+
+                // Simulate RSP pointing at an unmapped slot in the [16 GiB, 40 GiB) window.
+                const bool prev_win = playgta6::os::guest_window::enabled();
+                playgta6::os::guest_window::set_enabled(true);
+                g_test_entry_state->gpr[playgta6::GuestReg::Rsp] =
+                    playgta6::os::guest_window::kWindowBase + 0x2000;
+                snap_windowed_rsp = playgta6_runtime_diagnostics_json();
+                playgta6::os::guest_window::set_enabled(prev_win);
+
+                g_test_entry_state->rip = saved_rip;
+                g_test_entry_state->gpr[playgta6::GuestReg::Rsp] = saved_rsp;
+            }
+        };
+
+        playgta6::os::VirtualMemoryArena arena;
+        playgta6::os::win32::set_vmem_arena(&arena);
+        const WasmBootResult r = playgta6::boot::run_wasm_program_boot(cfg, prog);
+        g_test_entry_hook = nullptr;
+        playgta6::guest::reset_boot();
+        playgta6::os::win32::set_vmem_arena(nullptr);
+
+        CHECK(r.ok);
+        CHECK(main_tid != 0);
+        CHECK(JsonValidator::is_valid(snap_normal));
+        CHECK(snap_normal.find("\"live_threads\":[{\"thread_id\":" + std::to_string(main_tid)) !=
+              std::string::npos);
+        CHECK(snap_normal.find("\"rip\":\"0x") != std::string::npos);
+        CHECK(snap_normal.find("\"rsp\":\"0x") != std::string::npos);
+        CHECK(snap_normal.find("\"last_import\":") != std::string::npos);
+        CHECK(snap_normal.find("\"stack_scan\":[") != std::string::npos);
+
+        CHECK(JsonValidator::is_valid(snap_drain));
+        CHECK(snap_drain.find("\"threads_in_drain\": [" + std::to_string(main_tid) + "]") !=
+              std::string::npos);
+
+        CHECK(JsonValidator::is_valid(snap_windowed_rsp));
+        CHECK(snap_windowed_rsp.find("\"rsp\":\"0x400002000\"") != std::string::npos);
+    }
+}
+
+extern "C" const char* playgta6_runtime_diagnostics_json(void);
+
+void test_runtime_diagnostics_json_windowed_streaming_drain_and_pins() {
+    namespace gw = playgta6::os::guest_window;
+    namespace guest = playgta6::guest;
+
+    gw::reset_for_testing();
+    playgta6::os::VirtualMemoryArena arena;
+    playgta6::os::win32::set_vmem_arena(&arena);
+
+    // Commit the singleton address in flat arena memory and point it at a guest_window VA (matching
+    // live Browser Wasm64 where the streaming owner lives in [16 GiB, 40 GiB)).
+    const uint64_t singleton_page = guest::kDrainSingletonVa & ~uint64_t{0xFFFF};
+    CHECK(arena.reserve(singleton_page, 0x10000, playgta6::os::PageProtect::ReadWrite) != 0);
+    CHECK(arena.commit(singleton_page, 0x10000, playgta6::os::PageProtect::ReadWrite));
+
+    const uint64_t owner_va = 0x8'016c'0b00ull;
+    CHECK(gw::in_window(owner_va));
+    CHECK(arena.write(guest::kDrainSingletonVa, &owner_va, sizeof(owner_va)));
+
+    // Before mapping the window slots, streaming_drain should fail gracefully with owner reported.
+    gw::set_enabled(true);
+    {
+        const std::string unmapped_json = playgta6_runtime_diagnostics_json();
+        CHECK(unmapped_json.find("\"streaming_drain\":{\"available\": false, \"owner\": \"0x8016c0b00\"") !=
+              std::string::npos);
+        CHECK(unmapped_json.find("\"guest_window\":{\"enabled\":true,\"active_write_pins\":0,"
+                                 "\"suspended_write_pins\":0,\"pin_waiters\":0,\"pin_wait_count\":0") !=
+              std::string::npos);
+    }
+
+    // Map 2 backing 64 KiB pages into guest_window covering [owner_va + 0x13a80, +0x2c48).
+    const uint64_t block_va = owner_va + guest::kDrainBlockOffset;
+    const uint64_t first_slot_va = block_va & ~(gw::kSlotBytes - 1);
+    const uint64_t last_slot_va = (block_va + guest::kDrainBlockBytes - 1) & ~(gw::kSlotBytes - 1);
+    const size_t num_slots = static_cast<size_t>((last_slot_va - first_slot_va) / gw::kSlotBytes + 1);
+    CHECK(num_slots >= 1 && num_slots <= 2);
+
+    std::vector<uint8_t> backing(num_slots * gw::kSlotBytes + gw::kSlotBytes, 0);
+    const uintptr_t raw = reinterpret_cast<uintptr_t>(backing.data());
+    uint8_t* aligned = reinterpret_cast<uint8_t*>((raw + gw::kSlotBytes - 1) & ~(gw::kSlotBytes - 1));
+    for (size_t i = 0; i < num_slots; ++i) {
+        CHECK(gw::map_slot(first_slot_va + i * gw::kSlotBytes, aligned + i * gw::kSlotBytes));
+    }
+
+    auto write_le64 = [](uint64_t va, uint64_t value) {
+        CHECK(gw::copy_to_guest(va, &value, sizeof(value)));
+    };
+    // Category 4: counters = [2, 0, 1, 0, 0]; all = [2, 0, 1, 0, 0] -> all_sum = 3.
+    const uint64_t cat4_base = block_va + guest::kDrainEntriesOffset + 4 * guest::kDrainEntryStride;
+    write_le64(cat4_base + 0 * guest::kDrainCounterStride, 2);
+    write_le64(cat4_base + 2 * guest::kDrainCounterStride, 1);
+    write_le64(block_va + guest::kDrainAllOffset + 0 * guest::kDrainCounterStride, 2);
+    write_le64(block_va + guest::kDrainAllOffset + 2 * guest::kDrainCounterStride, 1);
+
+    // Exercise active write pin, suspended write pin, and live pin waiter diagnostics.
+    {
+        gw::WritePin pin(first_slot_va, gw::kSlotBytes);
+        const std::string active_json = playgta6_runtime_diagnostics_json();
+        CHECK(active_json.find("\"streaming_drain\":{\"available\": true, \"owner\": \"0x8016c0b00\", "
+                               "\"all_sum\": 3, \"all\": [2, 0, 1, 0, 0], \"pending_categories\": "
+                               "[{\"index\": 4, \"counters\": [2, 0, 1, 0, 0]}]") != std::string::npos);
+        CHECK(active_json.find("\"guest_window\":{\"enabled\":true,\"active_write_pins\":1,"
+                               "\"suspended_write_pins\":0,\"pin_waiters\":0") != std::string::npos);
+
+        // Start a background thread waiting on this pin to verify live pin_waiters + pin_wait_count.
+        std::atomic<bool> waiter_started{false};
+        std::thread waiter([&] {
+            waiter_started.store(true, std::memory_order_release);
+            gw::wait_other_thread_write_pins(first_slot_va, first_slot_va + gw::kSlotBytes - 1);
+        });
+        while (!waiter_started.load(std::memory_order_acquire)) {
+            std::this_thread::yield();
+        }
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        bool saw_waiter = false;
+        while (std::chrono::steady_clock::now() < deadline) {
+            const std::string waiting_json = playgta6_runtime_diagnostics_json();
+            if (waiting_json.find("\"pin_waiters\":1,\"pin_wait_count\":1") != std::string::npos) {
+                saw_waiter = true;
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        CHECK(saw_waiter);
+
+        // Suspending the pin wakes the waiter immediately and moves the pin into suspended_write_pins.
+        {
+            const gw::ScopedSuspendWritePins suspend;
+            waiter.join();
+            const gw::PinDiagnostics sdiag = gw::pin_diagnostics();
+            CHECK(sdiag.suspended_pin_count == 1);
+            CHECK(sdiag.suspended_pins[0].tid == playgta6::os::win32::GetCurrentThreadId());
+            CHECK(sdiag.suspended_pins[0].first_va == first_slot_va);
+            CHECK(sdiag.suspended_pins[0].last_va == first_slot_va + gw::kSlotBytes - 1);
+            const std::string suspended_json = playgta6_runtime_diagnostics_json();
+            CHECK(suspended_json.find("\"active_write_pins\":0,\"suspended_write_pins\":1,"
+                                      "\"pin_waiters\":0,\"pin_wait_count\":1") != std::string::npos);
+            char expected_suspended[128];
+            std::snprintf(expected_suspended,
+                          sizeof(expected_suspended),
+                          "\"suspended_pins\":[{\"tid\":%u,\"first_va\":\"0x%llx\",\"last_va\":\"0x%llx\"}]",
+                          playgta6::os::win32::GetCurrentThreadId(),
+                          static_cast<unsigned long long>(first_slot_va),
+                          static_cast<unsigned long long>(first_slot_va + gw::kSlotBytes - 1));
+            CHECK(suspended_json.find(expected_suspended) != std::string::npos);
+        }
+        pin.release();
+    }
+
+    gw::reset_for_testing();
+    playgta6::os::win32::set_vmem_arena(nullptr);
+}
+
 void test_load_file_via_httpfs_stat_exact_capacity() {
     FakeFs fs;
     std::vector<uint8_t> payload(300 * 1024 + 777);
@@ -2369,6 +2930,8 @@ int main() {
     test_program_boot_pipeline_dump_triggers();
     test_wgpu_features_and_dstorage_defaults();
     test_wasm_input_state_and_game_input_wiring();
+    test_runtime_diagnostics_live_threads_and_blocked_sync();
+    test_runtime_diagnostics_json_windowed_streaming_drain_and_pins();
     test_load_file_via_httpfs_stat_exact_capacity();
     test_program_boot_streaming_pgim_with_stat();
 
