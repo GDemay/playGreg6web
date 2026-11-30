@@ -23,6 +23,7 @@ from __future__ import annotations
 import argparse
 from collections import OrderedDict
 import errno
+import hashlib
 import http.client
 import importlib.util
 import io
@@ -262,14 +263,17 @@ def _normalize_interstage_params(raw_params: Any) -> list[dict[str, int]] | None
     return normalized
 
 
-def extract_interstage_sidecar_bytes(reflect_path: Path) -> bytes:
+def extract_interstage_sidecar_bytes(reflect_path: Path | io.TextIOBase) -> bytes:
     """Extract a compact `playgta6-stage-reflection` v3 interstage JSON from a `.reflect.json` file.
 
     Retains only stages with non-empty `vs_outputs` (vertex) or `ps_inputs` (fragment) so the
     browser GPU worker can fetch ~20-40 KiB instead of parsing an 80+ MiB full sidecar.
     """
-    with reflect_path.open(encoding="utf-8-sig") as f:
-        doc = json.load(f)
+    if isinstance(reflect_path, Path):
+        with reflect_path.open(encoding="utf-8-sig") as f:
+            doc = json.load(f)
+    else:
+        doc = json.load(reflect_path)
     if not isinstance(doc, dict) or doc.get("schema") != STAGE_REFLECTION_SCHEMA:
         raise ValueError("invalid stage reflection sidecar schema")
     stages = doc.get("stages")
@@ -315,67 +319,87 @@ def extract_interstage_sidecar_bytes(reflect_path: Path) -> bytes:
     return json.dumps(payload, separators=(",", ":")).encode("utf-8")
 
 
+class _ReflectionSourceChanged(OSError):
+    """The opened reflection file changed during extraction."""
+
+
+def _reflection_identity(st: os.stat_result) -> tuple[int, int, int, int, int]:
+    return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+
+
 class _InterstageSidecarCache:
     """Thread-safe bounded LRU cache for dynamically extracted `.interstage.json` UTF-8 bytes.
 
-    Keyed by `(realpath, mtime_ns, size)` so edits to `<name>.reflect.json` automatically
-    invalidate cached bytes, with per-key coalescing to avoid redundant parses of 80+ MiB files.
+    Keys identify an opened source file and its metadata. Per-key coalescing avoids
+    redundant parses of 80+ MiB files without mixing generations during replacement.
     """
 
     def __init__(self, max_entries: int = DEFAULT_INTERSTAGE_CACHE_SIZE) -> None:
         self._max_entries = max(0, max_entries)
         self._lock = threading.Lock()
-        self._entries: OrderedDict[tuple[str, int, int], bytes] = OrderedDict()
-        self._inflight: dict[tuple[str, int, int], threading.Event] = {}
+        self._entries: OrderedDict[tuple[Any, ...], bytes] = OrderedDict()
+        self._inflight: dict[tuple[Any, ...], threading.Event] = {}
         self._hits = 0
         self._misses = 0
 
-    def get_or_build(
-        self,
-        reflect_path: Path,
-        st: os.stat_result,
-        *,
-        realpath: str | None = None,
-    ) -> bytes:
-        resolved_key_path = realpath if realpath is not None else os.path.realpath(reflect_path)
-        cache_key = (resolved_key_path, st.st_mtime_ns, st.st_size)
-        if self._max_entries <= 0:
-            return extract_interstage_sidecar_bytes(reflect_path)
+    def get_or_build(self, reflect_path: Path) -> tuple[bytes, os.stat_result]:
+        # Open first: the identity, parsed bytes and response metadata must all
+        # describe the same file, even if its path is replaced concurrently.
+        with reflect_path.open(encoding="utf-8-sig") as source:
+            st = os.fstat(source.fileno())
+            if not stat.S_ISREG(st.st_mode):
+                raise OSError("reflection source is not a regular file")
+            identity = _reflection_identity(st)
+            cache_key = (str(reflect_path), *identity)
+            def build() -> bytes:
+                try:
+                    data = extract_interstage_sidecar_bytes(source)
+                except ValueError as exc:
+                    if identity != _reflection_identity(os.fstat(source.fileno())):
+                        raise _ReflectionSourceChanged("reflection source changed while reading") from exc
+                    raise
+                if identity != _reflection_identity(os.fstat(source.fileno())):
+                    raise _ReflectionSourceChanged("reflection source changed while reading")
+                return data
 
-        while True:
-            with self._lock:
-                cached = self._entries.get(cache_key)
-                if cached is not None:
-                    self._entries.move_to_end(cache_key)
-                    self._hits += 1
-                    return cached
-                inflight_ev = self._inflight.get(cache_key)
-                if inflight_ev is None:
-                    inflight_ev = threading.Event()
-                    self._inflight[cache_key] = inflight_ev
-                    is_builder = True
-                    break
-                is_builder = False
-            if not is_builder:
+            # A filesystem without a usable inode cannot distinguish replacement.
+            cacheable = self._max_entries > 0 and bool(st.st_ino)
+            if not cacheable:
+                return build(), st
+
+            while True:
+                with self._lock:
+                    cached = self._entries.get(cache_key)
+                    if cached is not None:
+                        if identity != _reflection_identity(os.fstat(source.fileno())):
+                            raise _ReflectionSourceChanged("reflection source changed while waiting")
+                        self._entries.move_to_end(cache_key)
+                        self._hits += 1
+                        return cached, st
+                    inflight_ev = self._inflight.get(cache_key)
+                    if inflight_ev is None:
+                        inflight_ev = threading.Event()
+                        self._inflight[cache_key] = inflight_ev
+                        break
                 inflight_ev.wait()
 
-        try:
-            data = extract_interstage_sidecar_bytes(reflect_path)
-        except Exception:
+            try:
+                data = build()
+            except Exception:
+                with self._lock:
+                    self._inflight.pop(cache_key, None)
+                    inflight_ev.set()
+                raise
+
             with self._lock:
+                self._misses += 1
+                self._entries[cache_key] = data
+                self._entries.move_to_end(cache_key)
+                while len(self._entries) > self._max_entries:
+                    self._entries.popitem(last=False)
                 self._inflight.pop(cache_key, None)
                 inflight_ev.set()
-            raise
-
-        with self._lock:
-            self._misses += 1
-            self._entries[cache_key] = data
-            self._entries.move_to_end(cache_key)
-            while len(self._entries) > self._max_entries:
-                self._entries.popitem(last=False)
-            self._inflight.pop(cache_key, None)
-            inflight_ev.set()
-        return data
+            return data, st
 
     def clear(self) -> None:
         with self._lock:
@@ -1494,20 +1518,20 @@ class PlayGta6Handler(BaseHTTPRequestHandler):
         )
         if reflect_path is None:
             return False
-        try:
-            st = reflect_path.stat()
-        except OSError:
-            return False
-        if not stat.S_ISREG(st.st_mode):
-            return False
-
         cache = self._get_interstage_sidecar_cache()
-        try:
-            body = cache.get_or_build(reflect_path, st, realpath=str(reflect_path))
-        except (OSError, ValueError):
-            return False
+        for attempt in range(3):
+            try:
+                body, st = cache.get_or_build(reflect_path)
+                break
+            except _ReflectionSourceChanged:
+                if attempt == 2:
+                    return False
+            except (OSError, ValueError):
+                return False
 
-        etag = f'"interstage-{st.st_size:x}-{st.st_mtime_ns:x}"'
+        # The validator names the emitted representation, not metadata sampled
+        # before opening a possibly replaced source file.
+        etag = f'"interstage-{hashlib.sha256(body).hexdigest()}"'
         last_modified = _format_mtime_http_date(st.st_mtime)
         if_match = self._get_combined_header("If-Match")
         if if_match is not None and not etag_matches_if_match(if_match, etag):

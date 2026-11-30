@@ -1900,6 +1900,105 @@ class TestServeLocalRangeFastpath(unittest.TestCase):
             serve_local._is_client_disconnect_error(OSError(errno.EACCES, "permission denied"))
         )
 
+    def test_interstage_replacement_preserved_size_and_mtime(self) -> None:
+        shaders_dir = self.data_root / "shaders"
+        shaders_dir.mkdir(exist_ok=True)
+        reflect = shaders_dir / "synthetic.wgsl.pack.reflect.json"
+        replacement = shaders_dir / "replacement.tmp"
+        def document(location: int) -> str:
+            return json.dumps({"schema": "playgta6-stage-reflection", "stages": {
+                "0x0000000000000001": {"stage": "vertex", "vs_outputs": [
+                    {"semantic_reg": 0, "location": location}]}}})
+        reflect.write_text(document(0), encoding="utf-8")
+        original_stat = reflect.stat()
+        url = "/shaders/synthetic.wgsl.pack.interstage.json"
+        status, headers, before = self._request("GET", url)
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(before)["stages"]["0x0000000000000001"]["vs_outputs"][0]["location"], 0)
+        replacement.write_text(document(1), encoding="utf-8")
+        self.assertEqual(replacement.stat().st_size, original_stat.st_size)
+        os.utime(replacement, ns=(original_stat.st_atime_ns, original_stat.st_mtime_ns))
+        os.replace(replacement, reflect)
+        status, new_headers, after = self._request("GET", url, {"If-None-Match": headers["ETag"]})
+        self.assertEqual(status, 200)
+        self.assertNotEqual(new_headers["ETag"], headers["ETag"])
+        self.assertEqual(json.loads(after)["stages"]["0x0000000000000001"]["vs_outputs"][0]["location"], 1)
+        stale_status, _, _ = self._request("GET", url, {"If-Match": headers["ETag"]})
+        self.assertEqual(stale_status, 412)
+        head_status, head_headers, head_body = self._request("HEAD", url)
+        self.assertEqual((head_status, head_headers["ETag"], head_body), (200, new_headers["ETag"], b""))
+        self.assertEqual(self._request("GET", url, {"If-None-Match": new_headers["ETag"]})[0], 304)
+
+    def test_interstage_replacement_during_extraction_does_not_poison_cache(self) -> None:
+        shaders_dir = self.data_root / "shaders"
+        shaders_dir.mkdir(exist_ok=True)
+        reflect = shaders_dir / "concurrent.wgsl.pack.reflect.json"
+        replacement = shaders_dir / "replacement.tmp"
+        def document(location: int) -> str:
+            return json.dumps({"schema": "playgta6-stage-reflection", "stages": {
+                "0x0000000000000001": {"stage": "vertex", "vs_outputs": [
+                    {"semantic_reg": 0, "location": location}]}}})
+        reflect.write_text(document(0), encoding="utf-8")
+        old_stat = reflect.stat()
+        replacement.write_text(document(1), encoding="utf-8")
+        os.utime(replacement, ns=(old_stat.st_atime_ns, old_stat.st_mtime_ns))
+        started, release = threading.Event(), threading.Event()
+        extractor = serve_local.extract_interstage_sidecar_bytes
+        def delayed_extract(source):
+            if not started.is_set():
+                started.set()
+                if not release.wait(5):
+                    raise TimeoutError("concurrent replacement test timed out")
+            return extractor(source)
+        url = "/shaders/concurrent.wgsl.pack.interstage.json"
+        with mock.patch.object(serve_local, "extract_interstage_sidecar_bytes", side_effect=delayed_extract):
+            with concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor:
+                old_request = executor.submit(self._request, "GET", url)
+                try:
+                    self.assertTrue(started.wait(5))
+                    try:
+                        os.replace(replacement, reflect)
+                    except PermissionError:
+                        self.skipTest("filesystem cannot replace a file while it is open")
+                    status, headers, new_body = self._request("GET", url)
+                    self.assertEqual(status, 200)
+                    self.assertEqual(json.loads(new_body)["stages"]["0x0000000000000001"]["vs_outputs"][0]["location"], 1)
+                finally:
+                    release.set()
+                old_status, old_headers, old_body = old_request.result(timeout=5)
+        self.assertEqual(old_status, 200)
+        old_location = json.loads(old_body)["stages"]["0x0000000000000001"]["vs_outputs"][0]["location"]
+        self.assertIn(old_location, (0, 1))
+        self.assertEqual(old_headers["ETag"] == headers["ETag"], old_body == new_body)
+        status, headers_after, body_after = self._request("GET", url)
+        self.assertEqual((status, headers_after["ETag"], body_after), (200, headers["ETag"], new_body))
+
+    def test_interstage_source_changed_during_parse_is_retried(self) -> None:
+        shaders_dir = self.data_root / "shaders"
+        shaders_dir.mkdir(exist_ok=True)
+        reflect = shaders_dir / "inplace.wgsl.pack.reflect.json"
+        def document(location: int) -> str:
+            return json.dumps({"schema": "playgta6-stage-reflection", "stages": {
+                "0x0000000000000001": {"stage": "vertex", "vs_outputs": [
+                    {"semantic_reg": 0, "location": location}]}}})
+        reflect.write_text(document(0), encoding="utf-8")
+        extractor = serve_local.extract_interstage_sidecar_bytes
+        calls = 0
+        def mutate_once(source):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                reflect.write_text(document(1), encoding="utf-8")
+            return extractor(source)
+        url = "/shaders/inplace.wgsl.pack.interstage.json"
+        with mock.patch.object(serve_local, "extract_interstage_sidecar_bytes", side_effect=mutate_once):
+            status, headers, body = self._request("GET", url)
+        self.assertEqual(status, 200)
+        self.assertEqual(calls, 2)
+        self.assertEqual(json.loads(body)["stages"]["0x0000000000000001"]["vs_outputs"][0]["location"], 1)
+        status2, headers2, body2 = self._request("GET", url)
+        self.assertEqual((status2, headers2["ETag"], body2), (200, headers["ETag"], body))
+
     def test_shaders_interstage_static_and_dynamic_fallback_with_cache(self) -> None:
         shaders_dir = self.data_root / "shaders"
         shaders_dir.mkdir(exist_ok=True)
