@@ -1,5 +1,7 @@
 #include "os/xbox_middleware.h"
+#ifdef PG6_BINK_TEST_CLOCK
 #include "os/xbox_middleware_test_clock.h"
+#endif
 
 #include <algorithm>
 #include <array>
@@ -236,7 +238,9 @@ struct BinkEntry {
 
 struct BinkGlobals {
     std::mutex mutex;
+#ifdef PG6_BINK_TEST_CLOCK
     BinkTestClock test_clock = nullptr;
+#endif
     void* alloc_fn = nullptr;
     void* free_fn = nullptr;
     void* os_file_open_fn = nullptr;
@@ -286,7 +290,12 @@ BinkGlobals& bink_globals() {
 }
 
 std::chrono::steady_clock::time_point bink_now_locked(BinkGlobals& g) {
-    return g.test_clock ? g.test_clock() : std::chrono::steady_clock::now();
+#ifdef PG6_BINK_TEST_CLOCK
+    if (g.test_clock) return g.test_clock();
+#else
+    (void)g;
+#endif
+    return std::chrono::steady_clock::now();
 }
 
 BinkEntry* find_bink_locked(BinkGlobals& g, Pg6HBink bink) {
@@ -750,6 +759,7 @@ const MwExportSpec* middleware_export_table(size_t* out_count) {
 
 }  // namespace
 
+#ifdef PG6_BINK_TEST_CLOCK
 bool set_bink_test_clock(BinkTestClock clock) {
     auto& g = bink_globals();
     std::lock_guard<std::mutex> lock(g.mutex);
@@ -757,6 +767,7 @@ bool set_bink_test_clock(BinkTestClock clock) {
     g.test_clock = clock;
     return true;
 }
+#endif
 
 }  // namespace playgta6::os::middleware
 

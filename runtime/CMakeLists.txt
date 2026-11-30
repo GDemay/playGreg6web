@@ -402,7 +402,10 @@ else()
     target_link_libraries(test_xbox_scarlett PRIVATE playgta6_core)
     add_test(NAME playgta6_xbox_scarlett_tests COMMAND test_xbox_scarlett)
 
-    add_executable(test_xbox_middleware ../tests/test_xbox_middleware.cpp)
+    # Compile a test-clock-enabled middleware object only for this executable; production keeps
+    # its real steady clock with no test hook in its hot path.
+    add_executable(test_xbox_middleware ../tests/test_xbox_middleware.cpp os/xbox_middleware.cpp)
+    target_compile_definitions(test_xbox_middleware PRIVATE PG6_BINK_TEST_CLOCK=1)
     target_link_libraries(test_xbox_middleware PRIVATE playgta6_core)
     add_test(NAME test_xbox_middleware COMMAND test_xbox_middleware)
 
