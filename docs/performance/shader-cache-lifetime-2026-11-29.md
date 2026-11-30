@@ -38,7 +38,11 @@ by stale telemetry, not measured heap reclamation. Caller-held pack references
 remain valid by design. A later telemetry poll also releases the stale snapshot
 on the baseline.
 
-Run the identical fixture against each checkout from the candidate checkout:
+Run the identical fixture against each checkout from the candidate checkout.
+The historical baseline deliberately exits nonzero because it retains old pack
+references; its JSON output still records the observed values. The candidate
+must exit zero, with both replacement and clear reference counts and bytes at
+zero, in addition to passing the GPU output checks.
 
 ```sh
 node tools/browser_perf/check_shader_cache_lifetime.cjs /path/to/baseline /path/to/chrome > baseline.json
