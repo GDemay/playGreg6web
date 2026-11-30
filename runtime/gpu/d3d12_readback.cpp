@@ -505,6 +505,7 @@ bool ReadbackGate::park(std::function<void()> release) {
     State& st = *state_;
     {
         std::lock_guard<std::mutex> lock(st.mutex_);
+        st.poller_configuration_closed_ = true;
         if (st.stop_) return false;
         if (st.preparation_failed_ || st.handoff_failed_.load(std::memory_order_acquire)) {
             ++st.signals_held_;
@@ -617,7 +618,7 @@ size_t ReadbackGate::poll() {
 }
 
 void ReadbackGate::start_poller_locked() {
-    if (poller_.joinable()) {
+    if (state_->poller_disabled_for_testing_ || poller_.joinable()) {
         return;
     }
     // Titles poll the fence's completed-value word directly, so releases cannot wait for an API call.
@@ -726,6 +727,16 @@ bool ReadbackGate::seed_sequence_for_testing(uint64_t base_seq) {
     for (ReadbackSlot& slot : st.ring_) {
         slot = ReadbackSlot{};
     }
+    return true;
+}
+
+bool ReadbackGate::disable_background_poller_for_testing() {
+    if (!hold_) return false;
+    State& st = *state_;
+    std::lock_guard<std::mutex> lock(st.mutex_);
+    if (st.stop_ || st.poller_configuration_closed_ || poller_.joinable()) return false;
+    st.poller_disabled_for_testing_ = true;
+    st.poller_configuration_closed_ = true;
     return true;
 }
 

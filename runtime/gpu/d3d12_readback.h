@@ -199,6 +199,10 @@ public:
     // readbacks or signals are pending) so 32-bit wraparound can be exercised deterministically.
     bool seed_sequence_for_testing(uint64_t base_seq);
 
+    // Test helper: disable this gate's background poller before its first park attempt. This lets
+    // a test exercise foreground poll() return counts without a scheduling race. No guest ABI.
+    bool disable_background_poller_for_testing();
+
 private:
     struct Parked {
         uint64_t needed;  // completion count that releases it
@@ -226,6 +230,8 @@ private:
         std::condition_variable cv_;
         bool stop_ = false;
         bool releasing_ = false;
+        bool poller_configuration_closed_ = false;
+        bool poller_disabled_for_testing_ = false;
         std::thread::id releasing_thread_{};
         uint64_t wake_gen_ = 0;
         uint64_t issued_ = 0;

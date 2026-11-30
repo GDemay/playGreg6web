@@ -7,6 +7,7 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -17,6 +18,7 @@
 #include <initializer_list>
 #include <iterator>
 #include <limits>
+#include <mutex>
 #include <set>
 #include <stdexcept>
 #include <string>
@@ -8909,11 +8911,57 @@ void test_g84_readback_ring_hardening() {
         return pred();
     };
 
+    // The foreground poll() return value counts releases performed by that call. Disable the
+    // background poller before parking anything so both positive counts are deterministic.
+    {
+        std::vector<int> released;
+        std::mutex released_mu;
+        dg::ReadbackGate gate(/*hold=*/true, std::chrono::milliseconds(5000));
+        CHECK(gate.disable_background_poller_for_testing());
+        CHECK(!gate.disable_background_poller_for_testing());
+        auto record = [&](int id) {
+            return [&, id] {
+                std::lock_guard<std::mutex> lock(released_mu);
+                released.push_back(id);
+            };
+        };
+        auto snapshot = [&] {
+            std::lock_guard<std::mutex> lock(released_mu);
+            return released;
+        };
+        CHECK(gate.issue64(0x41000, 4) == 1);
+        CHECK(gate.park(record(1)));
+        CHECK(gate.issue64(0x41004, 4) == 2);
+        CHECK(gate.park(record(2)));
+        CHECK(!gate.disable_background_poller_for_testing());
+        auto* done = reinterpret_cast<std::atomic<uint32_t>*>(static_cast<uintptr_t>(gate.done_address()));
+        CHECK(gate.poll() == 0 && snapshot().empty());
+        done->fetch_add(1, std::memory_order_release);
+        CHECK(gate.poll() == 1 && (snapshot() == std::vector<int>{1}));
+        CHECK(gate.stats().signals_pending == 1);
+        CHECK(gate.poll() == 0 && (snapshot() == std::vector<int>{1}));
+        done->fetch_add(1, std::memory_order_release);
+        CHECK(gate.poll() == 1 && (snapshot() == std::vector<int>{1, 2}));
+        CHECK(gate.poll() == 0 && gate.stats().signals_pending == 0);
+    }
+    // The test hook must not change an already-used or non-holding gate.
+    {
+        dg::ReadbackGate used(/*hold=*/true, std::chrono::milliseconds(5000));
+        CHECK(!used.park([] {}));  // A failed park is still a park attempt.
+        CHECK(!used.disable_background_poller_for_testing());
+        CHECK(used.issue64(0x41008, 4) == 1);
+        CHECK(used.park([] {}));  // Starts the regular background poller.
+        CHECK(!used.disable_background_poller_for_testing());
+        dg::ReadbackGate not_holding(/*hold=*/false, std::chrono::milliseconds(5000));
+        CHECK(!not_holding.disable_background_poller_for_testing());
+    }
+
     // 1) Typed readback ring, non-blocking polling, batched completions, zero-byte ranges, overflow.
     {
         // These outlive the gate, including any callback running during gate teardown.
         std::vector<int> release_order;
         std::mutex order_mu;
+        std::condition_variable order_cv;
         dg::ReadbackGate gate(/*hold=*/true, std::chrono::milliseconds(5000), /*ring_capacity=*/16);
         CHECK(gate.ring_capacity() == 16);
         CHECK(gate.pending_count() == 0 && gate.completed_count() == 0);
@@ -8943,6 +8991,7 @@ void test_g84_readback_ring_hardening() {
             return [&, id] {
                 std::lock_guard<std::mutex> lk(order_mu);
                 release_order.push_back(id);
+                order_cv.notify_all();
                 // Re-entering stats() inside a release callback must never deadlock.
                 (void)gate.stats();
             };
@@ -8971,12 +9020,9 @@ void test_g84_readback_ring_hardening() {
         // Batched completion (+3): reaches seq 4 -> releases signal 1, signal 2 stays held for seq 5.
         done->fetch_add(3, std::memory_order_release);
         (void)gate.poll();  // The background poller may already have released it.
-        CHECK(wait_for([&] {
-            std::lock_guard<std::mutex> lk(order_mu);
-            return !release_order.empty();
-        }));
         {
-            std::lock_guard<std::mutex> lk(order_mu);
+            std::unique_lock<std::mutex> lk(order_mu);
+            CHECK(order_cv.wait_for(lk, std::chrono::seconds(5), [&] { return !release_order.empty(); }));
             CHECK((release_order == std::vector<int>{1}));
         }
         CHECK(gate.stats().signals_pending == 1);
@@ -8989,12 +9035,9 @@ void test_g84_readback_ring_hardening() {
         // Complete seq 5 and notify poller -> signal 2 releases asynchronously.
         done->fetch_add(1, std::memory_order_release);
         gate.notify();
-        CHECK(wait_for([&] {
-            std::lock_guard<std::mutex> lk(order_mu);
-            return release_order.size() == 2;
-        }));
         {
-            std::lock_guard<std::mutex> lk(order_mu);
+            std::unique_lock<std::mutex> lk(order_mu);
+            CHECK(order_cv.wait_for(lk, std::chrono::seconds(5), [&] { return release_order.size() >= 2; }));
             CHECK((release_order == std::vector<int>{1, 2}));
         }
 
@@ -9026,6 +9069,7 @@ void test_g84_readback_ring_hardening() {
         // Callbacks may run on either poller; keep their storage alive through gate teardown.
         std::vector<int> released;
         std::mutex released_mu;
+        std::condition_variable released_cv;
         dg::ReadbackGate gate(/*hold=*/true, std::chrono::milliseconds(5000));
         const uint64_t base = 0x00000000FFFFFFFEull;
         CHECK(gate.seed_sequence_for_testing(base));
@@ -9037,12 +9081,14 @@ void test_g84_readback_ring_hardening() {
         CHECK(gate.park([&] {
             std::lock_guard<std::mutex> lk(released_mu);
             released.push_back(1);
+            released_cv.notify_all();
         }));
         const uint64_t s4 = gate.issue64(0x40018, 8, dg::ReadbackKind::Buffer, 4);  // 0x100000002 (u32 2)
         CHECK(s4 == 0x100000002ull);
         CHECK(gate.park([&] {
             std::lock_guard<std::mutex> lk(released_mu);
             released.push_back(2);
+            released_cv.notify_all();
         }));
 
         auto* done = reinterpret_cast<std::atomic<uint32_t>*>(static_cast<uintptr_t>(gate.done_address()));
@@ -9072,26 +9118,20 @@ void test_g84_readback_ring_hardening() {
         // Force the background poller to release signal 1 before the main thread polls.
         done->fetch_add(1, std::memory_order_release);  // u32 1 -> 0x100000001
         gate.notify();
-        CHECK(wait_for([&] {
-            std::lock_guard<std::mutex> lk(released_mu);
-            return !released.empty();
-        }));
-        CHECK(gate.poll() == 0);
         {
-            std::lock_guard<std::mutex> lk(released_mu);
+            std::unique_lock<std::mutex> lk(released_mu);
+            CHECK(released_cv.wait_for(lk, std::chrono::seconds(5), [&] { return !released.empty(); }));
             CHECK((released == std::vector<int>{1}));
         }
+        CHECK(gate.poll() == 0);
         CHECK(gate.stats().signals_pending == 1);
         CHECK(gate.stats().completed == 0x100000001ull);
 
         done->fetch_add(1, std::memory_order_release);  // u32 2 -> 0x100000002 -> releases signal 2
         (void)gate.poll();  // Either caller may release the signal.
-        CHECK(wait_for([&] {
-            std::lock_guard<std::mutex> lk(released_mu);
-            return released.size() >= 2;
-        }));
         {
-            std::lock_guard<std::mutex> lk(released_mu);
+            std::unique_lock<std::mutex> lk(released_mu);
+            CHECK(released_cv.wait_for(lk, std::chrono::seconds(5), [&] { return released.size() >= 2; }));
             CHECK((released == std::vector<int>{1, 2}));
         }
         CHECK(gate.pending_count() == 0 && gate.completed_count() == 0x100000002ull);
