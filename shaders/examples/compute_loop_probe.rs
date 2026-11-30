@@ -1,7 +1,9 @@
 //! Original synthetic RDNA2 fixtures for `tools/browser_perf/check_rdna2_loops.cjs`.
-//! Both terminate after 65,538 iterations and store one result per workgroup.
+//! Each stores one result per workgroup; the private-counter cases include a short control.
+#[path = "../tests/fixtures/loop_accumulator.rs"]
+mod loop_accumulator;
 use playgta6_shaders::rdna2_to_wgsl::{
-    translate_rdna2_to_wgsl, Rdna2StageOverride, Rdna2TranslateOptions,
+    Rdna2StageOverride, Rdna2TranslateOptions, translate_rdna2_to_wgsl,
 };
 fn sop1(op: u32, d: u32, s: u32) -> u32 {
     (0b1011_1110_1 << 23) | (d << 16) | (op << 8) | s
@@ -21,11 +23,13 @@ fn vop1(op: u32, d: u32, s: u32) -> u32 {
 fn vop2(op: u32, d: u32, a: u32, b: u32) -> u32 {
     (op << 25) | (d << 17) | (b << 9) | a
 }
-fn main() {
-    let mode = std::env::args()
-        .nth(1)
-        .expect("expected structured or dispatch");
-    let mut words = match mode.as_str() {
+fn fixture_words(mode: &str) -> Vec<u32> {
+    match mode {
+        "private-counter" => return loop_accumulator::words(65538),
+        "private-counter-short" => return loop_accumulator::words(3),
+        _ => {}
+    }
+    let mut words = match mode {
         // s4 = 0; do { ++s4; } while (s4 < 65538).
         "structured" => vec![
             sop1(3, 4, 128),
@@ -47,7 +51,7 @@ fn main() {
             65538,
             sopp(5, -5),
         ],
-        _ => panic!("expected structured or dispatch"),
+        _ => panic!("expected structured, dispatch, private-counter or private-counter-short"),
     };
     // Store s4 at byte offset workgroup_id.x * 4 in the one UAV.
     words.extend_from_slice(&[
@@ -58,6 +62,13 @@ fn main() {
         (128 << 24) | (1 << 16) | (4 << 8) | 3,
         sopp(1, 0),
     ]);
+    words
+}
+fn main() {
+    let mode = std::env::args()
+        .nth(1)
+        .expect("expected a loop fixture mode");
+    let words = fixture_words(&mode);
     let bytes: Vec<_> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
     let out = translate_rdna2_to_wgsl(
         &bytes,

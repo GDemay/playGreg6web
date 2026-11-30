@@ -1,6 +1,8 @@
 
 #[path = "../../tests/fixtures/wrexec_shader.rs"]
 mod wrexec_shader;
+#[path = "../../tests/fixtures/loop_accumulator.rs"]
+mod loop_accumulator;
 
 use super::*;
 use crate::rdna2::decode_program;
@@ -2983,3 +2985,40 @@ fn s40_propagates_cmov_cselect_multi_lane_descriptor_spills_and_branch_isolation
     assert_naga_wgsl_valid(&out.wgsl);
 }
 
+
+#[test]
+fn private_loop_counter_preserves_accumulator_after_more_than_65536_iterations() {
+    use crate::wave_emul::interp::{Memory, Val, run_compute};
+    for iterations in [3, 65538] {
+        let bytes = words_to_bytes(&loop_accumulator::words(iterations));
+        let translated = translate_rdna2_to_wgsl(
+            &bytes,
+            &Rdna2TranslateOptions {
+                stage: Rdna2StageOverride::Compute,
+                workgroup_size: [1, 1, 1],
+                workgroup_id_sgpr_base: Some(8),
+                ..Rdna2TranslateOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(translated.unsupported_op_count, 0);
+        let module = naga::front::wgsl::parse_str(&translated.wgsl).unwrap();
+        let memory = Memory::new(&module);
+        let buffer_name = module
+            .global_variables
+            .iter()
+            .find_map(|(_, global)| {
+                global
+                    .binding
+                    .as_ref()
+                    .filter(|b| b.group == 0 && b.binding == 3)
+                    .and_then(|_| global.name.as_deref())
+            })
+            .expect("expected output storage buffer at 0:3");
+        memory.set(&module, buffer_name, Val::C(vec![Val::U(0xdead_beef); 4]));
+        run_compute(&module, &memory, &translated.entry_point, [4, 1, 1]);
+        let output = memory.get(&module, buffer_name);
+        let actual: Vec<u32> = output.comps().iter().map(|value| value.u()).collect();
+        assert_eq!(actual, vec![iterations * 3; 4], "iterations={iterations}");
+    }
+}

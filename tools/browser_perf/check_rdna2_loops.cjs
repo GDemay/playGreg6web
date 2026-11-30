@@ -10,7 +10,7 @@ const { spawn, execFileSync } = require('node:child_process');
 const chrome = process.argv[2];
 if (!chrome) throw new Error('Provide Chrome executable path');
 const root = path.resolve(__dirname, '../..');
-const sources = Object.fromEntries(['structured', 'dispatch'].map(mode => [mode,
+const sources = Object.fromEntries(['structured', 'dispatch', 'private-counter-short', 'private-counter'].map(mode => [mode,
   execFileSync('cargo', ['run', '-q', '-p', 'playgta6-shaders', '--example', 'compute_loop_probe', '--', mode],
     { cwd: root, encoding: 'utf8' })]));
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
@@ -89,8 +89,12 @@ async function main() {
     console.log(JSON.stringify(value));
     if (value.lost || value.uncaptured.length) throw new Error('WebGPU device loss or uncaptured error');
     for (const mode of Object.keys(sources)) {
-      if (value.outputs[mode].length !== 4 || value.outputs[mode].some(n => n !== 65538)) {
-        throw new Error(`${mode}: expected four 65538 results`);
+      // Independent integer oracle: N iterations add three each time in the
+      // private-counter fixtures. The earlier loop fixtures store N itself.
+      const expected = mode === 'private-counter-short' ? 3 * 3
+        : mode === 'private-counter' ? 65538 * 3 : 65538;
+      if (value.outputs[mode].length !== 4 || value.outputs[mode].some(n => n !== expected)) {
+        throw new Error(`${mode}: expected four ${expected} results`);
       }
     }
   } finally {
