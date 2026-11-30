@@ -2086,6 +2086,15 @@ double median_ms(std::vector<double> samples) {
     return samples[samples.size() / 2];
 }
 
+// Preserve timing samples when a latency assertion fails. The values help
+// distinguish a timer-tick pattern from scattered scheduling delays.
+void report_latency_failure(const char* name, const std::vector<double>& samples, double limit_ms) {
+    if (samples.empty() || median_ms(samples) < limit_ms) return;
+    std::fprintf(stderr, "%s median %.3f ms (limit %.3f ms); samples:", name, median_ms(samples), limit_ms);
+    for (double sample : samples) std::fprintf(stderr, " %.3f", sample);
+    std::fprintf(stderr, "\n");
+}
+
 // A guest Sleep(1) poll must not stretch to the 15.6 ms host timer tick. Bounds are loose (shared
 // CI runners); the regression they catch is an order of magnitude.
 void test_sleep_precision() {
@@ -2097,6 +2106,7 @@ void test_sleep_precision() {
         took.push_back(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count());
     }
     CHECK(*std::min_element(took.begin(), took.end()) >= 1.0);  // never early
+    report_latency_failure("Sleep(1)", took, 6.0);
     CHECK(median_ms(took) < 6.0);
 }
 
@@ -2127,6 +2137,7 @@ void test_wake_latency() {
     waiter.join();
     CHECK(latency.size() == 20);
     if (!latency.empty()) {
+        report_latency_failure("signal-to-wake", latency, 2.0);
         CHECK(median_ms(latency) < 2.0);
     }
 
@@ -2137,6 +2148,7 @@ void test_wake_latency() {
         timed.push_back(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count());
     }
     CHECK(*std::min_element(timed.begin(), timed.end()) >= 2.0);
+    report_latency_failure("WaitForSingleObject(2)", timed, 7.0);
     CHECK(median_ms(timed) < 7.0);
     CHECK(CloseHandle(ev));
     CHECK(CloseHandle(back));
