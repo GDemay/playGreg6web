@@ -52,6 +52,12 @@ async function main() {
       const adapter = await navigator.gpu?.requestAdapter();
       if (!adapter) throw Error('No WebGPU adapter');
       const device = await adapter.requestDevice();
+      let lost = null;
+      const uncaptured = [];
+      device.lost.then(info => { lost = {reason: info.reason, message: info.message}; });
+      device.addEventListener('uncapturederror', event => {
+        uncaptured.push(event.error?.message || String(event.error));
+      });
       const outputs = {};
       for (const [mode, source] of Object.entries(${JSON.stringify(sources)})) {
         device.pushErrorScope('validation');
@@ -72,7 +78,7 @@ async function main() {
         const error = await device.popErrorScope(); if (error) throw Error(error.message);
       }
       return {adapter: {vendor: adapter.info.vendor, architecture: adapter.info.architecture,
-        device: adapter.info.device, description: adapter.info.description}, outputs};
+        device: adapter.info.device, description: adapter.info.description}, outputs, lost, uncaptured};
     })()`;
     const result = await Promise.race([
       send('Runtime.evaluate', {expression, awaitPromise: true, returnByValue: true}, sessionId),
@@ -81,8 +87,11 @@ async function main() {
     if (result.exceptionDetails) throw new Error(JSON.stringify(result.exceptionDetails));
     const value = result.result.value;
     console.log(JSON.stringify(value));
+    if (value.lost || value.uncaptured.length) throw new Error('WebGPU device loss or uncaptured error');
     for (const mode of Object.keys(sources)) {
-      if (value.outputs[mode].some(n => n !== 65538)) throw new Error(`${mode}: expected four 65538 results`);
+      if (value.outputs[mode].length !== 4 || value.outputs[mode].some(n => n !== 65538)) {
+        throw new Error(`${mode}: expected four 65538 results`);
+      }
     }
   } finally {
     ws?.close(); browser.kill(); await sleep(500); server.close();
