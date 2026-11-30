@@ -621,7 +621,7 @@ test('#2076 end-to-end 4 MiB PGIM through bootstrapPlayGta6App -> loader -> IoWo
     assert.equal(workerInits.ioInit.preloadedPgimEntries[0].buffer.byteLength, pgimSize);
 
     const io = new IoWorkerController({ fetchImpl: server.fetchImpl, opfsL2Enabled: false });
-    await io.init({ ...workerInits.ioInit, manifest: { files: [] }, bootset: [], pgimHandoffTtlMs: 50 });
+    await io.init({ ...workerInits.ioInit, manifest: { files: [] }, bootset: [] });
     const requestsBeforeIo = server.requests.length;
 
     // Stat is synchronous and hits handoff store with 0 network requests
@@ -1038,7 +1038,7 @@ test('#2076 real loopback HTTP Range server confirms zero duplicate PGIM transfe
 
     let liveClockMs = 1000;
     const io = new IoWorkerController({ opfsL2Enabled: false, now: () => liveClockMs });
-    await io.init({ ...workerInits.ioInit, manifest: { files: [] }, bootset: [] });
+    await io.init({ ...workerInits.ioInit, manifest: { files: [] }, bootset: [], pgimHandoffTtlMs: 50 });
 
     const pgimGetsBeforeOpen = httpLog.filter((r) => r.url === '/boot/guest.pgim' && r.method === 'GET').length;
     assert.equal(pgimGetsBeforeOpen, 4, 'preloader should make 4 x 1 MiB Range GETs');
