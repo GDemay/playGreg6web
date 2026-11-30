@@ -1156,6 +1156,7 @@ uint32_t wait_for_single_object(Handle handle, uint32_t timeout_ms) {
     {
         const std::shared_ptr<DispatcherObject> census_object = object;
         const ScopedBlockedWait census(thread_id, block, &handle, &census_object, 1, false, timeout_ms);
+        const guest_window::ScopedSuspendWritePins suspend_pins;
         std::unique_lock<std::mutex> guard(block.mutex);
         const auto done = [&]() {
             return block.state.load(std::memory_order_acquire) == WaitBlock::kSatisfied;
@@ -1213,6 +1214,7 @@ uint32_t wait_any(const ObjectArray& objects, const Handle* handles, uint32_t co
 
     if (claimed || registered != 0) {
         const ScopedBlockedWait census(thread_id, block, handles, objects.data(), count, false, timeout_ms);
+        const guest_window::ScopedSuspendWritePins suspend_pins;
         std::unique_lock<std::mutex> guard(block.mutex);
         const auto done = [&]() {
             return block.state.load(std::memory_order_acquire) == WaitBlock::kSatisfied;
@@ -1273,6 +1275,7 @@ uint32_t wait_all(const ObjectArray& objects, const Handle* handles, uint32_t co
             continue;
         }
         const ScopedBlockedWait census(thread_id, block, handles, objects.data(), count, true, timeout_ms);
+        const guest_window::ScopedSuspendWritePins suspend_pins;
         std::unique_lock<std::mutex> guard(block.mutex);
         const auto woken = [&]() { return block.wake_seq.load(std::memory_order_acquire) != seen; };
         if (infinite) {
@@ -1463,6 +1466,12 @@ bool sleep_on_condition_variable(uint64_t key,
 
     bool signaled = false;
     {
+        // Blocking: suspend this thread's guest_window WritePins (e.g. the thunk's pins on the CV
+        // and its lock) so window run relocations never deadlock on a sleeping waiter.
+        std::optional<guest_window::ScopedSuspendWritePins> suspend_pins;
+        if (infinite || timeout_ms != 0) {
+            suspend_pins.emplace();
+        }
         std::unique_lock<std::mutex> lock(bucket.mutex);
         if (infinite) {
             waiter.cv.wait(lock, [&]() { return waiter.signaled; });
@@ -2091,6 +2100,26 @@ uint32_t WaitForMultipleObjectsEx(uint32_t count,
 // Condition variables
 // ---------------------------------------------------------------------------
 
+namespace {
+
+// guest_window::canonical_sync_key() for a CONDITION_VARIABLE, additionally disarming the writeback
+// of a split-page bounce copy: Sleep/Wake never mutate the guest bytes, so copying the stale bounce
+// back after the call could only race with other threads' (re)initialization.
+uint64_t cv_sync_key(const ConditionVariable* condition_variable) {
+    if (guest_window::enabled()) [[unlikely]] {
+        bool is_bounce = false;
+        if (const uint64_t va = guest_window::resolve_window_va(condition_variable, &is_bounce); va != 0) {
+            if (is_bounce) [[unlikely]] {
+                guest_window::disarm_bounce_writeback(condition_variable, sizeof(ConditionVariable));
+            }
+            return va | guest_window::kSyncKeyWindowTag;
+        }
+    }
+    return static_cast<uint64_t>(reinterpret_cast<uintptr_t>(condition_variable));
+}
+
+}  // namespace
+
 void InitializeConditionVariable(ConditionVariable* condition_variable) {
     if (condition_variable != nullptr) {
         condition_variable->reserved = 0;
@@ -2106,29 +2135,38 @@ bool SleepConditionVariableSRW(ConditionVariable* condition_variable,
         SetLastError(ERROR_INVALID_PARAMETER);
         return false;
     }
-    const uint64_t cv_key = guest_window::canonical_sync_key(condition_variable);
+    const uint64_t cv_key = cv_sync_key(condition_variable);
     bool srw_is_bounce = false;
     const uint64_t srw_va = guest_window::enabled()
                                 ? guest_window::resolve_window_va(srw_lock, &srw_is_bounce)
                                 : 0;
-    auto live_srw = [&]() -> SrwLock* {
+    // The slot may have been relocated while this thread's WritePins were suspended: re-translate
+    // the lock's window VA and keep it pinned until the acquire has resolved its identity.
+    auto reacquire = [&](bool shared) {
+        SrwLock* target = srw_lock;
+        guest_window::WritePin pin;
         if (srw_va != 0 && !srw_is_bounce) {
+            pin = guest_window::WritePin(srw_va, sizeof(SrwLock));
             if (void* p = guest_window::translate(srw_va)) {
-                return static_cast<SrwLock*>(p);
+                target = static_cast<SrwLock*>(p);
             }
         }
-        return srw_lock;
+        if (shared) {
+            AcquireSRWLockShared(target);
+        } else {
+            AcquireSRWLockExclusive(target);
+        }
     };
     if ((flags & CONDITION_VARIABLE_LOCKMODE_SHARED) != 0) {
         return sleep_on_condition_variable(
             cv_key, timeout_ms,
             [&]() { ReleaseSRWLockShared(srw_lock); },
-            [&]() { AcquireSRWLockShared(live_srw()); });
+            [&]() { reacquire(true); });
     }
     return sleep_on_condition_variable(
         cv_key, timeout_ms,
         [&]() { ReleaseSRWLockExclusive(srw_lock); },
-        [&]() { AcquireSRWLockExclusive(live_srw()); });
+        [&]() { reacquire(false); });
 }
 
 bool SleepConditionVariableCS(ConditionVariable* condition_variable,
@@ -2140,7 +2178,7 @@ bool SleepConditionVariableCS(ConditionVariable* condition_variable,
         SetLastError(ERROR_INVALID_PARAMETER);
         return false;
     }
-    const uint64_t cv_key = guest_window::canonical_sync_key(condition_variable);
+    const uint64_t cv_key = cv_sync_key(condition_variable);
     bool cs_is_bounce = false;
     const uint64_t cs_va = guest_window::enabled()
                                ? guest_window::resolve_window_va(critical_section, &cs_is_bounce)
@@ -2153,8 +2191,11 @@ bool SleepConditionVariableCS(ConditionVariable* condition_variable,
             }
         },
         [&]() {
+            // Re-translate after the (pin-suspended) sleep and keep the slot pinned while entering.
             CriticalSection* target = critical_section;
+            guest_window::WritePin pin;
             if (cs_va != 0 && !cs_is_bounce) {
+                pin = guest_window::WritePin(cs_va, sizeof(CriticalSection));
                 if (void* p = guest_window::translate(cs_va)) {
                     target = static_cast<CriticalSection*>(p);
                 }
@@ -2167,13 +2208,13 @@ bool SleepConditionVariableCS(ConditionVariable* condition_variable,
 
 void WakeConditionVariable(ConditionVariable* condition_variable) {
     if (condition_variable != nullptr) {
-        wake_condition_variable(guest_window::canonical_sync_key(condition_variable), false);
+        wake_condition_variable(cv_sync_key(condition_variable), false);
     }
 }
 
 void WakeAllConditionVariable(ConditionVariable* condition_variable) {
     if (condition_variable != nullptr) {
-        wake_condition_variable(guest_window::canonical_sync_key(condition_variable), true);
+        wake_condition_variable(cv_sync_key(condition_variable), true);
     }
 }
 
@@ -2217,6 +2258,8 @@ bool WaitOnAddress(volatile void* address,
 
     bool woken = false;
     {
+        // Blocking: suspend this thread's guest_window WritePins (see ScopedSuspendWritePins).
+        const guest_window::ScopedSuspendWritePins suspend_pins;
         std::unique_lock<std::mutex> lock(bucket.mutex);
         if (load_wait_address(address, window_va, address_size) != expected) {
             return true;
@@ -2477,6 +2520,7 @@ void WaitForThreadpoolWorkCallbacks(Pg6TpWork* work, bool cancel_pending_callbac
     if (work == nullptr) {
         return;
     }
+    const guest_window::ScopedSuspendWritePins suspend_pins;
     std::unique_lock<std::mutex> lock(work->mutex);
     if (cancel_pending_callbacks) {
         ++work->epoch;  // queued callbacks from older epochs become no-ops
