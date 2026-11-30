@@ -1952,7 +1952,7 @@ class TestServeLocalRangeFastpath(unittest.TestCase):
             return extractor(source)
         url = "/shaders/concurrent.wgsl.pack.interstage.json"
         with mock.patch.object(serve_local, "extract_interstage_sidecar_bytes", side_effect=delayed_extract):
-            with concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=2) as executor:
                 old_request = executor.submit(self._request, "GET", url)
                 try:
                     self.assertTrue(started.wait(5))
@@ -1960,12 +1960,13 @@ class TestServeLocalRangeFastpath(unittest.TestCase):
                         os.replace(replacement, reflect)
                     except PermissionError:
                         self.skipTest("filesystem cannot replace a file while it is open")
-                    status, headers, new_body = self._request("GET", url)
-                    self.assertEqual(status, 200)
-                    self.assertEqual(json.loads(new_body)["stages"]["0x0000000000000001"]["vs_outputs"][0]["location"], 1)
+                    new_request = executor.submit(self._request, "GET", url)
                 finally:
                     release.set()
                 old_status, old_headers, old_body = old_request.result(timeout=5)
+                status, headers, new_body = new_request.result(timeout=5)
+                self.assertEqual(status, 200)
+                self.assertEqual(json.loads(new_body)["stages"]["0x0000000000000001"]["vs_outputs"][0]["location"], 1)
         self.assertEqual(old_status, 200)
         old_location = json.loads(old_body)["stages"]["0x0000000000000001"]["vs_outputs"][0]["location"]
         self.assertIn(old_location, (0, 1))
@@ -2020,6 +2021,71 @@ class TestServeLocalRangeFastpath(unittest.TestCase):
         self.assertNotEqual(first, second)
         self.assertEqual(json.loads(second)["stages"]["0x0000000000000001"]["vs_outputs"][0]["location"], 1)
         self.assertEqual(cache.stats()["entries"], 0)
+
+    def test_interstage_concurrent_waiters_do_not_open_source(self) -> None:
+        reflect = self.data_root / "waiters.reflect.json"
+        reflect.write_text(json.dumps({"schema": "playgta6-stage-reflection", "stages": {
+            "0x1": {"stage": "vertex", "vs_outputs": [{"semantic_reg": 0, "location": 0}]}}}), encoding="utf-8")
+        cache = serve_local._InterstageSidecarCache()
+        original_open = Path.open
+        extractor = serve_local.extract_interstage_sidecar_bytes
+        entered, release, second_open = threading.Event(), threading.Event(), threading.Event()
+        all_ready = threading.Barrier(25)
+        count_lock = threading.Lock()
+        opens = 0
+        def counted_open(path, *args, **kwargs):
+            nonlocal opens
+            if path == reflect:
+                with count_lock:
+                    opens += 1
+                    if opens > 1:
+                        second_open.set()
+            return original_open(path, *args, **kwargs)
+        def delayed_extract(source):
+            entered.set()
+            if not release.wait(10):
+                raise TimeoutError("waiter test timed out")
+            return extractor(source)
+        def fetch():
+            all_ready.wait(timeout=10)
+            return cache.get_or_build(reflect)[0]
+        with mock.patch.object(serve_local, "_INTERSTAGE_METADATA_CACHE_RELIABLE", True), \
+             mock.patch.object(Path, "open", counted_open), \
+             mock.patch.object(serve_local, "extract_interstage_sidecar_bytes", side_effect=delayed_extract):
+            with concurrent.futures.ThreadPoolExecutor(max_workers=24) as executor:
+                requests = [executor.submit(fetch) for _ in range(24)]
+                try:
+                    all_ready.wait(timeout=10)
+                    self.assertTrue(entered.wait(5))
+                    self.assertFalse(second_open.wait(0.5), "a waiter opened the source during extraction")
+                finally:
+                    release.set()
+                results = [request.result(timeout=10) for request in requests]
+        self.assertTrue(all(value == results[0] for value in results))
+
+    def test_interstage_windows_mode_reparses_same_inode_same_mtime(self) -> None:
+        shaders_dir = self.data_root / "shaders"
+        shaders_dir.mkdir(exist_ok=True)
+        reflect = shaders_dir / "windows.wgsl.pack.reflect.json"
+        def document(location: int) -> str:
+            return json.dumps({"schema": "playgta6-stage-reflection", "stages": {
+                "0x1": {"stage": "vertex", "vs_outputs": [{"semantic_reg": 0, "location": location}]}}})
+        reflect.write_text(document(0), encoding="utf-8")
+        st = reflect.stat()
+        url = "/shaders/windows.wgsl.pack.interstage.json"
+        with mock.patch.object(serve_local, "_INTERSTAGE_METADATA_CACHE_RELIABLE", False):
+            status, headers, before = self._request("GET", url)
+            self.assertEqual(status, 200)
+            reflect.write_text(document(1), encoding="utf-8")
+            os.utime(reflect, ns=(st.st_atime_ns, st.st_mtime_ns))
+            after_stat = reflect.stat()
+            self.assertEqual((after_stat.st_ino, after_stat.st_size, after_stat.st_mtime_ns),
+                             (st.st_ino, st.st_size, st.st_mtime_ns))
+            status, new_headers, after = self._request("GET", url, {"If-None-Match": headers["ETag"]})
+        self.assertEqual(status, 200)
+        self.assertNotEqual(new_headers["ETag"], headers["ETag"])
+        self.assertNotEqual(before, after)
+        self.assertEqual(json.loads(after)["stages"]["0x1"]["vs_outputs"][0]["location"], 1)
 
     def test_shaders_interstage_static_and_dynamic_fallback_with_cache(self) -> None:
         shaders_dir = self.data_root / "shaders"
@@ -2139,14 +2205,16 @@ class TestServeLocalRangeFastpath(unittest.TestCase):
         )
         etag1 = hdr1.get("ETag")
         self.assertTrue(etag1)
-        self.assertEqual(self.httpd.interstage_sidecar_cache.stats()["misses"], 1)
+        can_cache = serve_local._INTERSTAGE_METADATA_CACHE_RELIABLE and bool(reflect_path.stat().st_ino)
+        self.assertEqual(self.httpd.interstage_sidecar_cache.stats()["misses"], int(can_cache))
         self.assertEqual(self.httpd.interstage_sidecar_cache.stats()["hits"], 0)
 
-        # Second GET hits in-memory cache without re-parsing .reflect.json; HEAD and If-None-Match 304 work
+        # Cached platforms avoid reparsing; all platforms support HEAD and 304.
+        extractor = serve_local.extract_interstage_sidecar_bytes
         with mock.patch.object(
             serve_local,
             "extract_interstage_sidecar_bytes",
-            side_effect=AssertionError("expected interstage cache hit"),
+            side_effect=AssertionError("expected interstage cache hit") if can_cache else extractor,
         ):
             st2, hdr2, body2 = self._request("GET", "/shaders/splash.wgsl.pack.interstage.json")
             self.assertEqual(st2, 200)
@@ -2169,7 +2237,8 @@ class TestServeLocalRangeFastpath(unittest.TestCase):
             self.assertEqual(st_304, 304)
             self._assert_coop_coep(hdr_304)
             self.assertEqual(body_304, b"")
-        self.assertGreaterEqual(self.httpd.interstage_sidecar_cache.stats()["hits"], 3)
+        if can_cache:
+            self.assertGreaterEqual(self.httpd.interstage_sidecar_cache.stats()["hits"], 3)
 
         # Mutating .reflect.json (size/mtime_ns) invalidates cache and recomputes
         prev_st = reflect_path.stat()
@@ -2187,7 +2256,7 @@ class TestServeLocalRangeFastpath(unittest.TestCase):
         self.assertNotEqual(hdr_upd.get("ETag"), etag1)
         parsed_upd = json.loads(body_upd.decode("utf-8"))
         self.assertIn("0x000000000000aaaa", parsed_upd["stages"])
-        self.assertEqual(self.httpd.interstage_sidecar_cache.stats()["misses"], 2)
+        self.assertEqual(self.httpd.interstage_sidecar_cache.stats()["misses"], 2 if can_cache else 0)
 
         # 3. Malformed .reflect.json degrades cleanly to 404
         bad_reflect = shaders_dir / "broken.wgsl.pack.reflect.json"

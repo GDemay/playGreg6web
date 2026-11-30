@@ -327,79 +327,89 @@ def _reflection_identity(st: os.stat_result) -> tuple[int, int, int, int, int]:
     return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
 
 
+# Windows exposes creation time as st_ctime on current Python versions, so a
+# same-inode rewrite with restored mtime can leave every key field unchanged.
+_INTERSTAGE_METADATA_CACHE_RELIABLE = os.name != "nt"
+
+
 class _InterstageSidecarCache:
     """Thread-safe bounded LRU cache for dynamically extracted `.interstage.json` UTF-8 bytes.
 
-    Keys identify an opened source file and its metadata. Per-key coalescing avoids
-    redundant parses of 80+ MiB files without mixing generations during replacement.
+    Keys identify an opened source file and its metadata. Per-path coalescing
+    happens before opening, bounding concurrent source handles for each path.
+    On Windows the cache is bypassed: each request reparses the full source.
+    Metadata checks detect observed writes during parsing but cannot guarantee
+    a coherent snapshot of concurrent in-place writes with unchanged metadata.
     """
 
     def __init__(self, max_entries: int = DEFAULT_INTERSTAGE_CACHE_SIZE) -> None:
         self._max_entries = max(0, max_entries)
         self._lock = threading.Lock()
         self._entries: OrderedDict[tuple[Any, ...], bytes] = OrderedDict()
-        self._inflight: dict[tuple[Any, ...], threading.Event] = {}
+        self._inflight: dict[str, threading.Event] = {}
         self._hits = 0
         self._misses = 0
 
     def get_or_build(self, reflect_path: Path) -> tuple[bytes, os.stat_result]:
-        # Open first: the identity, parsed bytes and response metadata must all
-        # describe the same file, even if its path is replaced concurrently.
-        with reflect_path.open(encoding="utf-8-sig") as source:
-            st = os.fstat(source.fileno())
-            if not stat.S_ISREG(st.st_mode):
-                raise OSError("reflection source is not a regular file")
-            identity = _reflection_identity(st)
-            cache_key = (str(reflect_path), *identity)
-            def build() -> bytes:
-                try:
-                    data = extract_interstage_sidecar_bytes(source)
-                except ValueError as exc:
+        path_key = str(reflect_path)
+        # Wait before opening: many callers parsing one large sidecar should not
+        # each hold a file descriptor while the first caller is still reading it.
+        while True:
+            with self._lock:
+                inflight_ev = self._inflight.get(path_key)
+                if inflight_ev is None:
+                    inflight_ev = threading.Event()
+                    self._inflight[path_key] = inflight_ev
+                    break
+            inflight_ev.wait()
+
+        try:
+            # Identity, parsed bytes and response metadata describe this same
+            # opened file even if the path is replaced while extraction runs.
+            with reflect_path.open(encoding="utf-8-sig") as source:
+                st = os.fstat(source.fileno())
+                if not stat.S_ISREG(st.st_mode):
+                    raise OSError("reflection source is not a regular file")
+                identity = _reflection_identity(st)
+                cache_key = (path_key, *identity)
+
+                def build() -> bytes:
+                    try:
+                        data = extract_interstage_sidecar_bytes(source)
+                    except ValueError as exc:
+                        if identity != _reflection_identity(os.fstat(source.fileno())):
+                            raise _ReflectionSourceChanged("reflection source changed while reading") from exc
+                        raise
                     if identity != _reflection_identity(os.fstat(source.fileno())):
-                        raise _ReflectionSourceChanged("reflection source changed while reading") from exc
-                    raise
-                if identity != _reflection_identity(os.fstat(source.fileno())):
-                    raise _ReflectionSourceChanged("reflection source changed while reading")
-                return data
+                        raise _ReflectionSourceChanged("reflection source changed while reading")
+                    return data
 
-            # A filesystem without a usable inode cannot distinguish replacement.
-            cacheable = self._max_entries > 0 and bool(st.st_ino)
-            if not cacheable:
-                return build(), st
+                # Without a usable file ID, or on Windows where creation time is
+                # not a reliable change marker, parse rather than reuse stale data.
+                cacheable = (self._max_entries > 0 and bool(st.st_ino)
+                             and _INTERSTAGE_METADATA_CACHE_RELIABLE)
+                if not cacheable:
+                    return build(), st
 
-            while True:
                 with self._lock:
                     cached = self._entries.get(cache_key)
                     if cached is not None:
-                        if identity != _reflection_identity(os.fstat(source.fileno())):
-                            raise _ReflectionSourceChanged("reflection source changed while waiting")
                         self._entries.move_to_end(cache_key)
                         self._hits += 1
                         return cached, st
-                    inflight_ev = self._inflight.get(cache_key)
-                    if inflight_ev is None:
-                        inflight_ev = threading.Event()
-                        self._inflight[cache_key] = inflight_ev
-                        break
-                inflight_ev.wait()
 
-            try:
                 data = build()
-            except Exception:
                 with self._lock:
-                    self._inflight.pop(cache_key, None)
-                    inflight_ev.set()
-                raise
-
+                    self._misses += 1
+                    self._entries[cache_key] = data
+                    self._entries.move_to_end(cache_key)
+                    while len(self._entries) > self._max_entries:
+                        self._entries.popitem(last=False)
+                return data, st
+        finally:
             with self._lock:
-                self._misses += 1
-                self._entries[cache_key] = data
-                self._entries.move_to_end(cache_key)
-                while len(self._entries) > self._max_entries:
-                    self._entries.popitem(last=False)
-                self._inflight.pop(cache_key, None)
+                self._inflight.pop(path_key, None)
                 inflight_ev.set()
-            return data, st
 
     def clear(self) -> None:
         with self._lock:
