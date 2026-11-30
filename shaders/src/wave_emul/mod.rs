@@ -166,7 +166,7 @@ mod types;
 mod wgsl_helpers;
 
 #[cfg(test)]
-mod interp;
+pub(crate) mod interp;
 #[cfg(test)]
 mod tests;
 
