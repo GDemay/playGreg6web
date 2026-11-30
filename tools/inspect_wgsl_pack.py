@@ -13,7 +13,7 @@ Matches the binary `WGPK` v1 container layout implemented in `shaders/src/pack.r
   Entry table (`entry_count * 20` bytes):
     hash           = u64 LE (FNV-1a 64-bit hash)
     stage          = u8 (1 = vertex, 2 = fragment, 3 = compute)
-    reserved[3]    = 3 zero bytes (ignored on read for forward compatibility)
+    reserved[3]    = 3 zero bytes (nonzero values are invalid)
     offset         = u32 LE (byte offset from start of file)
     length         = u32 LE (byte length of UTF-8 WGSL payload)
 
@@ -446,6 +446,12 @@ def parse_wgpk_toc(data: bytes | bytearray | memoryview) -> WgpkToc:
         base = PACK_HEADER_BYTES + idx * entry_bytes
         shader_hash, stage_raw, _reserved, offset, length = _unpack_entry(version, mv, base)
 
+        if _reserved != b"\0\0\0":
+            raise WgpkParseError(
+                f"non-zero reserved bytes at entry {idx}", code="invalid_reserved",
+                entry_index=idx, offset=base + 9,
+            )
+
         try:
             stage = ShaderStage(stage_raw)
         except ValueError as exc:
@@ -551,6 +557,12 @@ def parse_wgpk(data: bytes | bytearray | memoryview) -> WgpkBundle:
     for idx in range(entry_count):
         base = PACK_HEADER_BYTES + idx * entry_bytes
         shader_hash, stage_raw, _reserved, offset, length = _unpack_entry(version, raw, base)
+
+        if _reserved != b"\0\0\0":
+            raise WgpkParseError(
+                f"non-zero reserved bytes at entry {idx}", code="invalid_reserved",
+                entry_index=idx, offset=base + 9,
+            )
 
         try:
             stage = ShaderStage(stage_raw)
@@ -1923,6 +1935,11 @@ def _parse_wgpk_toc_stream(stream: BinaryIO, total_len: int) -> WgpkToc:
             entries_append(
                 WgpkTocEntry(hash=shader_hash, stage=stage, offset=offset, length=length)
             )
+    except _wgpk_io.ReservedBytesError as exc:
+        raise WgpkParseError(
+            str(exc), code="invalid_reserved", entry_index=exc.index,
+            offset=PACK_HEADER_BYTES + exc.index * entry_bytes + 9,
+        ) from exc
     except EOFError as exc:
         raise WgpkParseError(
             f"WGPK entry table truncated: {exc}",
@@ -3473,6 +3490,12 @@ def _verify_wgpk_stream(
                 )
             elif length > 0:
                 valid_payload_entries.append((offset, end, idx, shader_hash, length))
+    except _wgpk_io.ReservedBytesError as exc:
+        violations.append(SyntaxViolation(
+            code="invalid_reserved", message=str(exc), entry_index=exc.index,
+            offset=PACK_HEADER_BYTES + exc.index * entry_bytes + 9,
+        ))
+        return _finish(version=version, flags=flags, entry_count=entry_count)
     except EOFError as exc:
         violations.append(
             SyntaxViolation(

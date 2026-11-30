@@ -132,5 +132,61 @@ class PlayScriptsDryRunTests(unittest.TestCase):
         out = self.run_script("update_prebuilt.ps1", "-Dir", str(self.tmp / "pb"), "-SkipSmoke")
         self.assertIn("skipped (-SkipSmoke)", out)
 
+    def test_build_shader_pack_passes_dump_manifest(self) -> None:
+        # Without --manifest the translator cannot type uint/sint fragment MRT outputs from rtv_formats (Float default).
+        dump = self.tmp / "dump"
+        dump.mkdir()
+        (dump / "manifest.json").write_text("{}", encoding="utf-8")
+        out = self.run_script("build_shader_pack.ps1", "-Dump", str(dump), "-OutDir", str(self.tmp / "out"))
+        self.assertIn(f'pack-rdna2 "{dump}" --manifest "{dump / "manifest.json"}" --best-effort --out', out)
+        self.assertNotIn("pack_rdna2_reasons", out)
+        self.assertNotIn("--unresolved-reasons", out)
+        self.assertIn("--unresolved-sources --verify-pack", out)
+        self.assertFalse((self.tmp / "out").exists(), "dry run must not create the output directory")
+        other = self.tmp / "other.json"
+        other.write_text("{}", encoding="utf-8")
+        out = self.run_script("build_shader_pack.ps1", "-Dump", str(dump), "-OutDir", str(self.tmp / "out"),
+                              "-Manifest", str(other))
+        self.assertIn(f'--manifest "{other}"', out)
+        (dump / "manifest.json").unlink()
+        out = self.run_script("build_shader_pack.ps1", "-Dump", str(dump), "-OutDir", str(self.tmp / "out"))
+        self.assertNotIn("--manifest", out)
+        self.assertIn("no manifest.json", out)
+
+    def test_build_shader_pack_records_build_info(self) -> None:
+        # The lineage record (commit, dump, merge inputs, flags) a future pack is traced back by; a dry run only prints it.
+        dump = self.tmp / "dump"
+        dump.mkdir()
+        (dump / "manifest.json").write_text("{}", encoding="utf-8")
+        old = self.tmp / "old.wgsl.pack"
+        old.write_bytes(b"12345")
+        out_dir = self.tmp / "out"
+        out = self.run_script("build_shader_pack.ps1", "-Dump", str(dump), "-OutDir", str(out_dir), "-MergeWith", str(old))
+        self.assertIn(f"build-info.json -> {out_dir / 'build-info.json'}", out)
+        info = json.loads(out[out.index("{"):out.rindex("}") + 1])
+        self.assertEqual(info["schema"], "playgta6-shader-pack-build-info")
+        self.assertEqual(info["status"], "dry-run")
+        self.assertRegex(info["commit"], r"^[0-9a-f]{40}$")
+        self.assertEqual(info["dump"], str(dump))
+        self.assertEqual(info["manifest"], str(dump / "manifest.json"))
+        self.assertEqual([m["path"] for m in info["merge_with"]], [str(old)])
+        self.assertEqual(info["merge_with"][0]["bytes"], 5)
+        self.assertTrue(info["flags"]["best_effort"])
+        self.assertTrue(info["flags"]["prefer_first"])
+        self.assertEqual(info["merged"], str(out_dir / "merged.wgsl.pack"))
+        self.assertFalse(out_dir.exists(), "dry run must not write build-info.json")
+
+    def test_build_shader_pack_verify_plans_the_wgsl_check(self) -> None:
+        dump = self.tmp / "dump"
+        dump.mkdir()
+        out_dir = self.tmp / "out"
+        out = self.run_script("build_shader_pack.ps1", "-Dump", str(dump), "-OutDir", str(out_dir))
+        self.assertNotIn("check_shader_pack.py", out)
+        out = self.run_script("build_shader_pack.ps1", "-Dump", str(dump), "-OutDir", str(out_dir), "-Verify")
+        self.assertIn(f"python tools/check_shader_pack.py <final pack> --json-out {out_dir / 'wgsl-check.json'}", out)
+        info = json.loads(out[out.index("{"):out.rindex("}") + 1])
+        self.assertTrue(info["flags"]["verify"])
+        self.assertEqual(info["wgsl_check"], str(out_dir / "wgsl-check.json"))
+
 if __name__ == "__main__":
     unittest.main()

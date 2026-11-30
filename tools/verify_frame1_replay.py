@@ -772,6 +772,8 @@ def parse_wgpk_bytes(data: bytes | bytearray | memoryview) -> WgpkArchive:
     for idx in range(entry_count):
         base = WGPK_HEADER_BYTES + idx * WGPK_ENTRY_BYTES
         hash_int, stage_code, _reserved, offset, length = WGPK_ENTRY_STRUCT.unpack_from(raw, base)
+        if _reserved != b"\0\0\0":
+            raise WgpkFormatError("wgpk_invalid_reserved", f"non-zero reserved bytes at entry {idx}")
         stage_name = WGPK_STAGE_NAMES.get(stage_code)
         if stage_name is None:
             raise WgpkFormatError(

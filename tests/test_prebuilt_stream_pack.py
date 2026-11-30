@@ -31,6 +31,8 @@ class StreamPackTests(unittest.TestCase):
             v1 = write_pack(Path(d) / "a.wgsl.pack", 1)
             nosc = write_pack(Path(d) / "b.wgsl.pack", 2, sidecar=False)
             self.assertIsNone(prebuilt_web.resolve_stream_pack(None, str(v1)))
+            v3 = write_pack(Path(d) / "v3.wgsl.pack", 3)
+            self.assertIsNone(prebuilt_web.resolve_stream_pack(None, str(v3)))
             self.assertIsNone(prebuilt_web.resolve_stream_pack(None, str(nosc)))
             self.assertIsNone(prebuilt_web.resolve_stream_pack(None, str(Path(d) / "missing")))
 
@@ -39,6 +41,26 @@ class StreamPackTests(unittest.TestCase):
             v1 = write_pack(Path(d) / "a.wgsl.pack", 1)
             with self.assertRaises(SystemExit):
                 prebuilt_web.resolve_stream_pack(str(v1), None)
+
+    def test_stream_gate_rejects_reserved_bytes_and_truncated_table(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "invalid.wgsl.pack"
+            Path(str(path) + ".reflect.json").write_text("{}", encoding="utf-8")
+            header = struct.pack("<4sIII", b"WGPK", 2, 2, 0)
+            record = struct.pack("<QB3sIQ", 1, 1, b"\0\0\0", 0, 64)
+            valid = header + record + record
+            path.write_bytes(valid)
+            self.assertIsNone(prebuilt_web.stream_pack_problem(path))
+            for entry in range(2):
+                for offset in (9, 10, 11):
+                    broken = bytearray(valid)
+                    broken[16 + entry * 24 + offset] = 1
+                    path.write_bytes(broken)
+                    self.assertIsNotNone(prebuilt_web.stream_pack_problem(path))
+                    with self.assertRaises(SystemExit):
+                        prebuilt_web.resolve_stream_pack(str(path), None)
+            path.write_bytes(valid[:-1])
+            self.assertIsNotNone(prebuilt_web.stream_pack_problem(path))
 
     def test_staging_serves_pack_and_sidecar_and_url_has_stream_flag(self) -> None:
         with tempfile.TemporaryDirectory() as d:

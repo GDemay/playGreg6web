@@ -11,6 +11,7 @@ import {
   WGPK_ENTRY_BYTES_V1,
   WGPK_ENTRY_BYTES_V2,
   wgpkEntryBytes,
+  inspectWgpkV3,
   DEFAULT_INITIAL_RANGE_BYTES,
   DEFAULT_MAX_CACHED_WGSL_BYTES,
   DEFAULT_MAX_CONCURRENT_RANGE_FETCHES,
@@ -261,11 +262,7 @@ test('parseWgslPack handles multiple stages, UTF-8 multibyte text, non-zero byte
     { flags: 0x0000_0005 }
   );
 
-  // Set non-zero reserved bytes on entry 0 to confirm forward compatibility (ignored on read).
   const packBytes = new Uint8Array(packBuf);
-  packBytes[WGPK_HEADER_BYTES + 9] = 0xab;
-  packBytes[WGPK_HEADER_BYTES + 10] = 0xcd;
-  packBytes[WGPK_HEADER_BYTES + 11] = 0xef;
 
   // Embed inside a larger buffer at a non-zero offset to test view slicing.
   const outer = new Uint8Array(32 + packBytes.byteLength + 16);
@@ -4936,11 +4933,7 @@ test('W372 WGPK v2 in-memory round-trip supports eager, lazy, SharedArrayBuffer,
     { version: 2, flags: 0x12 }
   );
 
-  // Set non-zero reserved bytes on entry 0 to confirm forward compatibility on v2 reads
   const v2Bytes = new Uint8Array(v2Buf);
-  v2Bytes[WGPK_HEADER_BYTES + 9] = 0xde;
-  v2Bytes[WGPK_HEADER_BYTES + 10] = 0xad;
-  v2Bytes[WGPK_HEADER_BYTES + 11] = 0xbe;
 
   // Eager decode
   const eager = parseWgslPack(v2Bytes);
@@ -5578,4 +5571,99 @@ test('W372 validates WGPK v2 errors: unsupported versions, truncated 24B TOC, u6
     coalescedHigh[1].entries.map((e) => e.id),
     ['hi-a', 'hi-b']
   );
+});
+
+test('v1/v2 reserved bytes are rejected by full, index, cache, and compact parsers', () => {
+  const binary = globalThis.PlayGta6WgpkBinaryFormat;
+  for (const version of [1, 2]) {
+    const original = buildWgslPackBuffer([{ hash: 1n, stage: 'compute', wgsl: SAMPLE_CS_WGSL }], { version });
+    for (const byte of [9, 10, 11]) {
+      const bad = new Uint8Array(original.slice(0));
+      bad[WGPK_HEADER_BYTES + byte] = 1;
+      assert.throws(() => parseWgslPack(bad), /reserved/i);
+      assert.throws(() => parseWgslPackIndex(bad, { totalBytes: bad.length }), /reserved/i);
+      assert.throws(() => binary.parseWgpkTocCompact(bad, { totalBytes: bad.length }), /reserved/i);
+      const cache = new WgslPackCache();
+      assert.throws(() => cache.loadPackBuffer(bad, 'bad'), /reserved/i);
+      assert.equal(cache.getWgsl(1n), undefined);
+    }
+  }
+});
+
+test('v3 inspection is typed, strict, and never activates a production pack', () => {
+  // Two explicit LE v3 records: compute hash 1/source "x"; vertex hash 2/reason 1/"bad".
+  const fixture = Uint8Array.from([
+    87,71,80,75, 3,0,0,0, 2,0,0,0, 0,0,0,0,
+    1,0,0,0,0,0,0,0, 3,0,0,0, 1,0,0,0, 64,0,0,0,0,0,0,0,
+    2,0,0,0,0,0,0,0, 1,1,1,0, 3,0,0,0, 65,0,0,0,0,0,0,0,
+    120,98,97,100,
+  ]);
+  const outer = new Uint8Array(fixture.length + 8);
+  outer.set(fixture, 4);
+  const records = inspectWgpkV3(outer.subarray(4, 4 + fixture.length));
+  assert.deepEqual(records, [
+    { hash: 1n, stage: 'compute', stageCode: 3, status: 'shader', source: 'x' },
+    { hash: 2n, stage: 'vertex', stageCode: 1, status: 'rejected', reason: 1, diagnostic: 'bad' },
+  ]);
+  assert.equal('source' in records[1], false);
+  assert.equal('wgsl' in records[1], false);
+  assert.equal(Object.isFrozen(records), true);
+  assert.equal(Object.isFrozen(records[1]), true);
+  assert.throws(() => parseWgslPack(fixture), /version/i);
+  assert.throws(() => parseWgslPackIndex(fixture), /version/i);
+  const cache = new WgslPackCache();
+  assert.throws(() => cache.loadPackBuffer(fixture, 'v3'), /version/i);
+  assert.equal(cache.getWgsl(1n), undefined);
+  assert.equal(cache.getWgsl(2n), undefined);
+  const binary = globalThis.PlayGta6WgpkBinaryFormat;
+  assert.throws(() => binary.parseWgpkTocCompact(fixture), /version/i);
+  assert.throws(() => binary.parseWgpkEntryTable(fixture, { version: 3, entryBytes: 24, entryCount: 2, dataStart: 64 }, fixture.length), /version/i);
+  for (const [offset, value] of [
+    [4, 2], [12, 1], [24, 0], [25, 2], [26, 1], [48, 0], [50, 0],
+    [52, 0], [56, 64], [64, 0xff], [65, 0xff],
+  ]) {
+    const bad = fixture.slice(); bad[offset] = value;
+    assert.throws(() => inspectWgpkV3(bad), undefined, `offset ${offset}`);
+  }
+  const emptyInside = fixture.slice(); emptyInside[28] = 0; emptyInside[32] = 66;
+  assert.throws(() => inspectWgpkV3(emptyInside), /overlap/i);
+  const emptyBoundary = fixture.slice(); emptyBoundary[28] = 0; emptyBoundary[32] = 65;
+  assert.equal(inspectWgpkV3(emptyBoundary)[0].source, '');
+  const bom = Uint8Array.from([...fixture, 0xef, 0xbb, 0xbf, 0x78]);
+  bom[28] = 4; bom[32] = fixture.length;
+  assert.equal(inspectWgpkV3(bom)[0].source, '\ufeffx');
+  const duplicate = fixture.slice(); duplicate[40] = 1;
+  assert.throws(() => inspectWgpkV3(duplicate), /duplicate/i);
+  assert.throws(() => inspectWgpkV3(fixture.subarray(0, 50)), /truncated/i);
+  const oversized = fixture.slice(); oversized[52] = 1; oversized[53] = 16;
+  assert.throws(() => inspectWgpkV3(oversized), /length/i);
+  if (typeof SharedArrayBuffer !== 'undefined') {
+    const shared = new Uint8Array(new SharedArrayBuffer(fixture.length)); shared.set(fixture);
+    assert.throws(() => inspectWgpkV3(shared), /shared/i);
+  }
+});
+
+test('HTTP range loading refuses legacy reserved bytes and experimental v3', async () => {
+  for (const version of [1, 2]) {
+    const bytes = new Uint8Array(buildWgslPackBuffer([{ hash: 1n, stage: 'compute', wgsl: SAMPLE_CS_WGSL }], { version }));
+    bytes[WGPK_HEADER_BYTES + 10] = 1;
+    const mock = createRangeMockFetch({ '/bad.pack': bytes });
+    await assert.rejects(() => loadIndexFromUrl('/bad.pack', { fetch: mock.fetch, initialRangeBytes: 16 }), /reserved/i);
+    bytes[WGPK_HEADER_BYTES + 10] = 0;
+    bytes[4] = 3;
+    const v3Mock = createRangeMockFetch({ '/v3.pack': bytes });
+    await assert.rejects(() => loadIndexFromUrl('/v3.pack', { fetch: v3Mock.fetch, initialRangeBytes: 16 }), /version/i);
+  }
+});
+
+test('inspects optional Rust-generated v3 codec fixture', { skip: !process.env.WGPK_V3_FIXTURE }, async () => {
+  const { readFile } = await import('node:fs/promises');
+  const entries = inspectWgpkV3(await readFile(process.env.WGPK_V3_FIXTURE));
+  assert.equal(entries.length, 2);
+  assert.equal(entries[0].hash, 1n);
+  assert.equal(entries[0].source, 'x');
+  assert.equal(entries[1].hash, 2n);
+  assert.equal(entries[1].status, 'rejected');
+  assert.equal(entries[1].reason, 1);
+  assert.equal(entries[1].diagnostic, 'bad');
 });

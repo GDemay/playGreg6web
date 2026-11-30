@@ -277,7 +277,10 @@ Logic: `tools/repo_update.py` (tests: `tests/test_repo_update.py`).
   `PLAYGTA6_SHADER_PACK` / `-ShaderPack` instead.
 - **Rebuilding the pack from current `main`.** The translator keeps improving, so a pack built long ago misses fixes.
   `.\tools\build_shader_pack.ps1 -Dump <pipeline-dump-dir> [-MergeWith <old merged.wgsl.pack>...] [-OutDir <new-dir>]` runs
-  `pack-rdna2` + `stage_reflection_sidecar.py --unresolved-sources` + `merge_wgsl_packs.py` and writes a new
+  `pack-rdna2` via the `pack_rdna2_reasons` example (so the sidecar keeps each unresolved binding's reason,
+  `{"unresolved": "<reason>"}`, instead of a bare `true`; given the dump's `manifest.json` via `--manifest` automatically: it carries the pipelines'
+  `rtv_formats`, without it uint/sint fragment outputs are typed Float and those pipelines fail to create) +
+  `stage_reflection_sidecar.py --unresolved-sources` + `merge_wgsl_packs.py` and writes a new
   `work/shader-packs/<commit>/` (never overwrites an existing dir; the printed `merged.wgsl.pack` is the one to use).
   Steps: (1) update the checkout (`-Update`), (2) make a **fresh** dump with a native boot
   (`python tools/run_native_boot.py --preset long --dump-pipelines <dir> ...`; the pack only holds what the dump has),
@@ -285,6 +288,8 @@ Logic: `tools/repo_update.py` (tests: `tests/test_repo_update.py`).
   Measured on a boot: a pack rebuilt from `main` with translator fixes #2345/#2349/#2363 (async pipeline failures
   81 -> 41, skipped indirect dispatches 68% -> 17.5%, GPU hang later) beat the older std pack. The outputs derive from
   the game's shaders: keep them outside git.
+  Which dump and which pack to merge over, how to verify the result, the packs built so far and why stdpack4 is still the play
+  pack: [SHADER_PACKS.md](SHADER_PACKS.md). The script records its inputs in `<OutDir>\build-info.json`.
 - **Saves.** Persistent by default in `%LOCALAPPDATA%\playgta6\saves` (`$env:PLAYGTA6_SAVE_DIR` overrides, `-SaveDir`
   wins). `-FreshSetup` uses a new empty `%LOCALAPPDATA%\playgta6resh-<timestamp>` so the setup screens appear; the
   persistent saves are left alone.

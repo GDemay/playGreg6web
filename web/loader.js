@@ -1168,6 +1168,26 @@ function forwardGpuWorkerMessage(eventData, postMessageFn) {
   if (rawPipelineDiagnostics) {
     telemetry.pipelineDiagnostics = rawPipelineDiagnostics;
   }
+  const diagExtraKeys = ['frame_breakdown', 'pass_cmd_ms', 'memory_timeline', 'shader_quarantine'];
+  for (let i = 0; i < diagExtraKeys.length; i += 1) {
+    const key = diagExtraKeys[i];
+    const val =
+      (eventData[key] && typeof eventData[key] === 'object' && !Array.isArray(eventData[key])
+        ? eventData[key]
+        : null) ||
+      (rawStats && rawStats[key] && typeof rawStats[key] === 'object' && !Array.isArray(rawStats[key])
+        ? rawStats[key]
+        : null) ||
+      (rawPipelineDiagnostics &&
+      rawPipelineDiagnostics[key] &&
+      typeof rawPipelineDiagnostics[key] === 'object' &&
+      !Array.isArray(rawPipelineDiagnostics[key])
+        ? rawPipelineDiagnostics[key]
+        : null);
+    if (val) {
+      telemetry[key] = val;
+    }
+  }
   if (telemetry.frameStats && telemetry.frameStats.gpuMemory) {
     telemetry.gpuMemory = Object.assign({}, telemetry.frameStats.gpuMemory);
   }
@@ -1369,6 +1389,461 @@ function collectBootBridgeInitFields(src) {
   return extra;
 }
 
+
+const LOADER_UINT64_MAX = (1n << 64n) - 1n;
+const LOADER_SHADER_HASH_HEX_RE = /^(?:0[xX])?([0-9a-fA-F]{1,16})$/;
+
+function normalizeLoaderShaderHashHex(raw) {
+  if (typeof raw === 'bigint') {
+    if (raw <= 0n || raw > LOADER_UINT64_MAX) return null;
+    return `0x${raw.toString(16).padStart(16, '0')}`;
+  }
+  if (typeof raw === 'number') {
+    if (!Number.isSafeInteger(raw) || raw <= 0) return null;
+    return `0x${BigInt(raw).toString(16).padStart(16, '0')}`;
+  }
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (trimmed.length === 0) return null;
+  const m = LOADER_SHADER_HASH_HEX_RE.exec(trimmed);
+  if (!m) return null;
+  const v = BigInt(`0x${m[1]}`);
+  if (v === 0n) return null;
+  return `0x${v.toString(16).padStart(16, '0')}`;
+}
+
+function parseLoaderBoolQueryValue(raw) {
+  if (raw === null || raw === undefined) return null;
+  const s = String(raw).trim().toLowerCase();
+  if (s === '' || s === '1' || s === 'true' || s === 'yes' || s === 'on') return true;
+  if (s === '0' || s === 'false' || s === 'no' || s === 'off') return false;
+  return null;
+}
+
+function extractQueryStringFromInput(searchOrHref) {
+  if (typeof searchOrHref !== 'string') return '';
+  const trimmed = searchOrHref.trim();
+  if (trimmed.length === 0) return '';
+  const qIdx = trimmed.indexOf('?');
+  const hashIdx = trimmed.indexOf('#');
+  if (qIdx >= 0) {
+    const end = hashIdx > qIdx ? hashIdx : trimmed.length;
+    return trimmed.slice(qIdx + 1, end);
+  }
+  if (trimmed.includes('://') || trimmed.startsWith('/')) {
+    return '';
+  }
+  return hashIdx >= 0 ? trimmed.slice(0, hashIdx) : trimmed;
+}
+
+function parseSkipShadersQueryOptions(searchOrHref = null, explicitOptions = null) {
+  const opts = explicitOptions && typeof explicitOptions === 'object' ? explicitOptions : {};
+  const seen = new Set();
+  const skipShaders = [];
+  let safeSkips = false;
+
+  const pushHashInput = (rawVal) => {
+    if (rawVal === null || rawVal === undefined) return;
+    if (Array.isArray(rawVal) || rawVal instanceof Set) {
+      for (const item of rawVal) {
+        pushHashInput(item);
+      }
+      return;
+    }
+    if (typeof rawVal === 'string') {
+      const parts = rawVal.split(',');
+      for (let i = 0; i < parts.length; i += 1) {
+        const norm = normalizeLoaderShaderHashHex(parts[i]);
+        if (norm && !seen.has(norm)) {
+          seen.add(norm);
+          skipShaders.push(norm);
+        }
+      }
+      return;
+    }
+    const norm = normalizeLoaderShaderHashHex(rawVal);
+    if (norm && !seen.has(norm)) {
+      seen.add(norm);
+      skipShaders.push(norm);
+    }
+  };
+
+  let rawQuerySource = searchOrHref;
+  if (rawQuerySource === null || rawQuerySource === undefined) {
+    rawQuerySource =
+      opts.locationSearch ??
+      opts.search ??
+      opts.pageUrl ??
+      opts.locationHref ??
+      opts.url ??
+      (typeof self !== 'undefined' && self && self.location
+        ? self.location.search || self.location.href
+        : '');
+  }
+
+  let params = null;
+  if (typeof URLSearchParams === 'function') {
+    if (rawQuerySource instanceof URLSearchParams) {
+      params = rawQuerySource;
+    } else {
+      const qs = extractQueryStringFromInput(rawQuerySource);
+      if (qs.length > 0) {
+        try {
+          params = new URLSearchParams(qs);
+        } catch (_) {
+          params = null;
+        }
+      }
+    }
+  }
+
+  if (params) {
+    for (const [k, v] of params.entries()) {
+      const lower = k.toLowerCase();
+      if (
+        lower === 'skipshaders' ||
+        lower === 'skip_shaders' ||
+        lower === 'skipshader' ||
+        lower === 'skip_shader'
+      ) {
+        pushHashInput(v);
+      } else if (lower === 'safeskips' || lower === 'safe_skips') {
+        const parsedBool = parseLoaderBoolQueryValue(v);
+        if (parsedBool !== null) {
+          safeSkips = parsedBool;
+        }
+      }
+    }
+  }
+
+  if (opts.skipShaders !== undefined && opts.skipShaders !== null) {
+    pushHashInput(opts.skipShaders);
+  }
+  if (opts.skipShader !== undefined && opts.skipShader !== null) {
+    pushHashInput(opts.skipShader);
+  }
+  if (typeof opts.safeSkips === 'boolean') {
+    safeSkips = opts.safeSkips;
+  } else if (opts.safeSkips !== undefined && opts.safeSkips !== null) {
+    const parsedBool = parseLoaderBoolQueryValue(opts.safeSkips);
+    if (parsedBool !== null) {
+      safeSkips = parsedBool;
+    }
+  }
+
+  return { skipShaders, safeSkips };
+}
+
+function applySkipShadersToGpuInit(gpuInit, msg = {}) {
+  if (!gpuInit || typeof gpuInit !== 'object') return gpuInit;
+  const parsed = parseSkipShadersQueryOptions(null, msg);
+  if (parsed.skipShaders.length > 0) {
+    gpuInit.skipShaders = parsed.skipShaders;
+  }
+  if (parsed.safeSkips === true) {
+    gpuInit.safeSkips = true;
+  } else if (msg && typeof msg === 'object' && msg.safeSkips === false) {
+    gpuInit.safeSkips = false;
+  }
+  return gpuInit;
+}
+
+const MAX_BCPACK_TABLES_BYTES = 4 * 1024 * 1024; // 4 MiB hard cap (real v1 files are ~78 KiB)
+const BCPACK_TABLES_CONTROL_RE = /[\x00-\x1f\x7f]/;
+const BCPACK_TABLES_SCHEME_RE = /^[a-zA-Z][a-zA-Z0-9+.-]*:/;
+
+function parseBcpackTablesConfig(rawValue) {
+  if (rawValue === undefined || rawValue === null || rawValue === true) {
+    return null;
+  }
+  if (rawValue === false || rawValue === 0) {
+    return false;
+  }
+  if (typeof rawValue !== 'string') {
+    return null;
+  }
+  const trimmed = rawValue.trim();
+  const lower = trimmed.toLowerCase();
+  if (
+    trimmed.length === 0 ||
+    lower === '0' ||
+    lower === 'false' ||
+    lower === 'off' ||
+    lower === 'no' ||
+    lower === 'none'
+  ) {
+    return false;
+  }
+  if (
+    BCPACK_TABLES_CONTROL_RE.test(trimmed) ||
+    trimmed.includes('\\') ||
+    trimmed.includes('?') ||
+    trimmed.includes('#') ||
+    trimmed.startsWith('//') ||
+    BCPACK_TABLES_SCHEME_RE.test(trimmed)
+  ) {
+    return null;
+  }
+  let s = trimmed;
+  while (s.startsWith('/') || s.startsWith('./')) {
+    s = s.startsWith('/') ? s.slice(1) : s.slice(2);
+  }
+  if (!s) {
+    return null;
+  }
+  const rawSegments = s.split('/');
+  const cleanSegments = [];
+  for (let i = 0; i < rawSegments.length; i += 1) {
+    const seg = rawSegments[i];
+    if (!seg || seg === '.' || seg === '..') {
+      return null;
+    }
+    if (seg.includes('%')) {
+      try {
+        const decoded = decodeURIComponent(seg);
+        if (
+          decoded === '..' ||
+          decoded === '.' ||
+          decoded.includes('\0') ||
+          decoded.includes('/') ||
+          decoded.includes('\\')
+        ) {
+          return null;
+        }
+      } catch {
+        return null;
+      }
+    }
+    cleanSegments.push(seg);
+  }
+  if (cleanSegments.length === 0) {
+    return null;
+  }
+  const firstLower = cleanSegments[0].toLowerCase();
+  if (firstLower === 'data' || firstLower === 'boot') {
+    if (cleanSegments.length < 2) {
+      return null;
+    }
+    return `/${firstLower}/${cleanSegments.slice(1).join('/')}`;
+  }
+  return `/data/${cleanSegments.join('/')}`;
+}
+
+function applyBcpackTablesToIoInit(ioInit, msg = {}) {
+  if (!ioInit || typeof ioInit !== 'object' || !msg || typeof msg !== 'object') {
+    return ioInit;
+  }
+  if (msg.bcpackTables !== undefined) {
+    const parsed = parseBcpackTablesConfig(msg.bcpackTables);
+    if (parsed !== null) {
+      ioInit.bcpackTables = parsed;
+    }
+  }
+  return ioInit;
+}
+
+function coerceBcpackBytes(bytesOrBuf) {
+  if (!bytesOrBuf) {
+    return null;
+  }
+  if (bytesOrBuf instanceof Uint8Array) {
+    return bytesOrBuf;
+  }
+  if (bytesOrBuf instanceof ArrayBuffer) {
+    return new Uint8Array(bytesOrBuf);
+  }
+  if (ArrayBuffer.isView(bytesOrBuf)) {
+    return new Uint8Array(bytesOrBuf.buffer, bytesOrBuf.byteOffset, bytesOrBuf.byteLength);
+  }
+  return null;
+}
+
+function resolveWasmExportFn(mod, baseName) {
+  if (!mod || typeof mod !== 'object') {
+    return null;
+  }
+  const underscored = `_${baseName}`;
+  if (typeof mod[underscored] === 'function') return mod[underscored];
+  if (typeof mod[baseName] === 'function') return mod[baseName];
+  if (mod.wasmExports && typeof mod.wasmExports[baseName] === 'function') {
+    return mod.wasmExports[baseName];
+  }
+  if (mod.wasmExports && typeof mod.wasmExports[underscored] === 'function') {
+    return mod.wasmExports[underscored];
+  }
+  if (mod.asm && typeof mod.asm[baseName] === 'function') {
+    return mod.asm[baseName];
+  }
+  if (mod.asm && typeof mod.asm[underscored] === 'function') {
+    return mod.asm[underscored];
+  }
+  return null;
+}
+
+function callWasmPtrSizeFn(fn, ptr, size) {
+  const isBigPtr = typeof ptr === 'bigint';
+  try {
+    return fn(ptr, size);
+  } catch (err) {
+    if (err instanceof TypeError) {
+      const altPtr = isBigPtr ? Number(ptr) : BigInt(ptr);
+      return fn(altPtr, size);
+    }
+    throw err;
+  }
+}
+
+function loadBcpackTablesIntoWasmModule(runtimeMod, bytesOrBuf, options = {}) {
+  const loadFn = resolveWasmExportFn(runtimeMod, 'pg6_wasm_load_bcpack_tables');
+  if (!loadFn) {
+    return { ok: false, supported: false, reason: 'no_export', byteLength: 0 };
+  }
+  if (bytesOrBuf === null) {
+    try {
+      const rc = callWasmPtrSizeFn(loadFn, 0n, 0);
+      return { ok: true, supported: true, unloaded: true, result: Number(rc), byteLength: 0 };
+    } catch (err) {
+      return { ok: false, supported: true, reason: String(err), byteLength: 0 };
+    }
+  }
+  const bytes = coerceBcpackBytes(bytesOrBuf);
+  const maxBytes =
+    options && Number.isInteger(options.maxBytes) && options.maxBytes > 0
+      ? options.maxBytes
+      : MAX_BCPACK_TABLES_BYTES;
+  if (!bytes || bytes.byteLength === 0 || bytes.byteLength > maxBytes) {
+    return {
+      ok: false,
+      supported: true,
+      reason: !bytes || bytes.byteLength === 0 ? 'empty' : 'too_large',
+      byteLength: bytes ? bytes.byteLength : 0,
+    };
+  }
+
+  const mallocFn = resolveWasmExportFn(runtimeMod, 'malloc');
+  const freeFn = resolveWasmExportFn(runtimeMod, 'free');
+  const stackSaveFn = resolveWasmExportFn(runtimeMod, 'stackSave');
+  const stackAllocFn = resolveWasmExportFn(runtimeMod, 'stackAlloc');
+  const stackRestoreFn = resolveWasmExportFn(runtimeMod, 'stackRestore');
+
+  let ptrRaw = 0;
+  let usedStack = false;
+  let savedStack = 0;
+  try {
+    if (mallocFn) {
+      try {
+        ptrRaw = mallocFn(BigInt(bytes.byteLength));
+      } catch (err) {
+        if (err instanceof TypeError) {
+          ptrRaw = mallocFn(bytes.byteLength);
+        } else {
+          throw err;
+        }
+      }
+    } else if (stackSaveFn && stackAllocFn && stackRestoreFn) {
+      usedStack = true;
+      savedStack = stackSaveFn();
+      try {
+        ptrRaw = stackAllocFn(BigInt(bytes.byteLength));
+      } catch (err) {
+        if (err instanceof TypeError) {
+          ptrRaw = stackAllocFn(bytes.byteLength);
+        } else {
+          throw err;
+        }
+      }
+    } else {
+      return { ok: false, supported: true, reason: 'no_allocator', byteLength: bytes.byteLength };
+    }
+
+    const offset = ptrToNumber(ptrRaw, 'bcpackPtr');
+    if (offset <= 0) {
+      return { ok: false, supported: true, reason: 'alloc_failed', byteLength: bytes.byteLength };
+    }
+
+    const memBuf = resolveBuffer(
+      (runtimeMod && runtimeMod.HEAPU8 && runtimeMod.HEAPU8.buffer) ||
+        (runtimeMod && runtimeMod.wasmMemory) ||
+        (runtimeMod && runtimeMod.memory) ||
+        (runtimeMod && runtimeMod.wasmExports && runtimeMod.wasmExports.memory) ||
+        (runtimeMod && runtimeMod.asm && runtimeMod.asm.memory),
+    );
+    if (!memBuf || offset + bytes.byteLength > memBuf.byteLength) {
+      return { ok: false, supported: true, reason: 'no_memory', byteLength: bytes.byteLength };
+    }
+
+    new Uint8Array(memBuf, offset, bytes.byteLength).set(bytes);
+    const rc = callWasmPtrSizeFn(loadFn, ptrRaw, bytes.byteLength);
+    return {
+      ok: Number(rc) === 1,
+      supported: true,
+      result: Number(rc),
+      byteLength: bytes.byteLength,
+    };
+  } catch (err) {
+    return { ok: false, supported: true, reason: String(err), byteLength: bytes.byteLength };
+  } finally {
+    try {
+      if (usedStack && stackRestoreFn) {
+        stackRestoreFn(savedStack);
+      } else if (!usedStack && freeFn && ptrRaw) {
+        freeFn(ptrRaw);
+      }
+    } catch {
+      // Ignore allocator cleanup errors.
+    }
+  }
+}
+
+async function fetchBcpackTablesBuffer(url, options = {}) {
+  const fetchFn =
+    options && typeof options.fetchFn === 'function'
+      ? options.fetchFn
+      : typeof fetch === 'function'
+        ? fetch
+        : null;
+  const maxBytes =
+    options && Number.isInteger(options.maxBytes) && options.maxBytes > 0
+      ? options.maxBytes
+      : MAX_BCPACK_TABLES_BYTES;
+  if (!fetchFn || typeof url !== 'string' || url.length === 0) {
+    return { ok: false, status: 0, reason: 'unavailable', bytes: null };
+  }
+  try {
+    const res = await fetchFn(url);
+    const status = res && typeof res.status === 'number' ? res.status : 0;
+    if (!res || !res.ok) {
+      return {
+        ok: false,
+        status,
+        reason: status === 404 ? 'not_found' : `http_${status || 'error'}`,
+        bytes: null,
+      };
+    }
+    const clRaw =
+      res.headers && typeof res.headers.get === 'function'
+        ? res.headers.get('content-length')
+        : null;
+    if (clRaw !== null && clRaw !== undefined) {
+      const cl = Number(clRaw);
+      if (Number.isFinite(cl) && cl > maxBytes) {
+        return { ok: false, status, reason: 'too_large', bytes: null };
+      }
+    }
+    const buf = await res.arrayBuffer();
+    if (!buf || buf.byteLength === 0 || buf.byteLength > maxBytes) {
+      return {
+        ok: false,
+        status,
+        reason: !buf || buf.byteLength === 0 ? 'empty' : 'too_large',
+        bytes: null,
+      };
+    }
+    return { ok: true, status, reason: 'ok', bytes: new Uint8Array(buf) };
+  } catch (err) {
+    return { ok: false, status: 0, reason: String(err), bytes: null };
+  }
+}
 
 function createWorkerBootInitPayloads(msg = {}) {
   if (loaderAssetManifestApi) {
@@ -4002,6 +4477,8 @@ let configuredDumpDir = undefined;
 let configuredDumpEndpoint = undefined;
 let configuredDumpIntervalMs = undefined;
 let configuredDumpMaxConcurrentUploads = undefined;
+let configuredBcpackTables = null;
+let pendingBcpackTablesBytes = null;
 let activeCoordinatorPipelineDumpSyncer = null;
 let activeCoordinatorSaveSyncController = null;
 
@@ -5051,11 +5528,29 @@ async function tryBootWasmRuntime() {
         },
       });
 
+      let preloadedBcpackBytes = pendingBcpackTablesBytes;
+      pendingBcpackTablesBytes = null;
+      if (
+        !preloadedBcpackBytes &&
+        typeof configuredBcpackTables === 'string' &&
+        configuredBcpackTables.length > 0 &&
+        typeof fetch === 'function'
+      ) {
+        const fetchedBcpack = await fetchBcpackTablesBuffer(configuredBcpackTables, {
+          fetchFn: fetch,
+        });
+        if (fetchedBcpack.ok && fetchedBcpack.bytes) {
+          preloadedBcpackBytes = fetchedBcpack.bytes;
+        }
+      }
+
       const runtimeOptions = {
         onFirstPresent: () => {
           coordinatorFirstPresentEmitted = true;
         },
         onExit: (status) => {
+          preloadedBcpackBytes = null;
+          pendingBcpackTablesBytes = null;
           const relaunch = guestRelaunchPayload(status);
           if (relaunch) {
             postProgress(relaunch);
@@ -5072,6 +5567,8 @@ async function tryBootWasmRuntime() {
           activeCoordinatorModuleConfig = null;
         },
         onAbort: (what) => {
+          preloadedBcpackBytes = null;
+          pendingBcpackTablesBytes = null;
           if (
             activeCoordinatorPipelineDumpSyncer &&
             typeof activeCoordinatorPipelineDumpSyncer.stop === 'function'
@@ -5164,6 +5661,14 @@ async function tryBootWasmRuntime() {
         activeCoordinatorModuleConfig = null;
       }
       const moduleConfig = createRuntimeModuleOptions(runtimeOptions);
+      if (preloadedBcpackBytes && Array.isArray(moduleConfig.preRun)) {
+        moduleConfig.preRun.push((mod) => {
+          if (!preloadedBcpackBytes) return;
+          const bytes = preloadedBcpackBytes;
+          preloadedBcpackBytes = null;
+          loadBcpackTablesIntoWasmModule(mod, bytes);
+        });
+      }
       // Drop wire-byte references from the temporary runtimeOptions object immediately so this
       // async frame retains zero raw ArrayBuffers while Emscripten initializes.
       runtimeOptions.wasmBinary = null;
@@ -5188,6 +5693,11 @@ async function tryBootWasmRuntime() {
       }
       const runtimeMod = await self.createRuntimeModule(moduleConfig);
       activeCoordinatorRuntimeModule = runtimeMod;
+      if (preloadedBcpackBytes) {
+        const bytes = preloadedBcpackBytes;
+        preloadedBcpackBytes = null;
+        loadBcpackTablesIntoWasmModule(runtimeMod, bytes);
+      }
       // Scrub any Emscripten Module wire-byte caches (wasmBinary, preloadedImages, sharedModulesByName)
       // and any leftover staging buffers immediately after runtime boot completes (#2391).
       releasePreloadedWireBytes();
@@ -5476,6 +5986,26 @@ if (typeof self !== 'undefined') {
         });
       return;
     }
+    if (msg.type === 'load-bcpack-tables') {
+      const res = loadBcpackTablesIntoWasmModule(
+        activeCoordinatorRuntimeModule,
+        msg.buffer !== undefined ? msg.buffer : msg.bytes !== undefined ? msg.bytes : null,
+      );
+      if (postToMain) {
+        const payload = Object.assign({ type: 'bcpack-tables-loaded' }, res, {
+          timestamp: Date.now(),
+        });
+        if (msg.id !== undefined) {
+          payload.id = msg.id;
+        }
+        try {
+          postToMain(payload);
+        } catch {
+          // Non-fatal reply failure.
+        }
+      }
+      return;
+    }
     if (msg.type === 'request-last-fault-record') {
       if (postToMain) {
         const payload = {
@@ -5595,6 +6125,8 @@ if (typeof self !== 'undefined') {
         }
         activeCoordinatorRuntimeModule = null;
         activeCoordinatorModuleConfig = null;
+        configuredBcpackTables = null;
+        pendingBcpackTablesBytes = null;
         ioWorkerMailboxAttached = false;
         ioWorkerMailboxLanes = 0;
         lastIoWorkerStats = null;
@@ -5678,6 +6210,11 @@ if (typeof self !== 'undefined') {
       typeof msg.dumpIntervalMs === 'number' ? msg.dumpIntervalMs : undefined;
     configuredDumpMaxConcurrentUploads =
       typeof msg.dumpMaxConcurrentUploads === 'number' ? msg.dumpMaxConcurrentUploads : undefined;
+    configuredBcpackTables = parseBcpackTablesConfig(msg.bcpackTables);
+    pendingBcpackTablesBytes = coerceBcpackBytes(msg.bcpackTablesBuffer);
+    if (msg.bcpackTablesBuffer !== undefined && isWritableOwnProp(msg, 'bcpackTablesBuffer')) {
+      msg.bcpackTablesBuffer = null;
+    }
     configuredSideModuleUrls = Array.isArray(msg.sideModuleUrls) ? msg.sideModuleUrls : null;
     configuredDynamicLibraries = Array.isArray(msg.dynamicLibraries)
       ? msg.dynamicLibraries
@@ -5874,6 +6411,12 @@ if (typeof self !== 'undefined') {
     };
 
     const workerInits = createWorkerBootInitPayloadsWithTransfers(msg);
+    if (workerInits && workerInits.ioInit) {
+      applyBcpackTablesToIoInit(workerInits.ioInit, msg);
+    }
+    if (workerInits && workerInits.gpuInit) {
+      applySkipShadersToGpuInit(workerInits.gpuInit, msg);
+    }
     if (workerInits.transferredArrayBufferCount > 0) {
       recordTransferredArrayBuffers(workerInits.transferredArrayBufferCount);
     }
@@ -6174,6 +6717,13 @@ const exportedApi = {
   collectBootBridgeInitFields: loaderEnvHelpersApi
     ? loaderEnvHelpersApi.collectBootBridgeInitFields
     : collectBootBridgeInitFields,
+  parseSkipShadersQueryOptions,
+  applySkipShadersToGpuInit,
+  MAX_BCPACK_TABLES_BYTES,
+  parseBcpackTablesConfig,
+  applyBcpackTablesToIoInit,
+  loadBcpackTablesIntoWasmModule,
+  fetchBcpackTablesBuffer,
   createWorkerBootInitPayloads: loaderAssetManifestApi
     ? loaderAssetManifestApi.createWorkerBootInitPayloads
     : createWorkerBootInitPayloads,

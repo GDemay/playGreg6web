@@ -48,6 +48,8 @@ import {
   isPositiveFinite,
   isStreamShadersExplicitlyDisabledInSearch,
   normalizeIndirectDispatch,
+  parseBcpackTablesOption,
+  parseBcpackTablesQuery,
   parseBooleanQueryFlag,
   parseBootUrlOptions,
   parseSplashHoldQuery,
@@ -121,6 +123,8 @@ export {
   detectWasm64,
   extractBootAssetUrls,
   extractGpuAdapterFromLogLine,
+  parseBcpackTablesOption,
+  parseBcpackTablesQuery,
   parseBootUrlOptions,
   parseSplashHoldQuery,
   parseWebGpuFramePresentedLabel,
@@ -325,6 +329,11 @@ export function bootstrapPlayGta6App(options = {}) {
       return false;
     }
   })();
+  const parsedBcpackTables = parseBcpackTablesQuery(rawUrlSearch);
+  const resolvedBcpackTables =
+    options.bcpackTables !== undefined
+      ? parseBcpackTablesOption(options.bcpackTables)
+      : parsedBcpackTables;
   const splashOverlayOptions =
     options.splashOverlayOptions && typeof options.splashOverlayOptions === 'object'
       ? options.splashOverlayOptions
@@ -373,6 +382,7 @@ export function bootstrapPlayGta6App(options = {}) {
     dumpEndpoint: baseDumpConfig.dumpEndpoint,
     splashHold: parsedSplashHold,
     holdUntilVisible: resolvedHoldUntilVisible,
+    bcpackTables: resolvedBcpackTables,
   });
   const urlStreamExplicitDisabled = isStreamShadersExplicitlyDisabledInSearch(rawUrlSearch);
   const baseStreamExplicitDisabled =
@@ -819,6 +829,9 @@ export function bootstrapPlayGta6App(options = {}) {
     }
     if (opfsL2Disabled) {
       fields.opfsL2Enabled = false;
+    }
+    if (resolvedBcpackTables !== null) {
+      fields.bcpackTables = resolvedBcpackTables;
     }
     if (typeof options.requireNonBlackFrame === 'boolean') {
       fields.requireNonBlackFrame = options.requireNonBlackFrame;

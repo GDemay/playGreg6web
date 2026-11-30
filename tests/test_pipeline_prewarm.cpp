@@ -3,9 +3,11 @@
 #include <condition_variable>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -912,6 +914,69 @@ void test_v2_save_load_stress_256() {
     CHECK(dst.diagnostics().builds_completed == 256);
 }
 
+void test_shader_pack_v3_inspection() {
+    auto put32 = [](std::vector<uint8_t>& b, size_t at, uint32_t v) {
+        for (unsigned i = 0; i != 4; ++i) b[at+i] = static_cast<uint8_t>(v >> (8*i));
+    };
+    auto put64 = [](std::vector<uint8_t>& b, size_t at, uint64_t v) {
+        for (unsigned i = 0; i != 8; ++i) b[at+i] = static_cast<uint8_t>(v >> (8*i));
+    };
+    std::vector<uint8_t> b(16 + 2*24 + 4);
+    std::memcpy(b.data(), "WGPK", 4); put32(b, 4, 3); put32(b, 8, 2);
+    put64(b, 16, 1); b[24] = 1; put32(b, 28, 1); put64(b, 32, 64); b[64] = 'x';
+    put64(b, 40, 2); b[48] = 2; b[49] = 1; b[50] = 1; put32(b, 52, 3); put64(b, 56, 65);
+    std::memcpy(b.data()+65, "bad", 3);
+    std::vector<V3InspectionEntry> out; std::string err;
+    CHECK(inspect_shader_pack_v3(b.data(), b.size(), &out, &err));
+    CHECK(out.size() == 2 && out[0].text == "x" && out[1].text == "bad");
+    CHECK(out[1].status == V3RecordStatus::Rejected && out[1].reason == 1);
+    // Optional cross-language fixture emitted by the Rust v3 inspection writer.
+    if (const char* path = std::getenv("WGPK_V3_FIXTURE")) {
+        std::ifstream file(path, std::ios::binary);
+        std::vector<uint8_t> artifact((std::istreambuf_iterator<char>(file)), {});
+        CHECK(file.is_open());
+        CHECK(inspect_shader_pack_v3(artifact.data(), artifact.size(), &out, &err));
+        CHECK(out.size() == 2 && out[0].hash == 1 && out[0].text == "x" &&
+              out[1].hash == 2 && out[1].text == "bad" && out[1].status == V3RecordStatus::Rejected);
+    }
+    ShaderPackIndex idx;
+    CHECK(!parse_shader_pack_index(b.data(), b.size(), &idx, &err));
+    auto bad = [&](size_t offset, uint8_t value) {
+        auto changed = b; changed[offset] = value;
+        CHECK(!inspect_shader_pack_v3(changed.data(), changed.size(), &out, &err));
+        CHECK(out.empty());
+    };
+    bad(12, 1); bad(24, 0); bad(25, 2); bad(26, 1); bad(50, 2);
+    bad(40, 1); // duplicate hash
+    bad(56, 64); // overlap
+    bad(64, 0xff); // malformed UTF-8
+    bad(52, 0); // empty diagnostic
+    { auto invalid = b; put64(invalid, 56, UINT64_MAX);
+      CHECK(!inspect_shader_pack_v3(invalid.data(), invalid.size(), &out, &err)); }
+    { auto invalid = b; put32(invalid, 52, 4097);
+      CHECK(!inspect_shader_pack_v3(invalid.data(), invalid.size(), &out, &err)); }
+    { auto invalid = b; put32(invalid, 28, 0); put64(invalid, 32, 66);
+      CHECK(!inspect_shader_pack_v3(invalid.data(), invalid.size(), &out, &err)); }
+    { auto boundary = b; put32(boundary, 28, 0); put64(boundary, 32, 65);
+      CHECK(inspect_shader_pack_v3(boundary.data(), boundary.size(), &out, &err)); }
+    CHECK(!inspect_shader_pack_v3(b.data(), 63, &out, &err));
+    for (uint32_t version : {1u, 2u}) {
+        const size_t eb = version == 1 ? 20 : 24;
+        std::vector<uint8_t> legacy(16+eb+1);
+        std::memcpy(legacy.data(), "WGPK", 4); put32(legacy, 4, version); put32(legacy, 8, 1);
+        put64(legacy, 16, 1); legacy[24] = 1;
+        if (version == 1) { put32(legacy, 28, 16+eb); put32(legacy, 32, 1); }
+        else { put32(legacy, 28, 1); put64(legacy, 32, 16+eb); }
+        CHECK(parse_shader_pack_index(legacy.data(), legacy.size(), &idx, &err));
+        for (size_t off = 25; off <= 27; ++off) {
+            legacy[off] = 1;
+            CHECK(!parse_shader_pack_index(legacy.data(), legacy.size(), &idx, &err));
+            CHECK(idx.empty());
+            legacy[off] = 0;
+        }
+    }
+}
+
 void test_shader_pack_index_v1_v2_and_pack_module_table_stress() {
     // 1. Direct hex & shift formatting parity.
     CHECK(pack_key_code(0ull) == "0x0000000000000000");
@@ -1183,6 +1248,7 @@ int main() {
     test_desc_codec_runtime_groups();
     test_host_busy_build_rate_limit();
     test_v2_save_load_stress_256();
+    test_shader_pack_v3_inspection();
     test_shader_pack_index_v1_v2_and_pack_module_table_stress();
     test_save_keeps_unreached_entries();
     test_provenance_of();

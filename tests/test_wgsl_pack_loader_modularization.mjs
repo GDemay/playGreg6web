@@ -72,7 +72,7 @@ function createWorkerVm({ withImportScripts = true, extraGlobals = {} } = {}) {
 // 1. Export Identity (===), UMD Surface & Monolith Size Reduction
 // =============================================================================
 
-test('#2356 wgsl_pack_loader.js preserves all 42 public exports with exact === identity to extracted modules', () => {
+test('#2356 wgsl_pack_loader.js preserves all 43 public exports with exact === identity to extracted modules', () => {
   const expectedExports = [
     'DEFAULT_INITIAL_RANGE_BYTES',
     'DEFAULT_MAX_CACHED_WGSL_BYTES',
@@ -107,6 +107,7 @@ test('#2356 wgsl_pack_loader.js preserves all 42 public exports with exact === i
     'coalesceEntryRanges',
     'fnv1a64',
     'formatHashHex',
+    'inspectWgpkV3',
     'loadFromBuffer',
     'loadFromUrl',
     'loadIndexFromUrl',
@@ -133,6 +134,7 @@ test('#2356 wgsl_pack_loader.js preserves all 42 public exports with exact === i
     'WGPK_ENTRY_BYTES_V1',
     'WGPK_ENTRY_BYTES_V2',
     'wgpkEntryBytes',
+    'inspectWgpkV3',
     'SHADER_INDEX_ABI_VERSION',
     'WGSL_PACK_VARIANT',
     'resolveWgslPackSelection',

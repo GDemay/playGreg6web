@@ -6,6 +6,7 @@ pub mod dxil_reflect;
 pub mod ir_opt;
 pub mod lower;
 pub mod pack;
+pub mod pack_v3_inspect;
 pub mod rdna2;
 pub mod rdna2_cfg;
 pub mod rdna2_pack;

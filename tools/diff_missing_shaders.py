@@ -385,6 +385,10 @@ def read_wgpk_toc(path: str | Path, *, source_label: str | None = None) -> WgpkT
                             length=length,
                         )
                     )
+            except _wgpk_io.ReservedBytesError as exc:
+                raise DiffMissingShadersError(
+                    f"{label}: {exc}", code="invalid_reserved", source=label,
+                ) from exc
             except EOFError as exc:
                 raise DiffMissingShadersError(
                     f"{label}: short read on entry table",

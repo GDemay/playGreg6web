@@ -35,6 +35,18 @@ size_t shader_pack_entry_bytes(uint32_t version);
 
 enum class PackStage : uint8_t { Vertex = 1, Fragment = 2, Compute = 3 };
 
+// Inspection only: these records are not accepted by the runtime pack index.
+enum class V3RecordStatus : uint8_t { Wgsl = 0, Rejected = 1 };
+struct V3InspectionEntry {
+    uint64_t hash;
+    PackStage stage;
+    V3RecordStatus status;
+    uint16_t reason;
+    std::string text;
+};
+bool inspect_shader_pack_v3(const uint8_t* data, size_t size,
+                            std::vector<V3InspectionEntry>* out, std::string* error);
+
 // Pack key -> stage. A key present for several stages keeps the first.
 using ShaderPackIndex = std::unordered_map<uint64_t, PackStage>;
 
@@ -48,7 +60,7 @@ bool parse_shader_pack_header(const uint8_t* data,
                               uint32_t* out_version = nullptr);
 
 // Parses the header and entry table from a TOC-only (or full-file) buffer without reading WGSL
-// payloads. Validates magic, version 1/2, `toc_size >= 16 + count * entry_bytes(version)`, entry stages in 1..3,
+// payloads. Validates magic, version 1/2, `toc_size >= 16 + count * entry_bytes(version)`, entry stages in 1..3, zero reserved bytes,
 // non-overflowing `offset + length` (32-bit for v1, 64-bit for v2), and `offset >= toc bytes` (unless `length == 0`).
 // When `total_file_size > 0`, also validates `uint64_t{offset} + length <= total_file_size`.
 bool parse_shader_pack_index_toc(const uint8_t* toc_data,

@@ -96,6 +96,14 @@ def read_into_exact(fh: BinaryIO, mv: memoryview) -> int:
     return total
 
 
+class ReservedBytesError(ValueError):
+    """A legacy TOC entry used a reserved status byte."""
+
+    def __init__(self, index: int):
+        self.index = index
+        super().__init__(f"non-zero reserved bytes at WGPK entry {index}")
+
+
 def iter_toc_chunks(
     fh: BinaryIO,
     version: int,
@@ -108,6 +116,8 @@ def iter_toc_chunks(
     Assumes `fh` is already positioned at byte 16 (immediately after the WGPK header).
     Raises `EOFError` if the entry table is truncated before `entry_count` entries are read.
     """
+    if version not in (1, 2):
+        raise ValueError(f"unsupported WGPK version {version}")
     if entry_count <= 0:
         return
     is_v2 = version == 2
@@ -129,10 +139,14 @@ def iter_toc_chunks(
             raise EOFError(f"truncated WGPK entry table: read {got} of {want} bytes")
         if is_v2:
             for shader_hash, stage_raw, _reserved, length, offset in iter_unpack(view):
+                if _reserved != b"\0\0\0":
+                    raise ReservedBytesError(idx)
                 yield idx, shader_hash, stage_raw, offset, length
                 idx += 1
         else:
             for shader_hash, stage_raw, _reserved, offset, length in iter_unpack(view):
+                if _reserved != b"\0\0\0":
+                    raise ReservedBytesError(idx)
                 yield idx, shader_hash, stage_raw, offset, length
                 idx += 1
         remaining -= batch

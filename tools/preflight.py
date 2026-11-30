@@ -1089,6 +1089,7 @@ def inspect_wgpk_header(path: Path) -> dict[str, Any]:
                 return result
 
             if entry_count > 0:
+                has_invalid_reserved = False
                 has_invalid_stage = False
                 has_oob_payload = False
                 stage_get = WGPK_STAGE_MAP.get
@@ -1111,6 +1112,8 @@ def inspect_wgpk_header(path: Path) -> dict[str, Any]:
                         result["errors"] = ["pack truncated (entry table exceeds file size)"]
                         return result
                     for _hash_u64, stage_u8, _reserved, offset_u32, length_u32 in iter_unpack(target):
+                        if _reserved != b"\0\0\0":
+                            has_invalid_reserved = True
                         stage_name = stage_get(stage_u8)
                         if stage_name is None:
                             has_invalid_stage = True
@@ -1120,6 +1123,8 @@ def inspect_wgpk_header(path: Path) -> dict[str, Any]:
                         if end_offset > size_bytes or (length_u32 > 0 and offset_u32 < min_required):
                             has_oob_payload = True
                     remaining -= batch
+                if has_invalid_reserved:
+                    _add_error("non-zero WGPK reserved bytes")
                 if has_invalid_stage:
                     _add_error("invalid WGPK entry stage")
                 if has_oob_payload:

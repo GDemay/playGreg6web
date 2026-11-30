@@ -1708,6 +1708,12 @@ def validate_wgpk_pack(
                                     idx = processed
                                     if is_v2:
                                         for shader_hash, stage_raw, _res, length, offset in entry_struct.iter_unpack(chunk):
+                                            if _res != b"\0\0\0":
+                                                if entry_errors_reported < WGPK_MAX_ENTRY_ERRORS:
+                                                    errors.append(f"WGPK pack {safe_label} entry {idx} has non-zero reserved bytes")
+                                                    entry_errors_reported += 1
+                                                else:
+                                                    suppressed_entry_errors += 1
                                             stage_name = stage_names.get(stage_raw)
                                             if stage_name is None:
                                                 invalid_stage_entries += 1
@@ -1765,6 +1771,12 @@ def validate_wgpk_pack(
                                             idx += 1
                                     else:
                                         for shader_hash, stage_raw, _res, offset, length in entry_struct.iter_unpack(chunk):
+                                            if _res != b"\0\0\0":
+                                                if entry_errors_reported < WGPK_MAX_ENTRY_ERRORS:
+                                                    errors.append(f"WGPK pack {safe_label} entry {idx} has non-zero reserved bytes")
+                                                    entry_errors_reported += 1
+                                                else:
+                                                    suppressed_entry_errors += 1
                                             stage_name = stage_names.get(stage_raw)
                                             if stage_name is None:
                                                 invalid_stage_entries += 1

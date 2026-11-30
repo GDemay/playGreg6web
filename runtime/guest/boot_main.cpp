@@ -24,6 +24,7 @@
 //   --present-interval honor|min1  title-driven present gap: honor = the title's sync interval (30 fps menus like the console), min1 = 1 vblank (default)
 //   --timer-resolution 1ms|default  host timer: 1ms (default) raises the OS tick + high-resolution sleeps; default = OS tick (A/B baseline)
 //   --skip-shader <hash>[,<hash>]  native executor: skip every draw / dispatch of these shaders (diagnostic; counted as `quarantined` in the drop table)
+//   --watch-pipeline <hash>[,<hash>]  repeatable: always track these shaders (VS / FS / CS; each value is the pack / native hash or the DXIL id) in the boot report's `pipeline_draws` table, even outside its top-K, and log each one's first executed draw / dispatch; the table lists per hash the draws / dispatches executed, skipped by reason (pipeline_failed / pipeline_pending / quarantined / invalid_bind_group) and the first / last present index; every row lists its `dxil_ids`
 //   --auto-quarantine <path>  native executor: load <path> as a skip list and append every shader whose pipeline creation failed (pipeline_failed) to it, so later runs of the title skip it; delete the file to reset
 //   --skip-shader-file <path>  same, one `<hash> [reason] [issue]` per line; the repo list runtime/gpu/native_exec/shader_quarantine.txt is loaded too when present (--no-quarantine-list skips it)
 //   --profile-guest[=hz] opt-in sampling profiler (Windows, default 1000 Hz): suspends each guest thread, maps the host RIP and stack to
@@ -93,6 +94,7 @@
 //   --live-executor [--window-size WxH]  the same live path as --window (LivePump + native executor, the guest's GPU stream,
 //                        --live-digest / --screenshot-at / --gpu-validation / gpu_time / --gpu-capture / --host-input), but
 //                        presenting into the executor's offscreen swapchain texture (same format, size and blit): no window.
+//   --gpu-time-per-dispatch  (with --window) SLOW, diagnosis only: end and begin the compute pass around every dispatch (and the render pass at every draw batch of another pipeline) so each shader's GPU time is measured alone; the boot report's gpu_time.top / top_by_max name the heaviest shaders (the TDR suspects). Output unchanged; up to 2048 passes per submit are timed
 //   --gpu-time-split / --gpu-time-log <file>  (with --window) time each pipeline inside a pass (timestamps at every pipeline change); one cumulative gpu_time line per second (tools/gpu_time_top.py --log ... --phase NAME=A-B)
 //   --window [--window-size WxH]  live play: hand the GPU packet stream to the native Dawn executor
 //                        (docs/NATIVE_EXECUTOR_DESIGN.md) on its own thread and present to a window.
@@ -146,6 +148,7 @@
 #include "gpu/rt_arena.h"
 #include "gpu/binding_fallbacks.h"
 #include "gpu/drop_table.h"
+#include "gpu/pipeline_draw_table.h"
 #include "gpu/pipeline_prewarm_host.h"
 #include "gpu/gpu_time.h"
 #include "gpu/present_pacing.h"
@@ -305,6 +308,7 @@ struct Options {
     std::string dump_pipelines;     // --dump-pipelines: d3d12 DeviceOptions::dump_dir (any dir outside a repo checkout)
     std::string pipeline_warm_list; // --pipeline-warm-list: warm list file ("off" disables; default per title under the cache dir)
     std::string window_script;      // --window-script <script>
+    bool gpu_time_per_dispatch = false;  // --gpu-time-per-dispatch: a pass per dispatch / draw batch, per-shader GPU time (slow, diagnosis only)
     bool gpu_time_split = false;    // --gpu-time-split: per-pipeline GPU timing inside a pass (native executor)
     std::string gpu_time_log;       // --gpu-time-log <file>: with --window, a gpu_time snapshot line per second
     std::string live_digest;        // --live-digest <file>: per-frame replay digests from the live executor
@@ -344,6 +348,7 @@ struct Options {
     std::string record_input;       // --record-input: write the real --host-input readings (guest/input_record.h)
     std::string input_script;      // --input-script: timed controller buttons (guest/input_script.h)
     std::string watch_gpu_va;       // --watch-gpu-va: GPU address ranges to report references to (gpu/gpu_va_watch.h)
+    std::vector<uint64_t> watch_pipeline;  // --watch-pipeline <hash|dxil id>[,...] (repeatable): always tracked in `pipeline_draws`
     std::vector<uint64_t> watch_dispatch;  // its cs:0x<hash> entries: dispatches to log (native_exec/dispatch_watch_model.h)
     // --wgpu-features: pso::WgpuFeature bits of the WebGPU device that replays the run. The bridge
     // picks texture formats (and whether guest texels can be uploaded as they are) by them; the
@@ -394,7 +399,7 @@ void usage() {
                  "                      [--gpu-capture-start-ms N | --gpu-capture-start-at-script]]\n"
                  "                     [--native-pipelines] [--fence-lag] [--eager-gpu-objects]\n"
                  "                     [--dump-pipelines <dir outside the repo, or under work/>]\n"
-                 "                     [--pipeline-warm-list <file|off>]\n"
+                 "                     [--pipeline-warm-list <file|off>] [--watch-pipeline <hash|dxil-id>[,...]]...\n"
                  "                     [--dawn-cache <dir|off>] [--dawn-cache-max-mb N] [--no-async-pipelines]\n"
                  "                     [--pipeline-wait-ms N|inf] [--pipeline-wait-fullscreen-ms N|inf] [--submit-budget-ms N]\n"
                  "                     [--shader-pack <file.wgsl.pack>] [--input-script <file>] [--host-input]\n"
@@ -703,6 +708,12 @@ bool parse(int argc, char** argv, Options& o) {
                 std::fprintf(stderr, "--skip-shader: %s\n", err.c_str());
                 return false;
             }
+        } else if (a == "--watch-pipeline" && i + 1 < argc) {
+            std::string err;
+            if (!playgta6::gpu::PipelineDrawTable::parse_hashes(argv[++i], &o.watch_pipeline, &err)) {
+                std::fprintf(stderr, "%s\n", err.c_str());
+                return false;
+            }
         } else if (a == "--skip-shader-file" && i + 1 < argc) {
             const std::string path = argv[++i];
             std::string text;
@@ -742,6 +753,8 @@ bool parse(int argc, char** argv, Options& o) {
             if (std::sscanf(argv[++i], "%ux%u", &w, &h) != 2 || w == 0 || h == 0) return false;
             o.window_width = w;
             o.window_height = h;
+        } else if (a == "--gpu-time-per-dispatch") {
+            o.gpu_time_per_dispatch = true;
         } else if (a == "--gpu-time-split") {
             o.gpu_time_split = true;
         } else if (a == "--host-input") {
@@ -1747,6 +1760,7 @@ bool start_live_window() {
     options.usage_snapshots = g_options.usage_snapshots;
     options.frame_digest_path = g_options.live_digest;
     options.gpu_time_split = g_options.gpu_time_split;
+    options.gpu_time_per_dispatch = g_options.gpu_time_per_dispatch;
     options.window_script = g_options.window_script;
     // The guest renders at a fixed resolution: a window resize letterboxes the stream instead of stretching it.
     options.fixed_stream_size = true;
@@ -2467,6 +2481,7 @@ int main(int argc, char** argv) {
         usage();
         return kExitUsage;
     }
+    for (uint64_t h : g_options.watch_pipeline) gpu::pipeline_draw_table().watch(h);
     guest::set_build_info_json(PG6_BUILD_INFO_JSON);
     os::host_sleep::raise_timer_resolution();  // guest timed waits otherwise wake on the 15.6 ms tick
     os::scarlett::guest_api::set_dstorage_worker_threads(static_cast<uint32_t>(g_options.dstorage_workers));
@@ -2710,6 +2725,8 @@ int main(int argc, char** argv) {
             o.append(gpu::prewarm_host_report_json());
             o.append(",\n  \"pipeline_pending\": ");
             o.append(gpu::pipeline_pending_report_json());
+            o.append(",\n  \"pipeline_draws\": ");
+            o.append(gpu::pipeline_draw_table().json());
 #ifdef PLAYGTA6_NATIVE_EXECUTOR
             {
                 // stop_live_window() ran before the report: use the stats it captured on the executor thread.

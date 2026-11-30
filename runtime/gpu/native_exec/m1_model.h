@@ -67,6 +67,11 @@ public:
         std::vector<uint8_t> table(size_t{count} * entry_bytes);
         if (!table.empty() && std::fread(table.data(), 1, table.size(), f) != table.size())
             return fail("WGPK pack truncated (entry table)");
+        // Reject malformed legacy records before altering the existing index.
+        for (uint32_t i = 0; i < count; ++i) {
+            const uint8_t* e = table.data() + size_t{i} * entry_bytes;
+            if (e[9] || e[10] || e[11]) return fail("nonzero WGPK reserved bytes");
+        }
         entries_.clear();
         entries_.reserve(count);
         for (uint32_t i = 0; i < count; ++i) {
