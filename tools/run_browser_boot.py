@@ -56,7 +56,8 @@ What it does, in order:
    - optional `frames/frame_0001.jpg`... and `capture.mp4`
 4. Optional `--baseline NAME|DIR` invokes `tools/compare_boot_reports.py`.
 
-Exit code: 0 ok (and matches baseline if given), 1 baseline differences, 2 usage or build error,
+Exit code: 0 ok (and matches baseline if given), 1 fault, smoke failure or baseline differences,
+2 usage or build error,
 3 the browser session produced no report.
 """
 
@@ -2916,6 +2917,39 @@ def _extract_present_count(probe: Mapping[str, Any]) -> int:
     if isinstance(hud, Mapping) and isinstance(hud.get("frames"), str) and hud["frames"].isdigit():
         candidates.append(int(hud["frames"]))
     return max(candidates) if candidates else 0
+
+
+def _classify_session_fault(session: BrowserSessionResult) -> None:
+    """Mark fatal traps seen in the final probe as failed sessions."""
+    probe = session.final_probe or {}
+    tracer = probe.get("tracerSummary")
+    trap = tracer.get("lastTrap") if isinstance(tracer, Mapping) else None
+    if isinstance(trap, Mapping) and trap.get("fatal") is True:
+        session.status = "fault"
+        session.ok = False
+        session.exit_code = 1
+        session.message = sanitize_text(str(trap.get("message") or trap.get("kind") or "fatal trap"))
+        return
+    if session.status == "fault":
+        session.ok = False
+        session.exit_code = 1
+        return
+
+
+def _classify_smoke_session(session: BrowserSessionResult) -> None:
+    """Fail an otherwise successful synthetic smoke run that never started cleanly."""
+    _classify_session_fault(session)
+    if not session.ok or session.status != "ok":
+        return
+    if session.page_errors:
+        session.message = f"Synthetic smoke encountered {len(session.page_errors)} page error(s)"
+    elif not session.presents and _extract_present_count(session.final_probe or {}) == 0:
+        session.message = "Synthetic smoke produced no presents"
+    else:
+        return
+    session.ok = False
+    session.status = "error"
+    session.exit_code = 1
 
 
 def _extract_non_negative_int(*candidates: Any) -> int:
@@ -7063,7 +7097,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
             "Rebuild stale browser Wasm64 artifacts, start local COOP/COEP server + Chrome CDP, "
             "collect logs/telemetry/boot-report.json, and optionally compare against a baseline."
         ),
-        epilog="Exit code: 0 ok, 1 baseline differences, 2 usage or build error, 3 no report.",
+        epilog="Exit code: 0 ok, 1 fault, smoke failure or baseline differences, 2 usage or build error, 3 no report.",
         formatter_class=_NoHyphenBreakHelpFormatter,
     )
     p.add_argument("--preset", choices=sorted(PRESETS), default="smoke")
@@ -7733,6 +7767,10 @@ def _run(
         if args.web_dir:
             cold_kwargs["web_dir"] = web_dir
         session = session_runner(**cold_kwargs)
+        if args.smoke:
+            _classify_smoke_session(session)
+        else:
+            _classify_session_fault(session)
         if stale_dump_warning is not None and stale_dump_warning not in session.warnings:
             session.warnings.append(stale_dump_warning)
 
@@ -7795,6 +7833,10 @@ def _run(
             if args.web_dir:
                 warm_kwargs["web_dir"] = web_dir
             warm_session = session_runner(**warm_kwargs)
+            if args.smoke:
+                _classify_smoke_session(warm_session)
+            else:
+                _classify_session_fault(warm_session)
             warm_console_lines = list(warm_session.console_lines)
             warm_hud_lines = ((warm_session.final_probe or {}).get("hud") or {}).get("logLines")
             if isinstance(warm_hud_lines, list) and warm_hud_lines:
@@ -7929,7 +7971,20 @@ def _run(
         stop_message.emit(stop_line)
 
     if args.baseline:
-        return compare_with_baseline(args, run_dir, runs_dir)
+        comparison = compare_with_baseline(args, run_dir, runs_dir)
+        if comparison != 0:
+            return comparison
+    # The report incorporates traps first seen in the final probe, after the
+    # polling loop's last chance to set session.status. Preserve that fault
+    # classification even if the raw session still says "ok".
+    if args.smoke and (not session.ok or loaded_report.get("status") != "ok" or
+                       (warm_session and (not warm_session.ok or not warm_report or
+                                          warm_report.get("status") != "ok"))):
+        return 1
+    if not args.smoke and (session.status == "fault" or loaded_report.get("status") == "fault" or
+                           (warm_session and (warm_session.status == "fault" or
+                                              (warm_report and warm_report.get("status") == "fault")))):
+        return 1
     return 0
 
 
