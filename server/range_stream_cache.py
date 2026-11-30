@@ -7,7 +7,7 @@ Extracted from `server/serve_local.py` as a cohesive, single-purpose module:
 - `FastHTTPHeaders` & `parse_http_headers_fast`: RFC 9110-compliant request header parser that
   avoids `email.feedparser` GIL overhead on 8-lane HTTP/1.1 keep-alive Range bursts while
   preserving exact DoS caps (`LineTooLong`, `MAXHEADERS`) and obs-fold fallback.
-- `StatMetadataCache`: lock-free-read bounded LRU cache mapping `(st_size, st_mtime_ns)` to
+- `StatMetadataCache`: lock-free-read bounded LRU cache mapping file identity to
   strong `ETag` and RFC 9110 `Last-Modified` strings, plus 1-second HTTP/log date caches.
 - `ResolvedPathCache`: bounded LRU cache for verified non-symlink in-root file paths, MIME
   types, and cacheability flags (still verified via `os.lstat()` per request for zero staleness).
@@ -56,7 +56,7 @@ DEFAULT_FILE_HANDLE_CACHE_SIZE = 32
 DEFAULT_CONCURRENT_FD_POOL_SIZE = 8  # Concurrent read-only FDs per cached file on non-pread OSes
 DEFAULT_MAX_TOTAL_OPEN_FDS = 256  # Global open FD budget across all cached entries
 DEFAULT_RESOLVED_PATH_CACHE_SIZE = 512  # Bounded LRU cache for verified non-symlink resolved paths
-DEFAULT_STAT_METADATA_CACHE_SIZE = 256  # Bounded LRU cache for (size, mtime_ns) -> (ETag, Last-Modified)
+DEFAULT_STAT_METADATA_CACHE_SIZE = 256  # Bounded LRU cache for identity -> (ETag, Last-Modified)
 SOCKET_SNDBUF_BYTES = 1024 * 1024  # 1 MiB TCP send buffer hint for loopback Range throughput
 
 _MAX_HEADER_LINE = getattr(http.client, "_MAXLINE", 65536)
@@ -272,8 +272,24 @@ def parse_http_headers_fast(
     return http.client._parse_header_lines(raw_lines, _class=message_class)
 
 
+_FILE_IDENTITY_USES_CTIME = os.name != "nt"
+
+
+def file_identity(st: os.stat_result) -> tuple[int, int, int, int, int]:
+    """Track file replacement as well as size/time changes for cached descriptors."""
+    # Some Windows/Python versions expose creation time in stat(), but change
+    # time in fstat(). Comparing those values would mismatch the same file.
+    ctime_ns = st.st_ctime_ns if _FILE_IDENTITY_USES_CTIME else 0
+    return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, ctime_ns)
+
+
+def compute_file_etag(st: os.stat_result) -> str:
+    """Return a deterministic validator for the observed identity and metadata."""
+    return '"' + '-'.join(f'{part:x}' for part in file_identity(st)) + '"'
+
+
 class StatMetadataCache:
-    """Thread-safe bounded LRU cache for `(st_size, st_mtime_ns) -> (etag, last_modified)`.
+    """Thread-safe bounded LRU cache for file identity -> (etag, last_modified).
 
     Uses a lock-free dict snapshot read on hits (CPython dict `.get()` is atomic) so 8-lane
     Range bursts never contend on a global lock just to compute `ETag` / `Last-Modified`.
@@ -284,8 +300,8 @@ class StatMetadataCache:
     def __init__(self, max_entries: int = DEFAULT_STAT_METADATA_CACHE_SIZE) -> None:
         self._max_entries = max(1, max_entries)
         self._lock = threading.Lock()
-        self._entries: OrderedDict[tuple[int, int], tuple[str, str]] = OrderedDict()
-        self._fast_map: dict[tuple[int, int], tuple[str, str]] = {}
+        self._entries: OrderedDict[tuple[int, int, int, int, int], tuple[str, str]] = OrderedDict()
+        self._fast_map: dict[tuple[int, int, int, int, int], tuple[str, str]] = {}
         self._mtime_dates: OrderedDict[int, str] = OrderedDict()
 
     def format_mtime_http_date(self, mtime: float) -> str:
@@ -307,13 +323,11 @@ class StatMetadataCache:
 
     def get_etag_and_last_modified(self, st: os.stat_result) -> tuple[str, str]:
         """Return deterministic strong `(ETag, Last-Modified)` for `st` with lock-free cache hits."""
-        size = st.st_size
-        mtime_ns = st.st_mtime_ns
-        key = (size, mtime_ns)
+        key = file_identity(st)
         cached = self._fast_map.get(key)
         if cached is not None:
             return cached
-        etag = f'"{size:x}-{mtime_ns:x}"'
+        etag = compute_file_etag(st)
         last_modified = self.format_mtime_http_date(st.st_mtime)
         pair = (etag, last_modified)
         with self._lock:
@@ -652,7 +666,7 @@ _ORIG_BORROWED_READ_AT = _BorrowedFileReader.read_at
 
 
 class _CachedFileHandle:
-    """Refcounted read-only file descriptor entry guarded by `(realpath, size, mtime_ns)`.
+    """Refcounted read-only file descriptor entry guarded by path and file identity.
 
     On platforms with `os.pread`, all concurrent readers share the single primary FD
     lock-free. On non-`pread` platforms (notably Windows), a bounded lazy per-entry pool
@@ -665,6 +679,7 @@ class _CachedFileHandle:
         "realpath",
         "size",
         "mtime_ns",
+        "identity",
         "key",
         "fd",
         "io_lock",
@@ -691,6 +706,7 @@ class _CachedFileHandle:
         size: int,
         mtime_ns: int,
         fd: int,
+        identity: tuple[int, int, int, int, int],
         *,
         max_concurrent_fds: int = DEFAULT_CONCURRENT_FD_POOL_SIZE,
         on_before_pool_open: Callable[[], bool] | None = None,
@@ -701,7 +717,8 @@ class _CachedFileHandle:
         self.realpath = realpath
         self.size = size
         self.mtime_ns = mtime_ns
-        self.key = (realpath, size, mtime_ns)
+        self.identity = identity
+        self.key = (realpath, identity)
         self.fd = fd
         self.io_lock = threading.Lock()
         self.refcount = 1
@@ -890,8 +907,7 @@ class _CachedFileHandle:
                         fstat = os.fstat(candidate_fd)
                         if (
                             stat.S_ISREG(fstat.st_mode)
-                            and fstat.st_size == self.size
-                            and fstat.st_mtime_ns == self.mtime_ns
+                            and file_identity(fstat) == self.identity
                         ):
                             new_fd = candidate_fd
                             opened_ok = True
@@ -969,7 +985,7 @@ class _CachedFileHandle:
 class ReadOnlyFileHandleCache:
     """Thread-safe bounded LRU cache of read-only file descriptors for large Range assets.
 
-    Entries are validated against `(realpath, st_size, st_mtime_ns)` on every acquire;
+    Entries are validated against path and file identity on every acquire;
     stale entries are immediately retired and closed once in-flight reads release them.
     """
 
@@ -1103,7 +1119,7 @@ class ReadOnlyFileHandleCache:
         *,
         realpath: str | None = None,
     ) -> _CachedFileHandle | None:
-        """Borrow a refcounted handle matching `(realpath, st.st_size, st.st_mtime_ns)`."""
+        """Borrow a refcounted handle matching the requested file identity."""
         if self._max_entries <= 0:
             return None
         if realpath is None:
@@ -1111,7 +1127,7 @@ class ReadOnlyFileHandleCache:
                 realpath = os.path.realpath(path)
             except OSError:
                 return None
-        expected_key = (realpath, st.st_size, st.st_mtime_ns)
+        expected_key = (realpath, file_identity(st))
         stale_fds: list[int] = []
 
         with self._lock:
@@ -1144,8 +1160,7 @@ class ReadOnlyFileHandleCache:
 
         if (
             not stat.S_ISREG(fstat.st_mode)
-            or fstat.st_size != st.st_size
-            or fstat.st_mtime_ns != st.st_mtime_ns
+            or file_identity(fstat) != file_identity(st)
         ):
             _close_fd_safely(fd)
             return None
@@ -1202,6 +1217,7 @@ class ReadOnlyFileHandleCache:
                         st.st_size,
                         st.st_mtime_ns,
                         fd,
+                        file_identity(st),
                         max_concurrent_fds=self._max_concurrent_fds_per_file,
                         on_before_pool_open=self._reserve_global_pool_fd_budget,
                         on_pool_fd_opened=self._record_pool_fd_opened,

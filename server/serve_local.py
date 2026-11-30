@@ -505,8 +505,8 @@ def parse_byte_range(header: str, file_size: int) -> tuple[int, int] | None:
 
 
 def compute_etag(stat_result: os.stat_result) -> str:
-    """Return a deterministic strong ETag derived from file size and mtime_ns."""
-    return f'"{stat_result.st_size:x}-{stat_result.st_mtime_ns:x}"'
+    """Return a deterministic validator for the observed identity and metadata."""
+    return _range_cache.compute_file_etag(stat_result)
 
 
 def _strip_weak_prefix(tag: str) -> str:
@@ -2213,7 +2213,7 @@ class PlayGta6Handler(BaseHTTPRequestHandler):
                 except (AttributeError, OSError, ValueError, io.UnsupportedOperation):
                     fstat = None
                 if fstat is not None and (
-                    fstat.st_size != st.st_size or fstat.st_mtime_ns != st.st_mtime_ns
+                    _range_cache.file_identity(fstat) != _range_cache.file_identity(st)
                 ):
                     if not stat.S_ISREG(fstat.st_mode):
                         self._send_empty(HTTPStatus.NOT_FOUND)
