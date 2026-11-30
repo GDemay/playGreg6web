@@ -3,7 +3,7 @@
 // Usage: node tools/browser_perf/check_cvt_rpi.cjs /path/to/chrome [vop1|vop3|abs|neg|absneg|special]
 // Requires Node 24+, Cargo and a working WebGPU adapter. No game data is used.
 // For `special`, build the old-path shader with a separate checkout of the
-// pinned baseline e5fb84e3cc87cfb7e9eedd7b4fd018a5e3187d76. Copy the
+// upstream baseline 5a78bf8f5812add36b89c610bc030293e13ffb97. Copy the
 // same synthetic fixture there, then run:
 //   cp shaders/examples/cvt_rpi_probe.rs "$PG6_BASELINE_TREE/shaders/examples/"
 //   CARGO_TARGET_DIR="$PG6_BASELINE_TARGET" cargo run -q --manifest-path "$PG6_BASELINE_TREE/Cargo.toml" -p playgta6-shaders --example cvt_rpi_probe -- original > "$PG6_RPI_BASELINE_WGSL"
