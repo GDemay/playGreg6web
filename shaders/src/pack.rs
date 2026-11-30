@@ -225,6 +225,7 @@ pub enum PackError {
     InvalidMagic([u8; 4]),
     UnsupportedVersion(u32),
     InvalidStage { entry_index: usize, stage: u8 },
+    NonzeroReserved { entry_index: usize },
     OutOfBounds {
         entry_index: usize,
         offset: u64,
@@ -276,6 +277,9 @@ impl fmt::Display for PackError {
             }
             Self::InvalidStage { entry_index, stage } => {
                 write!(f, "invalid stage value {stage} at entry {entry_index}")
+            }
+            Self::NonzeroReserved { entry_index } => {
+                write!(f, "nonzero reserved bytes at entry {entry_index}")
             }
             Self::OutOfBounds {
                 entry_index,
@@ -931,7 +935,9 @@ fn read_pack_toc_internal(
             entry_index: idx,
             stage: stage_raw,
         })?;
-        // bytes[base + 9..base + 12] are reserved for forward compatibility.
+        if bytes[base + 9..base + 12] != [0; 3] {
+            return Err(PackError::NonzeroReserved { entry_index: idx });
+        }
         let (offset, length) = if version == PACK_VERSION_V2 {
             let length = u32::from_le_bytes(bytes[base + 12..base + 16].try_into().unwrap());
             let offset = u64::from_le_bytes(bytes[base + 16..base + 24].try_into().unwrap());

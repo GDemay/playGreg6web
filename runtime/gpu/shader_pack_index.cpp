@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cstring>
 #include <limits>
+#include <unordered_set>
 #include <vector>
 
 namespace playgta6::gpu {
@@ -111,6 +112,11 @@ bool parse_shader_pack_index_toc(const uint8_t* toc_data,
             const uint8_t stage = e[8];
             const uint64_t offset = uint64_t{u32_at(e + 12)};
             const uint32_t length = u32_at(e + 16);
+            if (e[9] || e[10] || e[11]) {
+                out->clear();
+                set_error(error, "nonzero WGPK reserved bytes at entry " + std::to_string(i));
+                return false;
+            }
             if (stage < 1 || stage > 3) [[unlikely]] {
                 out->clear();
                 set_error(error, "WGPK entry " + std::to_string(i) + " has stage " + std::to_string(stage));
@@ -140,6 +146,11 @@ bool parse_shader_pack_index_toc(const uint8_t* toc_data,
             const uint8_t stage = e[8];
             const uint32_t length = u32_at(e + 12);
             const uint64_t offset = u64_at(e + 16);
+            if (e[9] || e[10] || e[11]) {
+                out->clear();
+                set_error(error, "nonzero WGPK reserved bytes at entry " + std::to_string(i));
+                return false;
+            }
             if (stage < 1 || stage > 3) [[unlikely]] {
                 out->clear();
                 set_error(error, "WGPK entry " + std::to_string(i) + " has stage " + std::to_string(stage));
@@ -169,6 +180,85 @@ bool parse_shader_pack_index_toc(const uint8_t* toc_data,
 
 bool parse_shader_pack_index(const uint8_t* data, size_t size, ShaderPackIndex* out, std::string* error) {
     return parse_shader_pack_index_toc(data, size, static_cast<uint64_t>(size), out, error);
+}
+
+namespace {
+uint32_t v3_u32(const uint8_t* p) {
+    return uint32_t{p[0]} | (uint32_t{p[1]} << 8) | (uint32_t{p[2]} << 16) | (uint32_t{p[3]} << 24);
+}
+uint64_t v3_u64(const uint8_t* p) {
+    return uint64_t{v3_u32(p)} | (uint64_t{v3_u32(p + 4)} << 32);
+}
+// Strict UTF-8: reject overlong encodings, surrogates and code points above U+10FFFF.
+bool valid_utf8(const uint8_t* p, size_t n) {
+    size_t i = 0;
+    while (i < n) {
+        const uint8_t c = p[i++];
+        if (c < 0x80) continue;
+        unsigned more;
+        uint8_t low = 0x80, high = 0xbf;
+        if (c >= 0xc2 && c <= 0xdf) more = 1;
+        else if (c >= 0xe0 && c <= 0xef) {
+            more = 2;
+            if (c == 0xe0) low = 0xa0;
+            if (c == 0xed) high = 0x9f;
+        } else if (c >= 0xf0 && c <= 0xf4) {
+            more = 3;
+            if (c == 0xf0) low = 0x90;
+            if (c == 0xf4) high = 0x8f;
+        } else return false;
+        if (more > n - i || p[i] < low || p[i] > high) return false;
+        ++i;
+        for (unsigned j = 1; j < more; ++j, ++i)
+            if (p[i] < 0x80 || p[i] > 0xbf) return false;
+    }
+    return true;
+}
+}  // namespace
+
+bool inspect_shader_pack_v3(const uint8_t* data, size_t size,
+                            std::vector<V3InspectionEntry>* out, std::string* error) {
+    if (out == nullptr) {
+        set_error(error, "null WGPK v3 inspection output");
+        return false;
+    }
+    out->clear();
+    auto fail = [&](const char* why) { set_error(error, why); return false; };
+    if (!data || size < 16 || std::memcmp(data, "WGPK", 4) != 0 ||
+        v3_u32(data + 4) != 3 || v3_u32(data + 12) != 0)
+        return fail("invalid WGPK v3 header");
+    const uint32_t count = v3_u32(data + 8);
+    if (count > (size - 16) / 24) return fail("truncated WGPK v3 table");
+    const size_t table_end = 16 + static_cast<size_t>(count) * 24;
+    std::vector<V3InspectionEntry> parsed;
+    std::vector<std::pair<uint64_t, uint64_t>> ranges;
+    std::unordered_set<uint64_t> hashes;
+    parsed.reserve(count);
+    ranges.reserve(count);
+    for (uint32_t i = 0; i < count; ++i) {
+        const uint8_t* e = data + 16 + static_cast<size_t>(i) * 24;
+        const uint64_t hash = v3_u64(e);
+        const uint8_t stage = e[8], status = e[9];
+        const uint16_t reason = static_cast<uint16_t>(e[10]) | (static_cast<uint16_t>(e[11]) << 8);
+        const uint32_t len = v3_u32(e + 12);
+        const uint64_t start = v3_u64(e + 16);
+        if (!hashes.insert(hash).second || stage < 1 || stage > 3 ||
+            !((status == 0 && reason == 0) || (status == 1 && reason == 1)) ||
+            (status == 1 && (len == 0 || len > 4096)))
+            return fail("invalid WGPK v3 entry");
+        if (start < table_end || start > size || len > size - start)
+            return fail("WGPK v3 payload out of bounds");
+        const auto* payload = data + static_cast<size_t>(start);
+        if (!valid_utf8(payload, len)) return fail("invalid WGPK v3 UTF-8");
+        ranges.emplace_back(start, start + len);
+        parsed.push_back({hash, static_cast<PackStage>(stage), static_cast<V3RecordStatus>(status),
+                          reason, std::string(reinterpret_cast<const char*>(payload), len)});
+    }
+    std::sort(ranges.begin(), ranges.end());
+    for (size_t i = 1; i < ranges.size(); ++i)
+        if (ranges[i].first < ranges[i - 1].second) return fail("overlapping WGPK v3 payloads");
+    *out = std::move(parsed);
+    return true;
 }
 
 std::string pack_key_code(uint64_t key) {

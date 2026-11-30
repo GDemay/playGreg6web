@@ -4524,6 +4524,14 @@ test('#1077 InlineWgslPackCache lazily decodes entries on demand with bounded de
   const { device, ctx } = createMockWebGpu();
   const processor = new WgpuCommandProcessor(device, ctx);
   const packCache = processor.wgslPackCache;
+  for (const offset of [9, 10, 11]) {
+    const invalid = new Uint8Array(packBuf.slice(0));
+    invalid[16 + offset] = 1;
+    assert.throws(() => packCache.loadPackBuffer(invalid, 'invalid'), /reserved/i);
+  }
+  const unsupported = new Uint8Array(packBuf.slice(0));
+  unsupported[4] = 3;
+  assert.throws(() => packCache.loadPackBuffer(unsupported, 'v3'), /version/i);
   packCache.loadPackBuffer(packBuf, 'lazy-test');
 
   // After loadPackBuffer, decoded string cache is empty (0 strings pinned eagerly).

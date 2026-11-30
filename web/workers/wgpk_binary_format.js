@@ -96,6 +96,9 @@
 
   const textEncoder = new TextEncoder();
   const textDecoderStrict = new TextDecoder('utf-8', { fatal: true });
+  // V3 codec must preserve a leading UTF-8 BOM as a U+FEFF character,
+  // matching the Rust and native inspection readers.
+  const v3TextDecoderStrict = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 
   const hasOwn = Object.prototype.hasOwnProperty;
 
@@ -820,6 +823,69 @@
     return { version, entryBytes, entryCount, flags, tableBytes, dataStart };
   }
 
+  /** Inspect a complete experimental WGPK v3 buffer. This is not a loadable pack. */
+  function inspectWgpkV3(buffer) {
+    const bytes = toBinaryView(buffer);
+    if (isSharedArrayBuffer(bytes.buffer)) {
+      throw new TypeError('WGPK v3 inspection does not accept shared memory');
+    }
+    if (bytes.length < WGPK_HEADER_BYTES || bytes[0] !== 87 || bytes[1] !== 71 ||
+        bytes[2] !== 80 || bytes[3] !== 75 || readU32LE(bytes, 4) !== 3) {
+      throw new Error('Expected a complete WGPK v3 buffer');
+    }
+    const count = readU32LE(bytes, 8);
+    if (readU32LE(bytes, 12) !== 0) throw new Error('Invalid WGPK v3 header flags');
+    const dataStart = WGPK_HEADER_BYTES + count * 24;
+    if (dataStart > bytes.length) throw new Error('Truncated WGPK v3 table');
+    const records = [];
+    const hashes = new Set();
+    const ranges = [];
+    for (let idx = 0; idx < count; idx += 1) {
+      const base = WGPK_HEADER_BYTES + idx * 24;
+      const hash = (BigInt(readU32LE(bytes, base + 4)) << 32n) | BigInt(readU32LE(bytes, base));
+      const stageCode = bytes[base + 8];
+      const stage = STAGE_NAMES[stageCode];
+      const status = bytes[base + 9];
+      const reason = bytes[base + 10] | (bytes[base + 11] << 8);
+      const length = readU32LE(bytes, base + 12);
+      const offset = (BigInt(readU32LE(bytes, base + 20)) << 32n) | BigInt(readU32LE(bytes, base + 16));
+      if (stage === undefined || hashes.has(hash)) throw new Error(`Invalid or duplicate WGPK v3 entry ${idx}`);
+      hashes.add(hash);
+      if (!((status === 0 && reason === 0) || (status === 1 && reason === 1))) {
+        throw new Error(`Invalid WGPK v3 status or reason at entry ${idx}`);
+      }
+      if (status === 1 && (length === 0 || length > 4096)) {
+        throw new Error(`Invalid WGPK v3 diagnostic length at entry ${idx}`);
+      }
+      const end = offset + BigInt(length);
+      if (offset < BigInt(dataStart) || end > BigInt(bytes.length)) {
+        throw new Error(`WGPK v3 entry ${idx} payload out of bounds`);
+      }
+      const startNumber = Number(offset);
+      const endNumber = Number(end);
+      ranges.push({ start: startNumber, end: endNumber });
+      let payload;
+      try {
+        payload = v3TextDecoderStrict.decode(bytes.subarray(startNumber, endNumber));
+      } catch {
+        throw new Error(`WGPK v3 entry ${idx} payload is not valid UTF-8`);
+      }
+      records.push(Object.freeze(status === 0
+        ? { hash, stage, stageCode, status: 'shader', source: payload }
+        : { hash, stage, stageCode, status: 'rejected', reason, diagnostic: payload }));
+    }
+    ranges.sort((a, b) => a.start - b.start || a.end - b.end);
+    let previousNonempty = null;
+    for (const range of ranges) {
+      if (previousNonempty && range.start < previousNonempty.end &&
+          (range.end > range.start || range.start > previousNonempty.start)) {
+        throw new Error('Overlapping WGPK v3 payloads');
+      }
+      if (range.end > range.start) previousNonempty = range;
+    }
+    return Object.freeze(records);
+  }
+
   /**
    * Parse and validate the WGPK v1 (20-byte) or v2 (24-byte, 64-bit offsets for >4 GiB packs)
    * TOC entry table using direct little-endian byte reads (zero DataView, zero per-entry
@@ -834,9 +900,9 @@
     const bytes = bufferOrBytes instanceof Uint8Array ? bufferOrBytes : toBinaryView(bufferOrBytes);
     const { version, entryCount, dataStart } = header;
     const entryBytes = header.entryBytes ?? wgpkEntryBytes(version);
-    if (entryBytes === null) {
+    if (wgpkEntryBytes(version) === null || entryBytes !== wgpkEntryBytes(version)) {
       throw new Error(
-        `Unsupported WGPK pack version ${version} (expected ${WGPK_VERSION_V1} or ${WGPK_VERSION_V2})`
+        `Unsupported WGPK pack version or entry size ${version} (expected ${WGPK_VERSION_V1} or ${WGPK_VERSION_V2})`
       );
     }
     if (bytes.byteLength < dataStart) {
@@ -883,7 +949,9 @@
       if (stage === undefined) {
         throw new Error(`Invalid WGPK shader stage value ${stageCode} at entry ${idx}`);
       }
-      // bytes[base + 9 .. base + 12] are reserved for forward compatibility.
+      if (bytes[base + 9] || bytes[base + 10] || bytes[base + 11]) {
+        throw new Error(`Non-zero WGPK reserved bytes at entry ${idx}`);
+      }
       let offset;
       let length;
       let end;
@@ -1069,6 +1137,10 @@
       const stage = STAGE_NAMES[stageCode];
       if (stage === undefined) {
         throw new Error(`Invalid WGPK shader stage value ${stageCode} at entry ${idx}`);
+      }
+
+      if (bytes[base + 9] || bytes[base + 10] || bytes[base + 11]) {
+        throw new Error(`Non-zero WGPK reserved bytes at entry ${idx}`);
       }
 
       if (idx > 0 && sortedByHash) {
@@ -1941,6 +2013,7 @@
     createDynamicShaderEntry,
     formatDynamicLookupRecord,
     parseWgpkHeader,
+    inspectWgpkV3,
     parseWgpkEntryTable,
     parseWgpkTocCompact,
     buildWgpkTocBuffer,

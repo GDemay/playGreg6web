@@ -36,6 +36,7 @@ export const {
   WGPK_ENTRY_BYTES_V1,
   WGPK_ENTRY_BYTES_V2,
   wgpkEntryBytes,
+  inspectWgpkV3,
   SHADER_INDEX_ABI_VERSION,
   WGSL_PACK_VARIANT,
   resolveWgslPackSelection,

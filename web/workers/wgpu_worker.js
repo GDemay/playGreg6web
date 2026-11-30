@@ -957,6 +957,9 @@ class InlineWgslPackCache {
       if (!stage) {
         throw new Error(`Invalid WGPK shader stage value ${stageCode} at entry ${idx}`);
       }
+      if (bytes[base + 9] || bytes[base + 10] || bytes[base + 11]) {
+        throw new Error(`Non-zero WGPK reserved bytes at entry ${idx}`);
+      }
       const offset = view.getUint32(base + 12, true);
       const length = view.getUint32(base + 16, true);
       const end = offset + length;
