@@ -1,7 +1,6 @@
-'use strict';
-const test = require('node:test');
-const assert = require('node:assert/strict');
-const { probePassed } = require('../tools/browser_perf/check_shader_cache_lifetime.cjs');
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { probePassed } from '../tools/browser_perf/check_shader_cache_lifetime.cjs';
 
 function passingResult() {
   return {

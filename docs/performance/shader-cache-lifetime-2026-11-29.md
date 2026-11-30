@@ -47,7 +47,7 @@ zero, in addition to passing the GPU output checks.
 ```sh
 node tools/browser_perf/check_shader_cache_lifetime.cjs /path/to/baseline /path/to/chrome > baseline.json
 node tools/browser_perf/check_shader_cache_lifetime.cjs /path/to/candidate /path/to/chrome > candidate.json
-node --test tests/test_wgsl_pack_loader.mjs
+node --test tests/test_wgsl_pack_loader.mjs tests/test_shader_cache_lifetime_probe.mjs
 ```
 
 These are deterministic reference and correctness counts, not a timing
