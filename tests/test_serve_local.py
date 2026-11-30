@@ -1999,6 +1999,28 @@ class TestServeLocalRangeFastpath(unittest.TestCase):
         status2, headers2, body2 = self._request("GET", url)
         self.assertEqual((status2, headers2["ETag"], body2), (200, headers["ETag"], body))
 
+    def test_interstage_without_file_identity_bypasses_cache(self) -> None:
+        from types import SimpleNamespace
+
+        reflect = self.data_root / "no-identity.reflect.json"
+        def document(location: int) -> str:
+            return json.dumps({"schema": "playgta6-stage-reflection", "stages": {
+                "0x0000000000000001": {"stage": "vertex", "vs_outputs": [
+                    {"semantic_reg": 0, "location": location}]}}})
+        reflect.write_text(document(0), encoding="utf-8")
+        st = reflect.stat()
+        fake = SimpleNamespace(st_dev=st.st_dev, st_ino=0, st_size=st.st_size,
+                               st_mtime_ns=st.st_mtime_ns, st_ctime_ns=st.st_ctime_ns,
+                               st_mode=st.st_mode)
+        cache = serve_local._InterstageSidecarCache()
+        with mock.patch.object(serve_local.os, "fstat", return_value=fake):
+            first, _ = cache.get_or_build(reflect)
+            reflect.write_text(document(1), encoding="utf-8")
+            second, _ = cache.get_or_build(reflect)
+        self.assertNotEqual(first, second)
+        self.assertEqual(json.loads(second)["stages"]["0x0000000000000001"]["vs_outputs"][0]["location"], 1)
+        self.assertEqual(cache.stats()["entries"], 0)
+
     def test_shaders_interstage_static_and_dynamic_fallback_with_cache(self) -> None:
         shaders_dir = self.data_root / "shaders"
         shaders_dir.mkdir(exist_ok=True)
