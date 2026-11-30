@@ -1,0 +1,6 @@
+<!doctype html><meta charset="utf-8"><script>
+const messages=[];const progress=new BroadcastChannel('game-progress');progress.onmessage=e=>messages.push(e.data);
+const loader=new Worker('/base/loader.js');loader.onmessage=e=>messages.push(e.data);loader.onerror=e=>messages.push({error:e.message});
+const canvas=new OffscreenCanvas(4,4);loader.postMessage({canvas,width:4,height:4,enableSwapchain:false},[canvas]);
+(async()=>{let deadline=Date.now()+45000;while(Date.now()<deadline){await new Promise(r=>setTimeout(r,30));const text=JSON.stringify(messages);if(text.includes('SENTINEL_PROBE_ERROR')){window.result={correct:false,error:'probe failure',messages};break}if(text.includes('SENTINEL_PROBE_BASELINE_REPRODUCED')){loader.postMessage({type:'request-gpu-telemetry',id:99,includeMissingShaders:false});await new Promise(r=>setTimeout(r,300));const errors=messages.filter(m=>m.error||m.type==='gpu-device-lost'||m.type==='gpu-validation-error');window.result={correct:errors.length===0,messages,errors};break}}if(!window.result)window.result={correct:false,error:'timeout',messages};loader.terminate();progress.close()})();
+</script>
