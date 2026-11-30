@@ -269,6 +269,21 @@ export function bootstrapPlayGta6App(options = {}) {
             : ''
         : '';
   const parsedUrlOptions = parseBootUrlOptions(rawUrlSearch);
+  // The boot launcher sets ramProfile=low. Restrict it to the profiles supported
+  // by both GPU resource owners before crossing the worker boundary.
+  const memoryProfile = (() => {
+    try {
+      const qs = String(rawUrlSearch || '');
+      const q = qs.indexOf('?');
+      const params = new URLSearchParams(q >= 0 ? qs.slice(q + 1) : qs);
+      const raw = options.memoryProfile ?? getQueryParamInsensitive(params, 'ramProfile');
+      const name = typeof raw === 'string' ? raw.trim().toLowerCase() : '';
+      return ['default', 'balanced', 'high', 'low', 'low-ram', '16gb'].includes(name)
+        ? name : null;
+    } catch {
+      return null;
+    }
+  })();
   const parsedSplashHold = parseSplashHoldQuery(rawUrlSearch);
   const initialPerfResolution = resolveBootstrapPerfProfile({
     options,
@@ -683,6 +698,7 @@ export function bootstrapPlayGta6App(options = {}) {
       ...fromLaunchStatus,
     };
     const fields = {
+      ...(memoryProfile ? { memoryProfile } : {}),
       bootBase: explicitBootBase || merged.bootBase || defaultBootBase,
       gameBase: explicitGameBase || merged.gameBase || defaultGameBase,
       shaderPackUrl:
