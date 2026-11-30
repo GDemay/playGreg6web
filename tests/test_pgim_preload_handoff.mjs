@@ -1125,3 +1125,54 @@ test('PGIM idle expiry releases only expired handoffs and preserves consumed buf
     store.clear();
   }
 });
+
+test('PGIM expiry backs off on a frozen deadline and resets on lifecycle changes', () => {
+  let now = 1000;
+  let nextId = 0;
+  const pending = new Map();
+  const sandbox = vm.createContext({
+    module: { exports: {} }, Uint8Array, ArrayBuffer, SharedArrayBuffer, DataView, URL,
+    setTimeout: (fn, delay) => { const id = ++nextId; pending.set(id, { fn, delay }); return id; },
+    clearTimeout: (id) => pending.delete(id),
+  });
+  vm.runInContext(fs.readFileSync(new URL('../web/workers/io_pgim_handoff.js', import.meta.url), 'utf8'), sandbox);
+  const Store = sandbox.module.exports.PreloadedPgimHandoffStore;
+  const store = new Store({ ttlMs: 50, nowFn: () => now });
+  const pgim = buildValidPgimContainer(8192, 3);
+  const add = (url) => store.seedEntries([{ url, buffer: pgim.slice().buffer, versionVerified: true }]);
+  const fire = () => {
+    assert.equal(pending.size, 1);
+    const [id, timer] = pending.entries().next().value;
+    pending.delete(id);
+    timer.fn();
+    return timer.delay;
+  };
+  add('/boot/a.pgim');
+  now = 1050; // Exact deadline must remain live under the existing strict > TTL rule.
+  assert.equal(fire(), 51);
+  assert.equal(store.getStats().activeBytes, pgim.byteLength);
+  assert.equal(fire(), 1);
+  assert.deepEqual(Array.from({ length: 8 }, fire), [16, 32, 64, 128, 256, 512, 1000, 1000]);
+  add('/boot/b.pgim');
+  assert.equal(fire(), 1000, 'a later seed must not reset backoff');
+  now = 1051;
+  assert.equal(fire(), 1000);
+  assert.equal(store.getStats().activeEntries, 1, 'strictly expired entry is removed');
+  assert.equal(store.peekSize('/boot/b.pgim'), pgim.byteLength);
+  store.configure({ ttlMs: 25 });
+  assert.equal(pending.size, 1);
+  assert.equal(pending.values().next().value.delay, 25, 'configuration resets backoff');
+  store.clear();
+  assert.equal(pending.size, 0);
+  now = 2000;
+  add('/boot/c.pgim');
+  assert.equal(pending.values().next().value.delay, 26, 'clear and reseed reset backoff');
+  now = 2025;
+  fire(); fire();
+  assert.equal(pending.values().next().value.delay, 16);
+  now = 1999;
+  add('/boot/c.pgim');
+  assert.equal(pending.values().next().value.delay, 26, 'earlier replacement resets backoff');
+  store.clear();
+  assert.equal(pending.size, 0);
+});

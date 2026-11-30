@@ -231,6 +231,7 @@
       this._activeBytes = 0;
       this._expiryTimer = null;
       this._expiryDeadlineMs = 0;
+      this._expiryRetryMs = 0;
       this._stats = {
         seeded: 0,
         hits: 0,
@@ -268,6 +269,7 @@
         this._nowFn = opts.nowFn;
       }
       this._cancelExpiry();
+      this._expiryRetryMs = 0;
       this._pruneExpired(readClock(this._nowFn));
       this._scheduleExpiry();
     }
@@ -283,6 +285,7 @@
     _scheduleExpiry() {
       if (this._ttlMs <= 0 || this._entries.size === 0 || typeof setTimeout !== 'function') {
         this._cancelExpiry();
+        this._expiryRetryMs = 0;
         return;
       }
       const nowMs = readClock(this._nowFn);
@@ -293,13 +296,21 @@
       // An earlier timer is harmless after a consume/replacement; let it fire
       // and reschedule rather than allocate a new timer for each seed.
       if (this._expiryTimer !== null && this._expiryDeadlineMs <= deadlineMs) return;
+      if (this._expiryTimer !== null) this._expiryRetryMs = 0;
       this._cancelExpiry();
-      const delayMs = Math.min(0x7fffffff, Math.max(1, Math.floor(deadlineMs - nowMs) + 1));
+      const delayMs = Math.min(0x7fffffff, Math.max(1, this._expiryRetryMs, Math.floor(deadlineMs - nowMs) + 1));
       this._expiryDeadlineMs = deadlineMs;
       this._expiryTimer = setTimeout(() => {
         this._expiryTimer = null;
         this._expiryDeadlineMs = 0;
-        this._pruneExpired(readClock(this._nowFn));
+        const firedNowMs = readClock(this._nowFn);
+        // A frozen or coarse injected clock must not turn the strict > TTL
+        // boundary into a 1 ms polling loop. Cleanup can be delayed by at most
+        // this bounded backoff once the clock resumes (plus timer throttling).
+        this._expiryRetryMs = firedNowMs <= nowMs
+          ? Math.min(1000, this._expiryRetryMs ? this._expiryRetryMs * 2 : 16)
+          : 0;
+        this._pruneExpired(firedNowMs);
         this._scheduleExpiry();
       }, delayMs);
       // Do not keep Node-based tooling alive solely for optional handoff data.
