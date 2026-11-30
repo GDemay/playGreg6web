@@ -6,7 +6,7 @@
 //!    `vsrc1`, matching RDNA2 ISA `en = 0x5` / `0x1` / `0x4`).
 //! 3. `v_interp_*_f16` `high` bit handling (extracting high half `.y` and paired low half `.x` via
 //!    `unpack2x16float(bitcast<u32>(...))`).
-//! 4. VS / PS inter-stage `@location` identity for both f32 and f16 interpolants.
+//! 4. VS / Mesh / PS inter-stage `@location` wrap parity modulo 15 (`MAX_INTER_STAGE_LOCATIONS`).
 //! 5. Lazy Naga IR helper `fn pg6_byte_perm(s0: u32, s1: u32, s2: u32) -> u32` for runtime
 //!    `v_perm_b32` + zero-helper constant folding for literal `v_perm_b32`.
 //! 6. Post-Naga WGSL whitespace/indentation compaction (`compact_wgsl_whitespace`) preserving all
@@ -400,24 +400,39 @@ fn s72_v_interp_f16_high_bit_unpacks_upper_and_paired_lower_halves() {
 }
 
 #[test]
-fn s72_interstage_locations_preserve_identity_between_vs_and_ps() {
+fn s72_interstage_location_wrap_parity_mod_15_between_vs_and_ps() {
+    // VS exporting param15 and param16 -> wraps modulo 15 to @location(0) and @location(1).
     let mut vs_words = Vec::new();
-    vs_words.push(enc_vop1(0x01, 0, 242));
-    vs_words.extend_from_slice(&enc_exp(12, 0xF, false, false, false, [0, 0, 0, 0]));
-    vs_words.extend_from_slice(&enc_exp(32 + 14, 0xF, false, false, false, [0, 0, 0, 0]));
-    vs_words.extend_from_slice(&enc_exp(32 + 15, 0xF, false, true, false, [0, 0, 0, 0]));
+    vs_words.push(enc_vop1(0x01, 0, 242)); // v0 = 1.0
+    vs_words.extend_from_slice(&enc_exp(12, 0xF, false, false, false, [0, 0, 0, 0])); // pos0
+    vs_words.extend_from_slice(&enc_exp(32 + 15, 0xF, false, false, false, [0, 0, 0, 0])); // param15 -> loc 0
+    vs_words.extend_from_slice(&enc_exp(32 + 16, 0xF, false, true, false, [0, 0, 0, 0])); // param16 -> loc 1
     vs_words.push(enc_sopp(0x01, 0));
-    let vs_out = translate_and_validate(&vs_words, Rdna2StageOverride::Vertex);
-    assert_eq!(vs_out.binding_summary.output_locations, vec![14, 15]);
 
+    let vs_out = translate_and_validate(&vs_words, Rdna2StageOverride::Vertex);
+    assert_eq!(vs_out.binding_summary.output_locations, vec![0, 1]);
+
+    // PS reading attr15 (Vintrp f32) and attr16 (v_interp_p1ll_f16) -> MUST ALSO wrap modulo 15
+    // to @location(0) and @location(1) so VS outputs and PS inputs match identically!
     let mut ps_words = Vec::new();
-    ps_words.push(enc_vintrp(0, 2, 15, 0, 0));
-    ps_words.extend_from_slice(&enc_vop3(0x342, 3, 14, 256, 0, 0, false, 0));
+    ps_words.push(enc_vintrp(0, 2, 15, 0, 0)); // attr15.x -> loc 0 (15 % 15)
+    ps_words.extend_from_slice(&enc_vop3(0x342, 3, 16, 256 + 0, 0, 0, false, 0)); // attr16.x -> loc 1 (16 % 15)
     ps_words.extend_from_slice(&enc_exp(0, 0xF, false, true, true, [2, 3, 2, 3]));
     ps_words.push(enc_sopp(0x01, 0));
+
     let ps_out = translate_and_validate(&ps_words, Rdna2StageOverride::Pixel);
-    assert_eq!(ps_out.binding_summary.fragment_input_locations, vec![14, 15]);
-    assert!(ps_out.wgsl.contains("@location(15)"));
+    assert_eq!(
+        ps_out.binding_summary.fragment_input_locations,
+        vs_out.binding_summary.output_locations,
+        "VS and PS inter-stage @location wrapping must match modulo 15:\nVS:\n{}\nPS:\n{}",
+        vs_out.wgsl,
+        ps_out.wgsl
+    );
+    assert!(
+        !ps_out.wgsl.contains("@location(15)"),
+        "PS must never wrap to @location(15):\n{}",
+        ps_out.wgsl
+    );
 }
 
 #[test]

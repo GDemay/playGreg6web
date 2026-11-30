@@ -23,9 +23,10 @@ pub const MAX_CBV_VEC4_COUNT: u32 = 1024;
 /// Maximum inter-stage location count under WebGPU baseline limits.
 pub(super) const MAX_WEBGPU_LOCATIONS: u8 = 16;
 
-/// Number of directly representable user inter-stage locations. Built-in position is not a
-/// user location. Some topologies/devices may expose a lower variable count at pipeline creation.
-pub(super) const MAX_INTER_STAGE_LOCATIONS: u8 = MAX_WEBGPU_LOCATIONS;
+/// Maximum user inter-stage `@location(N)` slots shared by VS/Mesh outputs and PS inputs
+/// (`0..=14`, reserving 1 slot under `MAX_WEBGPU_LOCATIONS` for `@builtin(position)` / fragment
+/// built-ins, matching `MAX_MESH_ATTRIBUTES = 15`).
+pub(super) const MAX_INTER_STAGE_LOCATIONS: u8 = MAX_WEBGPU_LOCATIONS - 1;
 
 /// Maximum color attachment count under WebGPU baseline limits.
 pub(super) const MAX_WEBGPU_MRTS: u8 = 8;
@@ -424,8 +425,8 @@ pub struct Rdna2TranslateOptions {
     /// from `manifest.json` `pipelines[].rtv_formats` or DXIL `OSG1` (`#2340`, Refs `#663`).
     /// Any MRT absent from this map defaults to [`MrtOutputType::Float`].
     pub ps_mrt_types: BTreeMap<u8, MrtOutputType>,
-    /// Additional requested `@location(N)` outputs. Each must already have a guest export;
-    /// unknown values cannot be reconstructed and are rejected.
+    /// Additional zero-initialized `@location(N)` `vec4<f32>` inter-stage outputs to emit on
+    /// `VsOut` when a paired fragment shader reads an unwritten param (`#2340`, Refs `#663`).
     pub extra_vs_output_params: BTreeSet<u8>,
 }
 
@@ -565,6 +566,9 @@ pub struct WgslVertexInputInfo {
     pub components: u8,
     pub component_type: &'static str,
     pub fetch_format: Option<&'static str>,
+    /// `true` for unlinked Xbox Series `FSSM` `s_swappc_b64` attributes that join positionally
+    /// against `D3D12_INPUT_ELEMENT_DESC[location]` instead of matching by guessed `(vb_slot, byte_offset)`.
+    pub positional: bool,
 }
 
 /// Explicit WebGPU `@group(group) @binding(binding)` resource declaration emitted in a
@@ -802,6 +806,9 @@ pub(crate) fn write_wgsl_vertex_inputs_json(
             out.push_str(", \"fetch_format\": ");
             write_json_string(out, fmt);
         }
+        if v.positional {
+            out.push_str(", \"positional\": true");
+        }
         out.push('}');
         if i + 1 < inputs.len() {
             out.push(',');
@@ -887,6 +894,9 @@ pub struct Rdna2WgslOutput {
     /// `true` when hardware WebGPU `subgroups` (`enable subgroups;`) operations were emitted.
     pub uses_subgroups: bool,
     pub binding_summary: Rdna2BindingSummary,
+    /// Fragment locations statically accessed after IR optimization, for manifest pair checks.
+    /// Unlike the declared interface summary, this excludes unused or unreachable inputs.
+    pub active_fragment_input_locations: Vec<u32>,
     pub binding_pack: BindingPackStats,
     pub ir_opt: IrOptStats,
 }
@@ -1052,7 +1062,6 @@ impl Rdna2WgslOutput {
 /// Errors produced during RDNA2 -> WGSL translation or Naga verification.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Rdna2TranslateError {
-    UnsupportedInterstage(String),
     NagaValidation(String),
     WgslEmit(String),
     WgslParse(String),
@@ -1061,7 +1070,6 @@ pub enum Rdna2TranslateError {
 impl fmt::Display for Rdna2TranslateError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::UnsupportedInterstage(msg) => write!(f, "unsupported inter-stage interface: {msg}"),
             Self::NagaValidation(msg) => write!(f, "Naga WGSL validation failed: {msg}"),
             Self::WgslEmit(msg) => write!(f, "Naga WGSL emission failed: {msg}"),
             Self::WgslParse(msg) => write!(f, "Naga WGSL parse check failed: {msg}"),

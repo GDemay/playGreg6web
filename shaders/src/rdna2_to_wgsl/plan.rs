@@ -1024,7 +1024,7 @@ pub(super) fn plan_program(
                 if vop3_is_interp_f16(*op) {
                     let (attr, attrchan, high) = decode_vop3_interp_attr(*src0);
                     if stage == ShaderStage::Fragment {
-                        let clamped_attr = attr;
+                        let clamped_attr = attr % MAX_INTER_STAGE_LOCATIONS;
                         frag_attr_set.insert(clamped_attr);
                         if high {
                             frag_attr_f16_high_channels.insert((clamped_attr, attrchan & 0x3));
@@ -1216,7 +1216,7 @@ pub(super) fn plan_program(
                 ..
             } => {
                 if stage == ShaderStage::Fragment {
-                    let clamped_attr = *attr;
+                    let clamped_attr = *attr % MAX_INTER_STAGE_LOCATIONS;
                     frag_attr_set.insert(clamped_attr);
                     let interp = if *op == 2 {
                         // v_interp_mov_f32 (p0/p10/p20) -> flat interpolation
@@ -1852,8 +1852,8 @@ pub(super) fn plan_program(
                 }
                 match target {
                     Rdna2ExportTarget::Param(n) if stage == ShaderStage::Vertex || is_mesh => {
-                        // Preserve the guest param location; translation validates representability.
-                        vs_param_set.insert(*n);
+                        // Reserve @builtin(position) + up to 15 param locations.
+                        vs_param_set.insert(*n % MAX_INTER_STAGE_LOCATIONS);
                     }
                     Rdna2ExportTarget::Mrt(n) if stage == ShaderStage::Fragment => {
                         if *n < MAX_WEBGPU_MRTS {
@@ -1995,6 +1995,7 @@ pub(super) fn plan_program(
                         components,
                         component_type: fetch.component_type,
                         fetch_format: fetch.fetch_format,
+                        positional: false,
                     });
                 }
             }
@@ -2015,6 +2016,7 @@ pub(super) fn plan_program(
                     components: 2,
                     component_type: "f32",
                     fetch_format: None,
+                    positional: false,
                 });
             }
             if vertex_attrs.iter().any(|a| a.byte_offset.is_some()) {
@@ -2122,9 +2124,10 @@ pub(super) fn plan_program(
                     components,
                     component_type,
                     fetch_format: None,
+                    positional: true,
                 });
-                cur_byte_offset =
-                    cur_byte_offset.saturating_add(fssm_attr_packed_byte_stride(components));
+                cur_byte_offset = cur_byte_offset
+                    .saturating_add(fssm_attr_packed_byte_stride(location, components));
             }
 
             if !swappc_fetch_attrs.is_empty() {

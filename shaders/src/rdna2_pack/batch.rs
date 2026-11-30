@@ -21,9 +21,8 @@ use crate::rdna2_to_wgsl::{
 
 use super::manifest::{
     collect_missing_vs_output_params, failure_stage_from_error, infer_manifest_ps_mrt_types,
-    reject_missing_vs_output_params,
     manifest_stage_pack_key, parse_pipeline_dump_manifest, prepare_manifest_stages,
-    translate_manifest_stage,
+    reject_missing_vs_output_params, translate_manifest_stage,
 };
 use super::scan::{
     collect_directory_blobs, override_to_stage, parse_filename_hint, stage_override_key,
@@ -419,6 +418,7 @@ pub(super) struct TranslatedStageData {
     pub(super) bindings: Vec<WgslBindingInfo>,
     pub(super) vertex_inputs: Vec<WgslVertexInputInfo>,
     pub(super) input_locations: Vec<u32>,
+    pub(super) active_input_locations: Vec<u32>,
     pub(super) output_locations: Vec<u32>,
     pub(super) vs_outputs: Vec<WgslStageParamInfo>,
     pub(super) ps_inputs: Vec<WgslStageParamInfo>,
@@ -444,6 +444,7 @@ impl TranslatedStageData {
             bindings: output.bindings,
             vertex_inputs: output.vertex_inputs,
             input_locations: output.binding_summary.fragment_input_locations,
+            active_input_locations: output.active_fragment_input_locations,
             output_locations: output.binding_summary.output_locations,
             vs_outputs: output.vs_outputs,
             ps_inputs: output.ps_inputs,
@@ -490,7 +491,7 @@ impl TranslatedStageData {
 }
 
 pub(super) enum TranslatedStageOutcome {
-    Translated(TranslatedStageData),
+    Translated(Box<TranslatedStageData>),
     Oversize {
         is_mesh: bool,
     },
@@ -540,9 +541,10 @@ where
     let next_idx = AtomicUsize::new(0);
     let abort_index = AtomicUsize::new(usize::MAX);
 
+    let per_worker_cap = count.div_ceil(worker_count);
     let all_batches: Vec<Vec<(usize, R)>> = thread::scope(|scope| {
         let worker = || {
-            let mut local = Vec::new();
+            let mut local = Vec::with_capacity(per_worker_cap);
             loop {
                 let idx = next_idx.fetch_add(1, Ordering::Relaxed);
                 if idx >= count || idx >= abort_index.load(Ordering::Relaxed) {
@@ -651,7 +653,7 @@ pub(super) fn translate_blob_task(
                     is_mesh: out.mesh_output.is_some(),
                 }
             } else {
-                TranslatedStageOutcome::Translated(TranslatedStageData::from_output(out))
+                TranslatedStageOutcome::Translated(Box::new(TranslatedStageData::from_output(out)))
             }
         }
         Ok(_) => TranslatedStageOutcome::Failed {
@@ -676,7 +678,7 @@ fn pack_blobs_into_map(
     // Sort a view of indices deterministically by blob name then raw content length/bytes
     // so duplicate-hash tie-breaking is independent of caller slice order.
     let mut order: Vec<usize> = (0..blobs.len()).collect();
-    order.sort_by(|&a, &b| {
+    order.sort_unstable_by(|&a, &b| {
         blobs[a]
             .name
             .cmp(&blobs[b].name)
@@ -689,7 +691,7 @@ fn pack_blobs_into_map(
     let mut candidates: Vec<BlobCandidate<'_>> = Vec::with_capacity(order.len());
     let mut unique_tasks: Vec<BlobTranslateTask<'_>> = Vec::new();
     let mut task_uses: Vec<usize> = Vec::new();
-    let mut dedup_map: BTreeMap<(u64, u8), Vec<usize>> = BTreeMap::new();
+    let mut dedup_map: HashMap<(u64, u8), Vec<usize>> = HashMap::with_capacity(order.len());
 
     for idx in order {
         let blob = &blobs[idx];
@@ -800,12 +802,12 @@ fn pack_blobs_into_map(
                 }
                 let data = if remaining_uses == 0 {
                     match outcomes[work_idx].take() {
-                        Some(TranslatedStageOutcome::Translated(d)) => d,
+                        Some(TranslatedStageOutcome::Translated(d)) => *d,
                         _ => unreachable!(),
                     }
                 } else {
                     match outcomes[work_idx].as_ref() {
-                        Some(TranslatedStageOutcome::Translated(d)) => d.clone(),
+                        Some(TranslatedStageOutcome::Translated(d)) => (**d).clone(),
                         _ => unreachable!(),
                     }
                 };
@@ -918,7 +920,7 @@ fn pack_manifest_into_map(
     state.manifest_duplicates_skipped += duplicates_skipped;
     state.total_blobs += unique_stages.len();
 
-    let outcomes: Vec<Option<TranslatedStageOutcome>> = run_parallel_indexed(
+    let mut outcomes: Vec<Option<TranslatedStageOutcome>> = run_parallel_indexed(
         &unique_stages,
         options.effective_jobs(),
         |_idx, prepared| {
@@ -941,9 +943,55 @@ fn pack_manifest_into_map(
         },
     );
 
-    // Missing varying values cannot be reconstructed by adding zero-filled outputs.
-    let missing_vs_params = collect_missing_vs_output_params(&manifest, &unique_stages, &outcomes)?;
-    reject_missing_vs_output_params(&missing_vs_params)?;
+    // Live missing values cannot be reconstructed by synthesizing zero-filled outputs.
+    let required_vs_params =
+        collect_missing_vs_output_params(&manifest, &unique_stages, &outcomes, true);
+    reject_missing_vs_output_params(&required_vs_params)?;
+
+    // Keep the upstream interface-only filler path for declared but statically unused inputs.
+    // WebGPU still requires matching declarations even when the fragment never reads a member.
+    let missing_vs_params =
+        collect_missing_vs_output_params(&manifest, &unique_stages, &outcomes, false);
+    if !missing_vs_params.is_empty() {
+        let patch_targets: Vec<(usize, &super::manifest::PreparedManifestStage, &BTreeSet<u8>)> =
+            unique_stages
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, prepared)| {
+                    if !matches!(
+                        outcomes[idx].as_ref(),
+                        Some(TranslatedStageOutcome::Translated(d))
+                            if d.stage == ShaderStage::Vertex && d.mesh_output.is_none()
+                    ) {
+                        return None;
+                    }
+                    missing_vs_params
+                        .get(&prepared.entry.code_identity)
+                        .map(|extra| (idx, prepared, extra))
+                })
+                .collect();
+
+        let patched_outcomes = run_parallel_indexed(
+            &patch_targets,
+            options.effective_jobs(),
+            |_i, &(_, prepared, extra_params)| {
+                translate_manifest_stage(
+                    &prepared.entry,
+                    &canonical_parent,
+                    options,
+                    None,
+                    Some(extra_params),
+                    false,
+                )
+            },
+            |_| false,
+        );
+        for (&(idx, _, _), patched_opt) in patch_targets.iter().zip(patched_outcomes.into_iter()) {
+            if let Some(patched @ TranslatedStageOutcome::Translated(_)) = patched_opt {
+                outcomes[idx] = Some(patched);
+            }
+        }
+    }
 
     for (prepared, outcome_opt) in unique_stages.into_iter().zip(outcomes.into_iter()) {
         let source_order = prepared.source_order;
@@ -1004,8 +1052,8 @@ fn pack_manifest_into_map(
 /// In strict mode (`options.best_effort == false`), any missing file, escaping symlink, FNV-1a
 /// mismatch, short blob, or translation/Naga failure returns an error. When
 /// `options.best_effort == true`, individual failing shaders are skipped and recorded in
-/// `summary.failures`. An unresolved or semantically incompatible paired interface rejects the
-/// whole manifest in either mode because the stage-keyed pack cannot safely encode that pairing.
+/// `summary.failures`. Missing outputs required by statically accessed fragment inputs reject
+/// the whole manifest in either mode; unused interface declarations retain compatibility filler.
 pub fn pack_rdna2_manifest(
     manifest_path: &Path,
     options: &Rdna2PackOptions,

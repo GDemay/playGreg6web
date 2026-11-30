@@ -14,7 +14,7 @@ use crate::binding_pack::{
 };
 use crate::convert::{ShaderStage, format_shader_hash};
 use crate::ir_opt::optimize_module;
-use crate::rdna2::{Rdna2Detail, Rdna2ExportTarget, analyze_instructions, decode_program, decode_vop3_interp_attr, vop3_is_interp_f16};
+use crate::rdna2::{Rdna2Detail, analyze_instructions, decode_program};
 use crate::rdna2_cfg::{BranchKind, ControlFlowGraph, structure_cfg};
 use crate::wave_emul::WGSL_SUBGROUPS_ENABLE;
 
@@ -22,9 +22,10 @@ use super::ir_state::{IrEmitter, MAX_WEBGPU_BIND_GROUPS};
 use super::isa_helpers::VertexInputMode;
 use super::plan::plan_program;
 use super::types::{
-    MAX_INTER_STAGE_LOCATIONS, MAX_MESH_ATTRIBUTES, RT_PRELUDE_VERSION, Rdna2BindingSummary, Rdna2TranslateError, Rdna2TranslateOptions,
+    RT_PRELUDE_VERSION, Rdna2BindingSummary, Rdna2TranslateError, Rdna2TranslateOptions,
     Rdna2WgslOutput, WgslBindingInfo, WgslVertexInputInfo,
 };
+use super::wgsl_compact::compact_wgsl_temp_names;
 
 /// Semantic-preserving post-Naga WGSL whitespace compaction:
 /// - Normalizes `\r\n` / `\r` line endings to LF (`\n`).
@@ -659,6 +660,56 @@ pub(super) fn module_uses_subgroups(module: &Module) -> bool {
             .any(|f| block_has_subgroup(&f.body))
 }
 
+/// Locations statically accessed by the optimized fragment entry point. Decoded interpolation
+/// instructions may be unreachable or their values may have been eliminated by optimization.
+fn used_fragment_input_locations(module: &Module, info: &naga::valid::ModuleInfo) -> Vec<u32> {
+    let mut locations = BTreeSet::new();
+    for (ep_index, ep) in module.entry_points.iter().enumerate() {
+        if ep.stage != naga::ShaderStage::Fragment {
+            continue;
+        }
+        let function_info = info.get_entry_point(ep_index);
+        for (handle, expression) in ep.function.expressions.iter() {
+            let naga::Expression::FunctionArgument(index) = *expression else {
+                continue;
+            };
+            if function_info[handle].ref_count == 0 {
+                continue;
+            }
+            let arg = &ep.function.arguments[index as usize];
+            if let Some(Binding::Location { location, .. }) = arg.binding {
+                locations.insert(location);
+            } else if let naga::TypeInner::Struct { ref members, .. } = module.types[arg.ty].inner {
+                let mut member_accesses = 0;
+                for (access, expression) in ep.function.expressions.iter() {
+                    if let naga::Expression::AccessIndex { base, index } = *expression
+                        && base == handle
+                    {
+                        member_accesses += 1;
+                        if function_info[access].ref_count > 0
+                            && let Some(Binding::Location { location, .. }) =
+                                members[index as usize].binding
+                        {
+                            locations.insert(location);
+                        }
+                    }
+                }
+                // A whole-struct use (for example, an argument to a helper) may consume any
+                // member. Retain every declared location unless member accesses account for
+                // all references to the entry-point argument.
+                if function_info[handle].ref_count > member_accesses {
+                    for member in members {
+                        if let Some(Binding::Location { location, .. }) = member.binding {
+                            locations.insert(location);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    locations.into_iter().collect()
+}
+
 /// Baseline WebGPU capabilities permitted during Naga validation.
 /// `SHADER_FLOAT16_IN_FLOAT32` enables core WGSL `pack2x16float`/`unpack2x16float`
 /// built-ins (no `enable f16;` extension required in WebGPU), and `CUBE_ARRAY_TEXTURES`
@@ -762,58 +813,6 @@ pub fn translate_rdna2_to_wgsl(
     let instructions = decode_program(bytes);
     let summary = analyze_instructions(bytes, &instructions);
     let plan = plan_program(&summary, &instructions, options);
-
-    // Shader stages must agree on location identity. Folding guest locations modulo the
-    // device limit aliases distinct live values; fail explicitly when no direct mapping
-    // exists. Mesh records use a separate, 15-attribute ABI and cannot carry location 15.
-    let mut interstage_locations = BTreeSet::new();
-    for inst in &instructions[..plan.active_inst_count] {
-        let location = match &inst.detail {
-            Rdna2Detail::Exp { target: Rdna2ExportTarget::Param(n), .. }
-                if plan.stage == ShaderStage::Vertex || plan.mesh_output.is_some() => Some(*n),
-            Rdna2Detail::Vintrp { attr, .. } if plan.stage == ShaderStage::Fragment => Some(*attr),
-            Rdna2Detail::Vop3 { op, src0, .. }
-                if plan.stage == ShaderStage::Fragment && vop3_is_interp_f16(*op) =>
-                    Some(decode_vop3_interp_attr(*src0).0),
-            _ => None,
-        };
-        if let Some(n) = location {
-            interstage_locations.insert(n);
-            let limit = if plan.mesh_output.is_some() { MAX_MESH_ATTRIBUTES as u8 }
-                        else { MAX_INTER_STAGE_LOCATIONS };
-            if n >= limit {
-                return Err(Rdna2TranslateError::UnsupportedInterstage(format!(
-                    "guest location {n} exceeds the supported {} range 0..{}",
-                    if plan.mesh_output.is_some() { "mesh output ABI" } else { "direct WGSL" },
-                    limit - 1,
-                )));
-            }
-        }
-    }
-    // Point-list pipelines consume one of the baseline 16 inter-stage variables for point size.
-    // The topology is not available during translation, so keep every produced stage legal for
-    // that baseline rather than generating a shader that later loses an unrepresentable draw.
-    if plan.stage == ShaderStage::Vertex {
-        for &n in &options.extra_vs_output_params {
-            if !interstage_locations.contains(&n) {
-                return Err(Rdna2TranslateError::UnsupportedInterstage(format!(
-                    "requested vertex output location {n} has no proven guest export"
-                )));
-            }
-            if n >= MAX_INTER_STAGE_LOCATIONS {
-                return Err(Rdna2TranslateError::UnsupportedInterstage(format!(
-                    "requested output location {n} exceeds the supported direct WGSL range 0..15"
-                )));
-            }
-            interstage_locations.insert(n);
-        }
-    }
-    if interstage_locations.len() > 15 {
-        return Err(Rdna2TranslateError::UnsupportedInterstage(format!(
-            "{} user locations exceed the topology-independent limit of 15",
-            interstage_locations.len()
-        )));
-    }
 
     let mut emitter = IrEmitter::new(&plan);
     let active = &instructions[..plan.active_inst_count];
@@ -940,9 +939,10 @@ pub fn translate_rdna2_to_wgsl(
     raw_wgsl.push('\n');
     raw_wgsl.push_str(&wgsl_body);
 
-    // Compact post-Naga indentation/blank lines, normalize line endings to LF, and enforce
+    // Compact post-Naga indentation/blank lines, normalize line endings to LF, compact Naga's
+    // anonymous `_e<digits>` temp names into shorter collision-free WGSL identifiers, and enforce
     // unconditional post-emit WGSL structural checks.
-    let wgsl = compact_wgsl_whitespace(&raw_wgsl);
+    let wgsl = compact_wgsl_temp_names(&compact_wgsl_whitespace(&raw_wgsl));
     validate_emitted_wgsl_structure_with_options(&wgsl, &entry_point, uses_subgroups)?;
 
     // When `naga/wgsl-in` is active (unit tests), additionally round-trip parse & validate the
@@ -1228,6 +1228,7 @@ fn pg6_bvh_intersect(desc: vec4<u32>, node: vec2<u32>, extent: f32, origin: vec3
                     components: attr.components,
                     component_type: attr.component_type,
                     fetch_format: attr.fetch_format,
+                    positional: attr.positional,
                 })
             })
             .collect()
@@ -1279,6 +1280,7 @@ fn pg6_bvh_intersect(desc: vec4<u32>, node: vec2<u32>, extent: f32, origin: vec3
         atomic64: plan.atomic64,
         uses_subgroups,
         binding_summary,
+        active_fragment_input_locations: used_fragment_input_locations(&module, &module_info),
         binding_pack,
         ir_opt,
     })

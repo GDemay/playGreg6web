@@ -512,14 +512,10 @@ fn handles_empty_truncated_misaligned_and_fuzz_inputs_without_panicking() {
                 stage,
                 ..Rdna2TranslateOptions::default()
             };
-            match translate_rdna2_to_wgsl(&fuzz, &opts) {
-                Ok(out) => {
-                    assert!(out.naga_validated);
-                    assert_naga_wgsl_valid(&out.wgsl);
-                }
-                Err(Rdna2TranslateError::UnsupportedInterstage(_)) => {},
-                Err(e) => panic!("unexpected translation failure for fuzz bytes: {e}"),
-            }
+            let out = translate_rdna2_to_wgsl(&fuzz, &opts)
+                .expect("arbitrary fuzz bytes must still produce Naga-valid WGSL");
+            assert!(out.naga_validated);
+            assert_naga_wgsl_valid(&out.wgsl);
         }
     }
 }
@@ -575,6 +571,10 @@ fn translates_compute_shader_with_barrier_image_load_dynamic_smem_and_vop3p() {
     let vop3p_dot_w0 = (0b110011u32 << 26) | (0x13u32 << 16) | (1 << 15) | 7;
     let vop3p_dot_w1 = ((256u32 + 6) << 18) | ((256u32 + 5) << 9) | (256u32 + 4);
     words.extend_from_slice(&[vop3p_dot_w0, vop3p_dot_w1]);
+    // Observe v7 via LDS (`ds_write_b32`) so dead-store elimination retains `dot(...)`.
+    let ds_write_w0 = (0b110110u32 << 26) | (0x0Du32 << 18);
+    let ds_write_w1 = 7u32 << 8; // addr=v0, data0=v7
+    words.extend_from_slice(&[ds_write_w0, ds_write_w1]);
     words.push(enc_sopp(0x0A, 0)); // s_barrier
     words.push(enc_sopp(0x01, 0)); // s_endpgm
 

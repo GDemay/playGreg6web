@@ -213,9 +213,7 @@ fn finalize_streaming_pack(
                                 .saturating_mul(PACK_ENTRY_BYTES as u64),
                         )
                         .saturating_add(all_wgsl);
-                    if max_pack <= v1_limit && all_v1_size <= v1_limit {
-                        (max_pack, PACK_ENTRY_BYTES as u64)
-                    } else if all_v1_size <= v1_limit {
+                    if all_v1_size <= v1_limit {
                         (max_pack, PACK_ENTRY_BYTES as u64)
                     } else {
                         (max_pack, PACK_ENTRY_BYTES_V2 as u64)
@@ -370,13 +368,24 @@ fn finalize_streaming_pack(
     )?;
 
     let mut entry_summaries = Vec::with_capacity(selected_by_hash.len());
+    let mut spill_pos: u64 = 0;
     for (hash, cand) in selected_by_hash {
-        spill_reader
-            .seek(SeekFrom::Start(cand.spill_offset))
-            .map_err(|e| {
-                Rdna2PackError::Io(format!("failed to seek spill payload: {}", e.kind()))
-            })?;
+        if cand.spill_offset != spill_pos {
+            let delta = i128::from(cand.spill_offset) - i128::from(spill_pos);
+            if let Ok(rel) = i64::try_from(delta) {
+                spill_reader.seek_relative(rel).map_err(|e| {
+                    Rdna2PackError::Io(format!("failed to seek spill payload: {}", e.kind()))
+                })?;
+            } else {
+                spill_reader
+                    .seek(SeekFrom::Start(cand.spill_offset))
+                    .map_err(|e| {
+                        Rdna2PackError::Io(format!("failed to seek spill payload: {}", e.kind()))
+                    })?;
+            }
+        }
         stream.write_entry_from_reader(hash, cand.stage, cand.wgsl_len, &mut spill_reader)?;
+        spill_pos = cand.spill_offset.saturating_add(u64::from(cand.wgsl_len));
         entry_summaries.push(cand.entry_summary);
     }
 
@@ -478,7 +487,7 @@ fn stream_blobs_into_spill(
     state.next_source_order = state.next_source_order.saturating_add(blobs.len());
 
     let mut order: Vec<usize> = (0..blobs.len()).collect();
-    order.sort_by(|&a, &b| {
+    order.sort_unstable_by(|&a, &b| {
         blobs[a]
             .name
             .cmp(&blobs[b].name)
@@ -491,7 +500,7 @@ fn stream_blobs_into_spill(
         let mut chunk_candidates: Vec<BlobCandidate<'_>> = Vec::with_capacity(chunk.len());
         let mut unique_tasks: Vec<BlobTranslateTask<'_>> = Vec::new();
         let mut task_uses: Vec<usize> = Vec::new();
-        let mut dedup_map: BTreeMap<(u64, u8), Vec<usize>> = BTreeMap::new();
+        let mut dedup_map: HashMap<(u64, u8), Vec<usize>> = HashMap::with_capacity(chunk.len());
 
         for &idx in chunk {
             let blob = &blobs[idx];
@@ -611,12 +620,12 @@ fn stream_blobs_into_spill(
                     }
                     let data = if remaining_uses == 0 {
                         match outcomes[work_idx].take() {
-                            Some(TranslatedStageOutcome::Translated(d)) => d,
+                            Some(TranslatedStageOutcome::Translated(d)) => *d,
                             _ => unreachable!(),
                         }
                     } else {
                         match outcomes[work_idx].as_ref() {
-                            Some(TranslatedStageOutcome::Translated(d)) => d.clone(),
+                            Some(TranslatedStageOutcome::Translated(d)) => (**d).clone(),
                             _ => unreachable!(),
                         }
                     };
@@ -674,6 +683,7 @@ fn stream_manifest_into_spill(
     let track_interstage = !manifest.pipelines.is_empty();
     let mut vs_interstage: HashMap<u64, StageInterstageMeta> = HashMap::new();
     let mut ps_interstage: HashMap<u64, StageInterstageMeta> = HashMap::new();
+    let mut active_ps_interstage: HashMap<u64, StageInterstageMeta> = HashMap::new();
 
     let chunk_size = batch_size.max(1);
     for chunk in unique_stages.chunks(chunk_size) {
@@ -750,6 +760,13 @@ fn stream_manifest_into_spill(
                                 );
                             }
                             ShaderStage::Fragment => {
+                                active_ps_interstage.insert(
+                                    entry.code_identity,
+                                    StageInterstageMeta {
+                                        locations: data.active_input_locations.clone(),
+                                        params: data.ps_inputs.clone(),
+                                    },
+                                );
                                 ps_interstage.insert(
                                     entry.code_identity,
                                     StageInterstageMeta {
@@ -767,16 +784,78 @@ fn stream_manifest_into_spill(
                         state.manifest_duplicates_skipped += 1;
                         continue;
                     }
-                    state.record_spilled(pack_key, source_order, data, options)?;
+                    state.record_spilled(pack_key, source_order, *data, options)?;
                 }
             }
         }
     }
 
     if track_interstage {
+        let required_vs_params = collect_missing_vs_output_params_from_meta(
+            &manifest,
+            &vs_interstage,
+            &active_ps_interstage,
+        );
+        reject_missing_vs_output_params(&required_vs_params)?;
+        // Only declared, statically unused inputs can need filler after the active check.
         let missing_vs_params =
-            collect_missing_vs_output_params_from_meta(&manifest, &vs_interstage, &ps_interstage)?;
-        reject_missing_vs_output_params(&missing_vs_params)?;
+            collect_missing_vs_output_params_from_meta(&manifest, &vs_interstage, &ps_interstage);
+        if !missing_vs_params.is_empty() {
+            let patch_targets: Vec<(&super::manifest::PreparedManifestStage, &std::collections::BTreeSet<u8>)> =
+                unique_stages
+                    .iter()
+                    .filter_map(|prepared| {
+                        let entry = &prepared.entry;
+                        if entry.stage != ShaderStage::Vertex
+                            || entry.is_mesh
+                            || !vs_interstage.contains_key(&entry.code_identity)
+                        {
+                            return None;
+                        }
+                        missing_vs_params
+                            .get(&entry.code_identity)
+                            .map(|extra| (prepared, extra))
+                    })
+                    .collect();
+
+            for patch_chunk in patch_targets.chunks(chunk_size) {
+                let patched_outcomes = run_parallel_indexed(
+                    patch_chunk,
+                    options.effective_jobs(),
+                    |_idx, &(prepared, extra_params)| {
+                        translate_manifest_stage(
+                            &prepared.entry,
+                            &canonical_parent,
+                            options,
+                            None,
+                            Some(extra_params),
+                            false,
+                        )
+                    },
+                    |_| false,
+                );
+                let batch_wgsl_bytes: usize = patched_outcomes
+                    .iter()
+                    .filter_map(|o| match o {
+                        Some(TranslatedStageOutcome::Translated(d)) => Some(d.wgsl.len()),
+                        _ => None,
+                    })
+                    .sum();
+                state.peak_batch_wgsl_bytes = state.peak_batch_wgsl_bytes.max(batch_wgsl_bytes);
+                for (&(prepared, _), outcome_opt) in
+                    patch_chunk.iter().zip(patched_outcomes.into_iter())
+                {
+                    if let Some(TranslatedStageOutcome::Translated(data)) = outcome_opt {
+                        state.record_spilled(
+                            prepared.entry.code_identity,
+                            prepared.source_order,
+                            *data,
+                            options,
+                        )?;
+                    }
+                }
+            }
+        }
     }
 
     Ok(())
