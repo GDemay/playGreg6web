@@ -1378,7 +1378,7 @@ function createWorkerBootInitPayloads(msg = {}) {
   return {
     ioInit: Object.assign({ init: true, dataBase: msg.dataBase }, bootFields),
     gpuInit: Object.assign(
-      { init: true, canvas: msg.canvas, width: msg.width, height: msg.height },
+      { init: true, canvas: msg.canvas, width: msg.width, height: msg.height, memoryProfile: msg.memoryProfile },
       bootFields,
     ),
   };
