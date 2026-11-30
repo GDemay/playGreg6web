@@ -1961,12 +1961,12 @@ class TestServeLocalRangeFastpath(unittest.TestCase):
                     except PermissionError:
                         self.skipTest("filesystem cannot replace a file while it is open")
                     new_request = executor.submit(self._request, "GET", url)
+                    status, headers, new_body = new_request.result(timeout=3)
+                    self.assertEqual(status, 200)
+                    self.assertEqual(json.loads(new_body)["stages"]["0x0000000000000001"]["vs_outputs"][0]["location"], 1)
                 finally:
                     release.set()
                 old_status, old_headers, old_body = old_request.result(timeout=5)
-                status, headers, new_body = new_request.result(timeout=5)
-                self.assertEqual(status, 200)
-                self.assertEqual(json.loads(new_body)["stages"]["0x0000000000000001"]["vs_outputs"][0]["location"], 1)
         self.assertEqual(old_status, 200)
         old_location = json.loads(old_body)["stages"]["0x0000000000000001"]["vs_outputs"][0]["location"]
         self.assertIn(old_location, (0, 1))
@@ -2014,7 +2014,11 @@ class TestServeLocalRangeFastpath(unittest.TestCase):
                                st_mtime_ns=st.st_mtime_ns, st_ctime_ns=st.st_ctime_ns,
                                st_mode=st.st_mode)
         cache = serve_local._InterstageSidecarCache()
-        with mock.patch.object(serve_local.os, "fstat", return_value=fake):
+        original_stat = Path.stat
+        def stat_without_identity(path, *args, **kwargs):
+            return fake if path == reflect else original_stat(path, *args, **kwargs)
+        with mock.patch.object(Path, "stat", stat_without_identity), \
+             mock.patch.object(serve_local.os, "fstat", return_value=fake):
             first, _ = cache.get_or_build(reflect)
             reflect.write_text(document(1), encoding="utf-8")
             second, _ = cache.get_or_build(reflect)
@@ -2023,6 +2027,8 @@ class TestServeLocalRangeFastpath(unittest.TestCase):
         self.assertEqual(cache.stats()["entries"], 0)
 
     def test_interstage_concurrent_waiters_do_not_open_source(self) -> None:
+        if not serve_local._INTERSTAGE_METADATA_CACHE_RELIABLE:
+            self.skipTest("Windows uses the uncached, globally bounded path")
         reflect = self.data_root / "waiters.reflect.json"
         reflect.write_text(json.dumps({"schema": "playgta6-stage-reflection", "stages": {
             "0x1": {"stage": "vertex", "vs_outputs": [{"semantic_reg": 0, "location": 0}]}}}), encoding="utf-8")
@@ -2062,6 +2068,81 @@ class TestServeLocalRangeFastpath(unittest.TestCase):
                     release.set()
                 results = [request.result(timeout=10) for request in requests]
         self.assertTrue(all(value == results[0] for value in results))
+
+    def test_interstage_global_read_limit_covers_distinct_paths(self) -> None:
+        paths = [self.data_root / f"bounded-{i}.reflect.json" for i in range(12)]
+        document = json.dumps({"schema": "playgta6-stage-reflection", "stages": {}})
+        for path in paths:
+            path.write_text(document, encoding="utf-8")
+        cache = serve_local._InterstageSidecarCache()
+        extractor = serve_local.extract_interstage_sidecar_bytes
+        cap = serve_local.MAX_CONCURRENT_INTERSTAGE_READS
+        entered_cap, release, above_cap = threading.Event(), threading.Event(), threading.Event()
+        lock = threading.Lock()
+        active = maximum = 0
+        def blocked_extract(source):
+            nonlocal active, maximum
+            with lock:
+                active += 1
+                maximum = max(maximum, active)
+                if active == cap:
+                    entered_cap.set()
+                if active > cap:
+                    above_cap.set()
+            try:
+                if not release.wait(10):
+                    raise TimeoutError("global read-limit test timed out")
+                return extractor(source)
+            finally:
+                with lock:
+                    active -= 1
+        with mock.patch.object(serve_local, "_INTERSTAGE_METADATA_CACHE_RELIABLE", False), \
+             mock.patch.object(serve_local, "extract_interstage_sidecar_bytes", side_effect=blocked_extract):
+            with concurrent.futures.ThreadPoolExecutor(max_workers=len(paths)) as executor:
+                requests = [executor.submit(cache.get_or_build, path) for path in paths]
+                try:
+                    self.assertTrue(entered_cap.wait(5))
+                    self.assertFalse(above_cap.wait(0.5), "source reads exceeded global limit")
+                finally:
+                    release.set()
+                outputs = [request.result(timeout=10)[0] for request in requests]
+        self.assertEqual(maximum, cap)
+        self.assertTrue(all(output == outputs[0] for output in outputs))
+
+    def test_interstage_windows_burst_progresses_without_unsafe_sharing(self) -> None:
+        reflect = self.data_root / "windows-burst.reflect.json"
+        reflect.write_text(json.dumps({"schema": "playgta6-stage-reflection", "stages": {}}), encoding="utf-8")
+        cache = serve_local._InterstageSidecarCache()
+        extractor = serve_local.extract_interstage_sidecar_bytes
+        first_entered, other_finished, release = threading.Event(), threading.Event(), threading.Event()
+        lock = threading.Lock()
+        calls = 0
+        def blocked_first(source):
+            nonlocal calls
+            with lock:
+                calls += 1
+                first = calls == 1
+            if first:
+                first_entered.set()
+                if not release.wait(10):
+                    raise TimeoutError("Windows burst test timed out")
+            result = extractor(source)
+            if not first:
+                other_finished.set()
+            return result
+        with mock.patch.object(serve_local, "_INTERSTAGE_METADATA_CACHE_RELIABLE", False), \
+             mock.patch.object(serve_local, "extract_interstage_sidecar_bytes", side_effect=blocked_first):
+            with concurrent.futures.ThreadPoolExecutor(max_workers=8) as executor:
+                requests = [executor.submit(cache.get_or_build, reflect) for _ in range(8)]
+                try:
+                    self.assertTrue(first_entered.wait(5))
+                    self.assertTrue(other_finished.wait(5), "later request stalled behind blocked parse")
+                finally:
+                    release.set()
+                outputs = [request.result(timeout=10)[0] for request in requests]
+        self.assertEqual(calls, 8)
+        self.assertTrue(all(output == outputs[0] for output in outputs))
+        self.assertEqual(cache.stats()["entries"], 0)
 
     def test_interstage_windows_mode_reparses_same_inode_same_mtime(self) -> None:
         shaders_dir = self.data_root / "shaders"
