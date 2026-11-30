@@ -7,6 +7,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -950,6 +951,14 @@ void test_shader_pack_v3_inspection() {
     bad(56, 64); // overlap
     bad(64, 0xff); // malformed UTF-8
     bad(52, 0); // empty diagnostic
+    { auto invalid = b; put64(invalid, 56, UINT64_MAX);
+      CHECK(!inspect_shader_pack_v3(invalid.data(), invalid.size(), &out, &err)); }
+    { auto invalid = b; put32(invalid, 52, 4097);
+      CHECK(!inspect_shader_pack_v3(invalid.data(), invalid.size(), &out, &err)); }
+    { auto invalid = b; put32(invalid, 28, 0); put64(invalid, 32, 66);
+      CHECK(!inspect_shader_pack_v3(invalid.data(), invalid.size(), &out, &err)); }
+    { auto boundary = b; put32(boundary, 28, 0); put64(boundary, 32, 65);
+      CHECK(inspect_shader_pack_v3(boundary.data(), boundary.size(), &out, &err)); }
     CHECK(!inspect_shader_pack_v3(b.data(), 63, &out, &err));
     for (uint32_t version : {1u, 2u}) {
         const size_t eb = version == 1 ? 20 : 24;
