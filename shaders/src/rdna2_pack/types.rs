@@ -205,6 +205,8 @@ pub struct Rdna2PackOptions {
     pub pack_version: PackVersion,
     /// When `true`, skip individual shaders that fail I/O, hash verification, size checks, or
     /// translation/Naga validation and record them in `summary.failures` instead of aborting.
+    /// Missing outputs required by active fragment inputs reject the whole manifest.
+    /// Declared but unused inputs retain zero-filled interface compatibility outputs.
     pub best_effort: bool,
     /// Optional per-stage WGSL UTF-8 byte limit. When `Some(limit)`, any translated stage whose
     /// WGSL UTF-8 byte length exceeds `limit` is skipped cleanly instead of packed and counted in
@@ -265,6 +267,10 @@ pub struct Rdna2PackEntrySummary {
     pub raw_address: bool,
     pub atomic64: bool,
     pub binding_pack: BindingPackStats,
+    /// See [`crate::rdna2_to_wgsl::Rdna2WgslOutput::barriers_split`].
+    pub barriers_split: usize,
+    /// See [`crate::rdna2_to_wgsl::Rdna2WgslOutput::barriers_dropped`].
+    pub barriers_dropped: usize,
 }
 
 /// Strictly sanitized record of an individual shader that failed packing (zero host paths,
@@ -304,6 +310,13 @@ pub struct Rdna2PackSummary {
     pub compute_packed: usize,
     /// Subset of `compute_packed` entries that are mesh-to-compute translations (`mesh_output.is_some()`).
     pub mesh_compute_packed: usize,
+    /// Packed stages with at least one branch-paired `s_barrier` hoisted out of divergent flow.
+    pub barrier_split_stages: usize,
+    /// Packed stages that skipped at least one `s_barrier` not proven workgroup-uniform
+    /// (warning; `--strict-barriers` rejects these stages instead).
+    pub barrier_unproven_stages: usize,
+    /// Total `s_barrier`s skipped across `barrier_unproven_stages`.
+    pub barriers_dropped: usize,
     pub pack_bytes: usize,
     pub binding_limits: PackBindingLimitSummary,
     pub entries: Vec<Rdna2PackEntrySummary>,

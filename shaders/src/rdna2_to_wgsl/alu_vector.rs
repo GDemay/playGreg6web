@@ -2208,7 +2208,17 @@ impl IrEmitter {
             //   funnel shift right of (src0:src1) by (src2 & 31) bits or ((src2 & 3) * 8) bits
             0x14E | 0x14F => {
                 let hi = self.read_src_u32(src0, literal);
-                let lo = self.read_src_u32(src1, literal);
+                let mut lo = self.read_src_u32(src1, literal);
+                // On RDNA2 these VOP3 source modifiers operate on the sign
+                // bit even though alignment treats the operand as raw bits.
+                if abs1 {
+                    let mask = self.lit_u32(0x7fff_ffff);
+                    lo = self.emit_bin(BinaryOperator::And, lo, mask);
+                }
+                if neg1 {
+                    let sign = self.lit_u32(0x8000_0000);
+                    lo = self.emit_bin(BinaryOperator::ExclusiveOr, lo, sign);
+                }
                 let sh_raw = self.read_src_u32(src2, literal);
                 let mask31 = self.lit_u32(31);
                 let sh = if op == 0x14E {

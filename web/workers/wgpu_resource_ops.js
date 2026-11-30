@@ -150,6 +150,7 @@
   const DEFAULT_OVERSIZED_RT_RECLAIM_IDLE_FRAMES = 2;
   const DEFAULT_OVERSIZED_RT_RECLAIM_INTERVAL_FRAMES = 2;
   const DEFAULT_MAX_WGSL_COMPILE_BYTES = 256 * 1024;
+  const DEFAULT_MAX_GRAPHICS_WGSL_COMPILE_BYTES = 2 * 1024 * 1024;
   const DEFAULT_MAX_CONCURRENT_SHADER_COMPILES = 1;
   const DEFAULT_SHADER_COMPILE_SLICE_BUDGET_MS = 8;
   const DEFAULT_SHADER_COMPILE_INFO_TIMEOUT_MS = 5000;
@@ -851,8 +852,230 @@
       this._defaultMaxDirectWriteChunkBytes = 4 * 1024 * 1024;
       this._defaultMaxDirectWriteTextureChunkBytes = 2 * 1024 * 1024;
       this._fallbackWriteScratch = null;
+      this._sharedWriteBufferQueue = null;
+      this._sharedWriteBufferSupported = null;
+      this._directSharedWriteBufferCalls = 0;
+      this._sharedWriteBufferFallbackCount = 0;
+      this._pendingEncoderTextureWrites = typeof WeakMap === 'function' ? new WeakMap() : null;
+      this._queuedCopyTextures = new Set();
       this._bindGroupMetaRefs = typeof WeakMap === 'function' ? new WeakMap() : null;
       this._bindGroupMetaOwnedDeps = typeof WeakMap === 'function' ? new WeakMap() : null;
+    }
+
+    /**
+     * Record a pending GPU detile / staged texture write on `encoder` so subsequent direct
+     * `queue.writeTexture` calls to the same texture flush `encoder` first (#2543).
+     */
+    recordPendingEncoderTextureWrite(processor, encoder, texture) {
+      if (!encoder || !texture) {
+        return;
+      }
+      const helper = processor && processor._stagingHelper;
+      if (helper && typeof helper.recordPendingEncoderTextureWrite === 'function') {
+        helper.recordPendingEncoderTextureWrite(encoder, texture);
+        return;
+      }
+      if (!this._pendingEncoderTextureWrites) {
+        return;
+      }
+      let set = this._pendingEncoderTextureWrites.get(encoder);
+      if (!set) {
+        set = typeof WeakSet === 'function' ? new WeakSet() : new Set();
+        this._pendingEncoderTextureWrites.set(encoder, set);
+      }
+      set.add(texture);
+    }
+
+    /**
+     * Check whether `encoder` has a pending GPU detile or staged texture write for `texture`.
+     */
+    hasPendingEncoderTextureWrite(processor, encoder, texture) {
+      if (!encoder || !texture) {
+        return false;
+      }
+      const helper = processor && processor._stagingHelper;
+      if (helper && typeof helper.hasPendingEncoderTextureWrite === 'function') {
+        if (helper.hasPendingEncoderTextureWrite(encoder, texture)) {
+          return true;
+        }
+      }
+      if (!this._pendingEncoderTextureWrites) {
+        return false;
+      }
+      const set = this._pendingEncoderTextureWrites.get(encoder);
+      return Boolean(set && set.has(texture));
+    }
+
+    /**
+     * Clear tracked pending texture writes for a flushed/consumed `encoder`.
+     */
+    clearPendingEncoderTextureWrites(processor, encoder) {
+      const helper = processor && processor._stagingHelper;
+      if (helper && typeof helper.clearPendingEncoderTextureWrites === 'function') {
+        helper.clearPendingEncoderTextureWrites(encoder);
+      }
+      if (encoder && this._pendingEncoderTextureWrites) {
+        this._pendingEncoderTextureWrites.delete(encoder);
+      }
+    }
+
+    /**
+     * Check whether a queued `CopyTexture` command in `processor._passCommands` references `texture`.
+     */
+    hasQueuedCopyTexture(texture) {
+      return this._queuedCopyTextures.size > 0 && Boolean(texture && this._queuedCopyTextures.has(texture));
+    }
+
+    /**
+     * Clear queued `CopyTexture` texture tracking when `_passCommands` is flushed or reset.
+     */
+    clearQueuedCopyTextures() {
+      if (this._queuedCopyTextures.size > 0) {
+        this._queuedCopyTextures.clear();
+      }
+    }
+
+    /**
+     * Reset device-bound probe caches, scratch buffers, and pending tracking on device loss/destroy.
+     */
+    resetForDeviceLoss() {
+      this._fallbackWriteScratch = null;
+      this._sharedWriteBufferQueue = null;
+      this._sharedWriteBufferSupported = null;
+      this._pendingEncoderTextureWrites = typeof WeakMap === 'function' ? new WeakMap() : null;
+      this._queuedCopyTextures.clear();
+    }
+
+    /**
+     * Stage a `WriteTexture` into a temporary COPY_SRC GPUBuffer and enqueue `copyBufferToTexture`
+     * onto `processor._passCommands` so it executes strictly AFTER an earlier queued `CopyTexture`
+     * touching the same texture in stream order.
+     */
+    enqueueOrderedWriteTexture(processor, texture, rawData, params) {
+      if (
+        !processor ||
+        !processor.device ||
+        typeof processor.device.createBuffer !== 'function' ||
+        !processor.device.queue ||
+        typeof processor.device.queue.writeBuffer !== 'function' ||
+        !Array.isArray(processor._passCommands) ||
+        !texture ||
+        !rawData ||
+        !params
+      ) {
+        return false;
+      }
+      const src =
+        rawData instanceof Uint8Array
+          ? rawData
+          : ArrayBuffer.isView(rawData)
+            ? new Uint8Array(rawData.buffer, rawData.byteOffset, rawData.byteLength)
+            : new Uint8Array(rawData);
+      const width = Math.max(0, params.width | 0);
+      const height = Math.max(0, params.height | 0);
+      const depthOrArrayLayers = Math.max(1, params.depthOrArrayLayers | 0);
+      if (width === 0 || height === 0 || src.byteLength === 0) {
+        return false;
+      }
+      const mipLevel = Math.max(0, params.mipLevel | 0);
+      const originX = Math.max(0, params.originX | 0);
+      const originY = Math.max(0, params.originY | 0);
+      const originZ = Math.max(0, params.originZ | 0);
+      const aspect = params.aspect || 'all';
+
+      const fmtKey =
+        typeof params.format === 'string' && params.format.length > 0
+          ? params.format.trim().toLowerCase()
+          : texture && typeof texture.format === 'string'
+            ? texture.format.trim().toLowerCase()
+            : '';
+      const isBlock = (this._textureBlockFormatBytes[fmtKey] || 0) > 0;
+      const bw = isBlock ? 4 : 1;
+      const bh = isBlock ? 4 : 1;
+      const bpb = this._textureBlockFormatBytes[fmtKey] || this._textureFormatBpp[fmtKey] || 4;
+      const blocksX = Math.ceil(width / bw);
+      const blocksY = Math.ceil(height / bh);
+      const tightRowBytes = blocksX * bpb;
+      const srcBytesPerRow =
+        typeof params.bytesPerRow === 'number' && params.bytesPerRow > 0
+          ? params.bytesPerRow
+          : tightRowBytes;
+      const srcRowsPerImage =
+        typeof params.rowsPerImage === 'number' && params.rowsPerImage > 0
+          ? params.rowsPerImage
+          : blocksY;
+      const alignedBytesPerRow = Math.ceil(Math.max(1, tightRowBytes) / 256) * 256;
+      const totalRows = blocksY * depthOrArrayLayers;
+      const totalBytes = alignedBytesPerRow * totalRows;
+      const bufSize = Math.ceil(Math.max(4, totalBytes) / 4) * 4;
+
+      const srcOffsetBase = typeof params.offset === 'number' && params.offset > 0 ? params.offset : 0;
+      const availBytes = Math.max(0, src.byteLength - srcOffsetBase);
+      let stagedBytes;
+      if (
+        srcBytesPerRow === alignedBytesPerRow &&
+        srcRowsPerImage === blocksY &&
+        availBytes >= totalBytes &&
+        !(typeof SharedArrayBuffer !== 'undefined' && src.buffer instanceof SharedArrayBuffer)
+      ) {
+        stagedBytes =
+          srcOffsetBase === 0 && src.byteLength === totalBytes
+            ? src
+            : src.subarray(srcOffsetBase, srcOffsetBase + totalBytes);
+      } else {
+        stagedBytes = new Uint8Array(totalBytes);
+        for (let z = 0; z < depthOrArrayLayers; z += 1) {
+          for (let y = 0; y < blocksY; y += 1) {
+            const srcRowOff = srcOffsetBase + (z * srcRowsPerImage + y) * srcBytesPerRow;
+            const dstRowOff = (z * blocksY + y) * alignedBytesPerRow;
+            const copyLen = Math.min(tightRowBytes, Math.max(0, src.byteLength - srcRowOff));
+            if (copyLen > 0) {
+              stagedBytes.set(src.subarray(srcRowOff, srcRowOff + copyLen), dstRowOff);
+            }
+          }
+        }
+      }
+
+      const stagingBuffer = processor.device.createBuffer({
+        label: 'playgta6-ordered-write-texture-staging',
+        size: bufSize,
+        usage: BUFFER_USAGE.COPY_SRC | BUFFER_USAGE.COPY_DST,
+      });
+      this._writeBufferChunkedDirect(processor, stagingBuffer, 0, stagedBytes);
+      if (typeof processor._deferGpuDestroy === 'function') {
+        processor._deferGpuDestroy(stagingBuffer, bufSize);
+      }
+
+      const copySrc = {
+        buffer: stagingBuffer,
+        offset: 0,
+        bytesPerRow: alignedBytesPerRow,
+        rowsPerImage: blocksY,
+      };
+      const copyDst = {
+        texture,
+        mipLevel,
+        origin: { x: originX, y: originY, z: originZ },
+        aspect,
+      };
+      const copySize = {
+        width,
+        height,
+        depthOrArrayLayers,
+      };
+      processor._passCommands.push({
+        type: 'copyBufferToTexture',
+        _wgpuMeta: { kind: 'OrderedWriteTexture' },
+        run: (pc) => {
+          if (pc && typeof pc.endPass === 'function') {
+            pc.endPass();
+          }
+          if (pc && pc.encoder && typeof pc.encoder.copyBufferToTexture === 'function') {
+            pc.encoder.copyBufferToTexture(copySrc, copyDst, copySize);
+          }
+        },
+      });
+      return true;
     }
 
     _getMaxDirectWriteChunkBytes(processor) {
@@ -963,6 +1186,28 @@
       if (!isShared && rem === 0) {
         queue.writeBuffer(buffer, dstOffset, dataView);
         return 1;
+      }
+      // #2153: Direct zero-copy SharedArrayBuffer queue.writeBuffer on modern WebGPU queues
+      // with automatic one-time per-queue TypeError probe fallback to bounded reusable scratch.
+      if (isShared && rem === 0) {
+        if (queue !== this._sharedWriteBufferQueue) {
+          this._sharedWriteBufferQueue = queue;
+          this._sharedWriteBufferSupported = null;
+        }
+        if (this._sharedWriteBufferSupported !== false) {
+          try {
+            queue.writeBuffer(buffer, dstOffset, dataView);
+            this._sharedWriteBufferSupported = true;
+            this._directSharedWriteBufferCalls += 1;
+            return 1;
+          } catch (error) {
+            if (!(error instanceof TypeError) && (!error || error.name !== 'TypeError')) {
+              throw error;
+            }
+            this._sharedWriteBufferSupported = false;
+            this._sharedWriteBufferFallbackCount += 1;
+          }
+        }
       }
       const alignedLen = rem === 0 ? dataLen : dataLen + (4 - rem);
       const scratch = this._acquireBoundedScratch(processor, alignedLen, chunkMax);
@@ -2084,6 +2329,11 @@
         processor._invalidateBindGroupReuseFor(`buf:${id}`, existing);
         this._pruneBindGroupMetaForResource(processor, `buf:${id}`, existing);
         this._dropShadowBufferIfNotReplaying(processor, id);
+        const rsExt =
+          processor.extension || processor.renderStateProcessor || processor._renderStatePackets || null;
+        if (rsExt && typeof rsExt.invalidatePaddedBuffersForSource === 'function') {
+          rsExt.invalidatePaddedBuffersForSource(id);
+        }
         const meta = processor._bufferMeta.get(id);
         const trackedBytes =
           meta && typeof meta.byteSize === 'number' && meta.byteSize > 0 ? meta.byteSize : 0;
@@ -2152,9 +2402,16 @@
     handleCreateBuffer(processor, view, payloadOffset) {
       const id = view.getUint32(payloadOffset, true);
       const usage = view.getUint32(payloadOffset + 4, true);
-      const effectiveUsage = normalizeGuestBufferUsage(usage);
+      let effectiveUsage = normalizeGuestBufferUsage(usage);
       const byteSize = Number(view.getBigUint64(payloadOffset + 8, true));
       const safeBytes = Number.isFinite(byteSize) && byteSize > 0 ? Math.trunc(byteSize) : 0;
+      // Mirror Native Dawn #2227/#2226 when enabled on the live browser worker: non-mappable
+      // STORAGE buffers gain UNIFORM|COPY_SRC and UNIFORM buffers gain COPY_SRC so storage-backed
+      // CBVs bind cleanly and undersized CBVs can be zero-pad copied instead of all-zero dummies.
+      // normalizeGuestBufferUsage already covers the STORAGE case unconditionally.
+      if (processor._promoteStorageBufferUniform === true && (usage & 0x03) === 0 && (usage & 0x40) !== 0) {
+        effectiveUsage = (effectiveUsage | 0x04) >>> 0;
+      }
       processor._destroyBufferIfPresent(id);
       const buffer = processor.device.createBuffer({
         size: byteSize,
@@ -2197,6 +2454,17 @@
         processor._stagingHelper.writeBuffer(processor, buffer, dstOffset, data);
       } else {
         this._writeBufferChunkedDirect(processor, buffer, dstOffset, data);
+      }
+      // Keep zero-padded CBV/storage twins live across per-frame WriteBuffer updates.
+      const rsExt =
+        processor.extension || processor.renderStateProcessor || processor._renderStatePackets || null;
+      if (
+        rsExt &&
+        rsExt._paddedBuffersBySourceId &&
+        rsExt._paddedBuffersBySourceId.size > 0 &&
+        typeof rsExt.syncPaddedBuffersForWrite === 'function'
+      ) {
+        rsExt.syncPaddedBuffersForWrite(id, dstOffset, data);
       }
     }
 
@@ -2698,6 +2966,18 @@
       }
     }
 
+    _getMaxWgslCompileBytesForStage(processor, stage) {
+      const isGraphicsStage = stage === SHADER_STAGE.VERTEX || stage === SHADER_STAGE.FRAGMENT;
+      if (
+        isGraphicsStage &&
+        typeof processor._maxGraphicsWgslCompileBytes === 'number' &&
+        processor._maxGraphicsWgslCompileBytes >= 0
+      ) {
+        return processor._maxGraphicsWgslCompileBytes;
+      }
+      return processor._maxWgslCompileBytes;
+    }
+
     compileShaderModuleEntry(processor, id, entry, allowDirectThrowOnEmpty) {
       if (!processor.device) {
         return null;
@@ -2728,7 +3008,7 @@
         }
       };
 
-      const maxBytes = processor._maxWgslCompileBytes;
+      const maxBytes = this._getMaxWgslCompileBytesForStage(processor, entry.stage);
       const rawCodeLen = typeof entry.code === 'string' ? entry.code.length : 0;
       let code =
         maxBytes > 0 && rawCodeLen > maxBytes
@@ -2888,6 +3168,16 @@
           label: `shaderModule:${id}`,
         });
       }
+      // Retain graphics VS & FS WGSL before >4 KiB metadata compaction so CreateRenderPipeline2 can
+      // run VS->PS inter-stage compatibility patching and fragment output location inspection even
+      // in ranged shader-pack mode (strictly LRU-bounded for #1077 memory hygiene).
+      if (
+        (entry.stage === SHADER_STAGE.VERTEX || entry.stage === SHADER_STAGE.FRAGMENT) &&
+        typeof code === 'string' &&
+        code.length > 0
+      ) {
+        this._retainGraphicsInterstageCode(processor, id, entry, code);
+      }
       // #1077: Release full WGSL text after GPUShaderModule compilation, retaining only a compact
       // metadata stub (@group(0) bindings + stage entry points) for downstream pipeline creation.
       if (
@@ -2896,8 +3186,102 @@
         entry.code.length > this._compactWgslThresholdChars
       ) {
         entry.code = this._compactWgslForMetadata(entry.code);
+        entry._wasCompacted = true;
       }
       return entry;
+    }
+
+    _retainGraphicsInterstageCode(processor, id, entry, code) {
+      if (!entry || typeof code !== 'string' || code.length === 0) return;
+      if (entry.stage === SHADER_STAGE.FRAGMENT) {
+        const pipeCodec =
+          (typeof globalThis !== 'undefined' && globalThis.PlayGta6PipelinePacketCodec) || null;
+        if (pipeCodec && typeof pipeCodec.parseWgslFragmentOutputLocations === 'function') {
+          const parsedOuts = pipeCodec.parseWgslFragmentOutputLocations(code, entry.entryPoint || null);
+          if (parsedOuts instanceof Set) {
+            entry._fragmentOutputLocations = parsedOuts;
+          }
+        }
+        // #1077 / #2085: fragment stages that declare FSSM `ps_inputs` inter-stage reflection keep
+        // their full WGSL outside the LRU so CreateRenderPipeline2 can always apply the
+        // SPI_PS_INPUT_CNTL `@location` remap after post-compile metadata compaction.
+        if (processor.reflectionRegistry) {
+          const refl =
+            typeof processor._resolveShaderReflection === 'function'
+              ? processor._resolveShaderReflection(id, entry, 'fragment')
+              : null;
+          const psInputs =
+            refl &&
+            (Array.isArray(refl.psInputs)
+              ? refl.psInputs
+              : Array.isArray(refl.ps_inputs)
+                ? refl.ps_inputs
+                : null);
+          if (psInputs && psInputs.length > 0) {
+            this._releaseGraphicsInterstageCode(processor, id);
+            entry._interstageCode = code;
+            return;
+          }
+        }
+      }
+      // Small shaders are not compacted by _compactWgslForMetadata, so entry.code already holds the
+      // full text; still expose _interstageCode only when compaction will strip entry.code or when
+      // code differs from entry.code (e.g. RT BVH prelude), bounded by a 24 MiB / 1024-entry LRU.
+      const willCompact =
+        entry.source !== 'builtin' &&
+        typeof entry.code === 'string' &&
+        entry.code.length > this._compactWgslThresholdChars;
+      if (!willCompact && entry.code === code) {
+        entry._interstageCode = code;
+        return;
+      }
+      const MAX_INTERSTAGE_CODE_BYTES = 24 * 1024 * 1024;
+      const MAX_INTERSTAGE_CODE_ENTRIES = 1024;
+      const byteLen = code.length;
+      if (byteLen > MAX_INTERSTAGE_CODE_BYTES) return;
+      if (!processor._interstageCodeLru) {
+        processor._interstageCodeLru = new Map();
+        processor._interstageCodeBytes = 0;
+      }
+      const lru = processor._interstageCodeLru;
+      const prev = lru.get(id);
+      if (prev) {
+        lru.delete(id);
+        processor._interstageCodeBytes = Math.max(0, (processor._interstageCodeBytes || 0) - prev.bytes);
+      }
+      while (
+        lru.size > 0 &&
+        (lru.size >= MAX_INTERSTAGE_CODE_ENTRIES ||
+          (processor._interstageCodeBytes || 0) + byteLen > MAX_INTERSTAGE_CODE_BYTES)
+      ) {
+        const oldestId = lru.keys().next().value;
+        if (oldestId === undefined) break;
+        const oldest = lru.get(oldestId);
+        lru.delete(oldestId);
+        if (oldest) {
+          processor._interstageCodeBytes = Math.max(
+            0,
+            (processor._interstageCodeBytes || 0) - oldest.bytes
+          );
+          if (oldest.entry && oldest.entry._interstageCode) {
+            oldest.entry._interstageCode = null;
+          }
+        }
+      }
+      entry._interstageCode = code;
+      lru.set(id, { entry, bytes: byteLen });
+      processor._interstageCodeBytes = (processor._interstageCodeBytes || 0) + byteLen;
+    }
+
+    _releaseGraphicsInterstageCode(processor, id) {
+      if (!processor || !processor._interstageCodeLru) return;
+      const prev = processor._interstageCodeLru.get(id);
+      if (!prev) return;
+      processor._interstageCodeLru.delete(id);
+      processor._interstageCodeBytes = Math.max(0, (processor._interstageCodeBytes || 0) - prev.bytes);
+      if (prev.entry) {
+        prev.entry._interstageCode = null;
+      }
     }
 
     triggerLazyRangedShaderResolve(processor, id, entry) {
@@ -3258,7 +3642,7 @@
             };
             // Wave-5 (#663, #1077): Quarantine oversized ranged WGSL immediately BEFORE ever
             // entering _rangedShaderCompileQueue or calling device.createShaderModule().
-            const maxBytes = processor._maxWgslCompileBytes;
+            const maxBytes = this._getMaxWgslCompileBytesForStage(processor, stage);
             if (maxBytes > 0 && wgsl.length > maxBytes) {
               const compiled = processor._compileShaderModuleEntry(id, realEntry, false);
               cleanup();
@@ -3398,7 +3782,8 @@
       }
 
       const wasInFlightRanged = processor._inFlightRangedShaders.has(id);
-      if (rangedPackCache && processor._maxWgslCompileBytes > 0 && typeof rangedPackCache.getShaderMetadata === 'function') {
+      const stageMaxWgslBytes = this._getMaxWgslCompileBytesForStage(processor, stage);
+      if (rangedPackCache && stageMaxWgslBytes > 0 && typeof rangedPackCache.getShaderMetadata === 'function') {
         let rangedKnownBytes = null;
         try {
           const meta = rangedPackCache.getShaderMetadata(rangedLookupKey);
@@ -3408,7 +3793,7 @@
         } catch (_) {
           // Optional metadata lookup failure is non-fatal.
         }
-        if (rangedKnownBytes !== null && rangedKnownBytes > processor._maxWgslCompileBytes) {
+        if (rangedKnownBytes !== null && rangedKnownBytes > stageMaxWgslBytes) {
           // Wave-5 (#663, #1077): Quarantine oversized ranged shaders immediately from index metadata
           // BEFORE HTTP 206 fetch, _rangedShaderCompileQueue, or device.createShaderModule().
           processor._inFlightRangedShaders.delete(id);
@@ -3530,9 +3915,9 @@
       }
 
       const isEntryOversized =
-        processor._maxWgslCompileBytes > 0 &&
+        stageMaxWgslBytes > 0 &&
         typeof entry.code === 'string' &&
-        entry.code.length > processor._maxWgslCompileBytes;
+        entry.code.length > stageMaxWgslBytes;
       const shouldDefer =
         !isEntryOversized &&
         (processor._lazyShaderCompile === true ||
@@ -4741,6 +5126,7 @@
                 } else if (usedPendingEncoder) {
                   processor._hasPendingUploadCommands = true;
                   processor._hasPendingGpuDetile = true;
+                  this.recordPendingEncoderTextureWrite(processor, encoder, texture);
                 }
                 const bytesDetiled =
                   typeof dispatchRes.bytesDetiled === 'number' &&
@@ -4896,6 +5282,16 @@
       }
 
       try {
+        // #2543: Flush _pendingEncoder before CPU fallback queue.writeTexture if the same
+        // texture already has a pending GPU detile or staged upload on _pendingEncoder.
+        if (
+          processor._pendingEncoder &&
+          processor._hasPendingUploadCommands &&
+          this.hasPendingEncoderTextureWrite(processor, processor._pendingEncoder, texture) &&
+          typeof processor._flushPendingUploads === 'function'
+        ) {
+          processor._flushPendingUploads(false);
+        }
         const maxTexChunk = this._getMaxDirectWriteTextureChunkBytes(processor);
         if (
           effectiveDepth === 1 &&
@@ -5399,6 +5795,12 @@
       // If pass commands are already queued in this frame, enqueue the copy in stream order so any
       // open render/compute pass finishes before the copy runs on the frame's encoder.
       if (processor._passCommands.length > 0) {
+        if (copyParams && copyParams.srcTexture) {
+          this._queuedCopyTextures.add(copyParams.srcTexture);
+        }
+        if (copyParams && copyParams.dstTexture) {
+          this._queuedCopyTextures.add(copyParams.dstTexture);
+        }
         processor._passCommands.push({
           type: 'copyTexture',
           copyParams,
@@ -5845,6 +6247,7 @@
         destroyedShader.lazyRanged = null;
         processor._liveDeferredRangedShaderCount = Math.max(0, processor._liveDeferredRangedShaderCount - 1);
       }
+      this._releaseGraphicsInterstageCode(processor, id);
       processor.shaderModules.delete(id);
       processor._shaderModuleGenerations.delete(id);
       processor._inFlightRangedShaders.delete(id);
@@ -5987,6 +6390,7 @@
     DEFAULT_OVERSIZED_RT_RECLAIM_IDLE_FRAMES,
     DEFAULT_OVERSIZED_RT_RECLAIM_INTERVAL_FRAMES,
     DEFAULT_MAX_WGSL_COMPILE_BYTES,
+    DEFAULT_MAX_GRAPHICS_WGSL_COMPILE_BYTES,
     DEFAULT_MAX_CONCURRENT_SHADER_COMPILES,
     DEFAULT_SHADER_COMPILE_SLICE_BUDGET_MS,
     DEFAULT_SHADER_COMPILE_INFO_TIMEOUT_MS,

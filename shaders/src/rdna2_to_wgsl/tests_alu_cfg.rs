@@ -6,6 +6,66 @@ use super::*;
 use crate::rdna2::decode_program;
 use crate::rdna2_cfg::{ControlFlowGraph, StructuredNode, classify_exec_mask_op, structure_cfg};
 
+#[test]
+fn param15_mirror_preserves_export_values_and_legacy_write_order() {
+    use crate::wave_emul::interp::{Val, call_function};
+    for reverse in [false, true] {
+        let mut words = vec![enc_vop1(1, 4, 255), 0.25f32.to_bits(),
+                             enc_vop1(1, 5, 255), 0.75f32.to_bits()];
+        words.extend(enc_exp(12, 15, false, false, false, [4; 4]));
+        for (target, reg) in if reverse { [(47, 5), (32, 4)] } else { [(32, 4), (47, 5)] } {
+            words.extend(enc_exp(target, 15, false, false, false, [reg; 4]));
+        }
+        words.push(enc_sopp(1, 0));
+        let out = translate_as(&words, Rdna2StageOverride::Vertex);
+        assert_eq!(out.binding_summary.output_locations, vec![0, 15]);
+        let mut module = naga::front::wgsl::parse_str(&out.wgsl).unwrap();
+        let mut function = module.entry_points.remove(0).function;
+        let naga::TypeInner::Struct { members, .. } = &module.types[function.result.as_ref().unwrap().ty].inner else {
+            panic!("expected vertex output struct");
+        };
+        let fields: Vec<_> = members.iter().enumerate().filter_map(|(i, member)| {
+            match member.binding {
+                Some(naga::Binding::Location { location, .. }) => Some((location, i)),
+                _ => None,
+            }
+        }).collect();
+        let args = vec![Val::U(0); function.arguments.len()];
+        function.name = Some("param15_probe".into());
+        module.functions.append(function, naga::Span::UNDEFINED);
+        let result = call_function(&module, "param15_probe", args);
+        for (location, member) in fields {
+            let expected = if location == 0 && reverse { 0.25 } else { 0.75 };
+            assert_eq!(result.comps()[member].comps(), vec![Val::F(expected); 4].as_slice());
+        }
+    }
+}
+
+#[test]
+fn param15_mirror_does_not_exceed_existing_interface_budget() {
+    let mut words = vec![enc_vop1(1, 0, 242)];
+    words.extend(enc_exp(12, 15, false, false, false, [0; 4]));
+    for target in 32..=47 {
+        words.extend(enc_exp(target, 15, false, false, false, [0; 4]));
+    }
+    words.push(enc_sopp(1, 0));
+    let out = translate_as(&words, Rdna2StageOverride::Vertex);
+    assert_eq!(out.binding_summary.output_locations, (0..15).collect::<Vec<_>>());
+
+    // Manifest filler retranslation also consumes capacity before the mirror.
+    let mut words = vec![enc_vop1(1, 0, 242)];
+    words.extend(enc_exp(12, 15, false, false, false, [0; 4]));
+    words.extend(enc_exp(47, 15, false, true, false, [0; 4]));
+    words.push(enc_sopp(1, 0));
+    let options = Rdna2TranslateOptions {
+        stage: Rdna2StageOverride::Vertex,
+        extra_vs_output_params: (1..15).collect(),
+        ..Rdna2TranslateOptions::default()
+    };
+    let out = translate_rdna2_to_wgsl(&words_to_bytes(&words), &options).unwrap();
+    assert_eq!(out.binding_summary.output_locations, (0..15).collect::<Vec<_>>());
+}
+
 // -----------------------------------------------------------------------
 // S28: GFX10 VOP2 slots, 64-bit SOP2/SOPC, mul_hi, 64-bit shifts, class, s_barrier
 // -----------------------------------------------------------------------
@@ -905,7 +965,7 @@ fn irreducible_cfg_falls_back_to_dispatch_with_stage_correct_returns() {
 
 #[test]
 fn s_barrier_and_implicit_lod_sampling_inside_branches_pass_uniformity_validation() {
-    // Compute: barrier inside a branch is skipped; the one after the merge stays.
+    // Compute: workgroup-ID conditions are uniform, so both barriers remain.
     //   s_cmp_eq_u32 s0, 0 ; s_cbranch_scc1 L ; s_barrier
     // L: s_barrier ; s_endpgm
     let words = vec![
@@ -915,18 +975,17 @@ fn s_barrier_and_implicit_lod_sampling_inside_branches_pass_uniformity_validatio
         enc_sopp(0x0A, 0),
         enc_sopp(0x01, 0),
     ];
-    let out = translate_as(&words, Rdna2StageOverride::Compute);
+    let strict = Rdna2TranslateOptions {
+        stage: Rdna2StageOverride::Compute,
+        strict_barrier_uniformity: true,
+        ..Default::default()
+    };
+    let out = translate_rdna2_to_wgsl(&words_to_bytes(&words), &strict).unwrap();
     assert_eq!(out.unsupported_op_count, 0, "WGSL:\n{}", out.wgsl);
-    assert!(
-        out.wgsl.contains(
-            "// note [0x0008] s_barrier skipped inside structured control flow for WGSL uniformity"
-        ),
-        "WGSL:\n{}",
-        out.wgsl
-    );
+    assert_eq!(out.barriers_dropped, 0, "WGSL:\n{}", out.wgsl);
     assert_eq!(
         out.wgsl.matches("workgroupBarrier()").count(),
-        1,
+        2,
         "WGSL:\n{}",
         out.wgsl
     );
@@ -952,6 +1011,89 @@ fn s_barrier_and_implicit_lod_sampling_inside_branches_pass_uniformity_validatio
         out.wgsl
     );
     assert!(!out.wgsl.contains("textureSample("), "WGSL:\n{}", out.wgsl);
+    assert_naga_wgsl_valid(&out.wgsl);
+}
+
+#[test]
+fn unproven_barriers_are_skipped_with_warning_by_default_and_rejected_in_strict_mode() {
+    let default_opts = Rdna2TranslateOptions {
+        stage: Rdna2StageOverride::Compute,
+        ..Default::default()
+    };
+    let strict_opts = Rdna2TranslateOptions {
+        strict_barrier_uniformity: true,
+        ..default_opts.clone()
+    };
+    // The VCC condition varies across local invocation IDs.
+    let divergent = [
+        enc_vopc(0xC1, 128 + 1, 0),
+        enc_sopp(0x06, branch_simm(4, 12)),
+        enc_sopp(0x0A, 0),
+        enc_sopp(0x01, 0),
+    ];
+    // A uniform-looking scalar loop still needs a loop-count uniformity proof.
+    let looped = [
+        enc_sop1(0x03, 0, 128),
+        enc_sopp(0x0A, 0),
+        enc_sop2(0x00, 0, 0, 129),
+        enc_sopc(0x0A, 0, 132),
+        enc_sopp(0x05, branch_simm(16, 4)),
+        enc_sopp(0x01, 0),
+    ];
+    for words in [&divergent[..], &looped[..]] {
+        let bytes = words_to_bytes(words);
+        let out = translate_rdna2_to_wgsl(&bytes, &default_opts).unwrap();
+        assert_eq!(out.barriers_dropped, 1, "WGSL:\n{}", out.wgsl);
+        assert!(!out.wgsl.contains("workgroupBarrier()"), "WGSL:\n{}", out.wgsl);
+        assert!(
+            out.wgsl.contains(
+                "// warning: 1 s_barrier(s) skipped: control flow not proven workgroup-uniform"
+            ),
+            "WGSL:\n{}",
+            out.wgsl
+        );
+        assert_naga_wgsl_valid(&out.wgsl);
+
+        let error = translate_rdna2_to_wgsl(&bytes, &strict_opts).unwrap_err();
+        assert!(
+            error.to_string().contains("not proven workgroup-uniform"),
+            "{error}"
+        );
+    }
+}
+
+#[test]
+fn wave_split_barrier_pair_is_hoisted_out_of_divergent_branch() {
+    // NGG / mesh wave split: one side of a divergent branch writes and waits, the other waits
+    // and reads. Each arm holds one `s_barrier`; the pair becomes one barrier between two
+    // branches, which is proven uniform even in strict mode.
+    //   v_cmp vcc, 1, v0 ; s_cbranch_vccz L ; v_mov v1, 1 ; s_barrier ; s_branch E
+    // L: s_barrier ; v_mov v1, 2
+    // E: s_endpgm
+    let words = [
+        enc_vopc(0xC1, 128 + 1, 0),
+        enc_sopp(0x06, branch_simm(4, 20)),
+        enc_vop1(0x01, 1, 129),
+        enc_sopp(0x0A, 0),
+        enc_sopp(0x02, branch_simm(16, 28)),
+        enc_sopp(0x0A, 0),
+        enc_vop1(0x01, 1, 130),
+        enc_sopp(0x01, 0),
+    ];
+    let opts = Rdna2TranslateOptions {
+        stage: Rdna2StageOverride::Compute,
+        strict_barrier_uniformity: true,
+        ..Default::default()
+    };
+    let out = translate_rdna2_to_wgsl(&words_to_bytes(&words), &opts).unwrap();
+    assert_eq!(out.barriers_split, 1, "WGSL:\n{}", out.wgsl);
+    assert_eq!(out.barriers_dropped, 0, "WGSL:\n{}", out.wgsl);
+    assert_eq!(
+        out.wgsl.matches("workgroupBarrier()").count(),
+        1,
+        "WGSL:\n{}",
+        out.wgsl
+    );
     assert_naga_wgsl_valid(&out.wgsl);
 }
 
@@ -2982,3 +3124,50 @@ fn s40_propagates_cmov_cselect_multi_lane_descriptor_spills_and_branch_isolation
     assert_naga_wgsl_valid(&out.wgsl);
 }
 
+
+#[path = "../../tests/fixtures/align_mods_shader.rs"]
+mod align_mods_shader;
+
+#[test]
+fn align_source_one_modifiers_execute_like_rdna2() {
+    use crate::wave_emul::interp::{Memory, Val, run_compute};
+    // gfx1036 measurements show ABS clears, then NEG flips, src1 bit 31;
+    // the other two sign bits cannot affect these masked funnel shifts.
+    let cases = [
+        (0x1234_5678, 0x89ab_cdef, 0),
+        (0xfedc_ba98, 0x0123_4567, 1),
+        (0x8123_4567, 0x8000_0000, 7),
+        (0xffff_ffff, 0x7fff_ffff, 31),
+    ];
+    for mode in ["bit", "byte"] {
+        for modifier in ["none", "abs1", "neg1", "absneg1", "absall", "negall", "absnegall"] {
+            for dst in [0, 1, 2, 4] {
+                let words = align_mods_shader::words(mode, modifier, dst);
+                let opts = Rdna2TranslateOptions { stage: Rdna2StageOverride::Compute,
+                    workgroup_size: [1, 1, 1], workgroup_id_sgpr_base: Some(8), ..Default::default() };
+                let out = translate_rdna2_to_wgsl(&words_to_bytes(&words), &opts).unwrap();
+                assert_eq!(out.unsupported_op_count, 0);
+                let module = naga::front::wgsl::parse_str(&out.wgsl).unwrap();
+                let buffer = module.global_variables.iter().find_map(|(_, global)| {
+                    global.binding.as_ref().filter(|b| b.group == 0 && b.binding == 3)
+                        .and_then(|_| global.name.as_deref())
+                }).expect("storage binding 0:3");
+                for (hi, lo, shift) in cases {
+                    let mut expected_lo = lo;
+                    if modifier.starts_with("abs") { expected_lo &= 0x7fff_ffff; }
+                    if modifier.contains("neg") { expected_lo ^= 0x8000_0000; }
+                    let amount = if mode == "bit" { shift & 31 } else { (shift & 3) * 8 };
+                    let expected = (((u64::from(hi) << 32) | u64::from(expected_lo)) >> amount) as u32;
+                    let memory = Memory::new(&module);
+                    let mut data = vec![Val::U(0); 64];
+                    data[0] = Val::U(hi); data[1] = Val::U(lo); data[2] = Val::U(shift);
+                    data[3] = Val::U(0xdead_beef);
+                    memory.set(&module, buffer, Val::C(data));
+                    run_compute(&module, &memory, "cs_main", [1, 1, 1]);
+                    assert_eq!(memory.get(&module, buffer).comps()[3].u(), expected,
+                        "mode={mode} modifier={modifier} dst={dst} input=({hi:#x},{lo:#x},{shift:#x})");
+                }
+            }
+        }
+    }
+}

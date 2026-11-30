@@ -394,6 +394,13 @@ else()
     target_link_libraries(test_win32_sync PRIVATE playgta6_core)
     add_test(NAME playgta6_win32_sync_tests COMMAND test_win32_sync)
 
+    add_executable(test_os_sync_stress ../tests/test_os_sync_stress.cpp)
+    target_link_libraries(test_os_sync_stress PRIVATE playgta6_core)
+    add_test(NAME playgta6_os_sync_stress_tests COMMAND test_os_sync_stress)
+    # 16-thread spin/contention stress saturates a 4-vCPU CI runner; under ctest --parallel it
+    # starved the wall-clock tests beside it (win32_sync sleep/wake latency, Bink frame pacing).
+    set_tests_properties(playgta6_os_sync_stress_tests PROPERTIES RUN_SERIAL TRUE)
+
     add_executable(test_xbox_scarlett ../tests/test_xbox_scarlett.cpp)
     target_link_libraries(test_xbox_scarlett PRIVATE playgta6_core)
     add_test(NAME playgta6_xbox_scarlett_tests COMMAND test_xbox_scarlett)
@@ -723,6 +730,9 @@ else()
     add_executable(test_native_exec_reflection ../tests/test_native_exec_reflection.cpp)
     target_link_libraries(test_native_exec_reflection PRIVATE playgta6_core)
     add_test(NAME test_native_exec_reflection COMMAND test_native_exec_reflection)
+    add_executable(test_native_exec_interstage ../tests/test_native_exec_interstage.cpp)
+    target_link_libraries(test_native_exec_interstage PRIVATE playgta6_core)
+    add_test(NAME test_native_exec_interstage COMMAND test_native_exec_interstage)
     add_executable(test_blob_cache ../tests/test_blob_cache.cpp)
     target_link_libraries(test_blob_cache PRIVATE playgta6_core)
     add_test(NAME test_blob_cache COMMAND test_blob_cache)

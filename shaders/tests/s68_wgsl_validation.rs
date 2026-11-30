@@ -512,6 +512,19 @@ fn s68_post_loop_nonuniform_lowers_texture_sample_and_suppresses_workgroup_barri
         "post-loop s_barrier must not emit workgroupBarrier() in non-uniform CF:\n{}",
         cs_out.wgsl
     );
+    assert_eq!(cs_out.barriers_dropped, 1);
+
+    // Strict mode rejects the unproven post-loop barrier instead of skipping it.
+    let strict = Rdna2TranslateOptions {
+        stage: Rdna2StageOverride::Compute,
+        strict_barrier_uniformity: true,
+        ..Default::default()
+    };
+    let err = translate_rdna2_to_wgsl(&words_to_bytes(&cs_words), &strict).unwrap_err();
+    assert!(
+        err.to_string().contains("not proven workgroup-uniform"),
+        "{err}"
+    );
 }
 
 #[test]
