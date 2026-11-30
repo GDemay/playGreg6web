@@ -36,10 +36,12 @@ WGSL payloads retain current UTF-8 source semantics. Rejected payloads contain
 only a sanitized UTF-8 diagnostic, 1 through 4096 bytes, and are never compiled.
 Proposed reason code 1 means `unresolved_active_interstage_input`: the producer
 could not lower a manifest pair safely, not that the guest workload is invalid.
-Unknown versions, status tags, reason codes, invalid stage tags, invalid UTF-8,
-arithmetic overflow and out-of-file ranges fail pack activation explicitly.
+Unknown versions, status tags, reason codes, invalid stage tags, invalid diagnostic
+UTF-8, arithmetic overflow and out-of-file ranges fail pack activation explicitly.
 Existing structural validation remains mandatory; all rejection diagnostics are
 validated before activation, including for ranged loading.
+For lazy WGSL payloads, validate UTF-8 on acquisition; malformed or unavailable
+source becomes `LoadFailed` with an explicit pipeline error and no fallback.
 
 The TOC status and identity are authoritative in the same artifact as the WGSL.
 A late, absent or stale optional summary/sidecar must never determine whether a
