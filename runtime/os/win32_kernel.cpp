@@ -1667,7 +1667,13 @@ inline bool is_aligned_8(const void* p) noexcept {
 // window slot relocations and bounce copies never deadlock or lose wakeups.
 inline uint64_t srw_host_table_key(const SrwLock* srw_lock) {
     if (guest_window::enabled()) [[unlikely]] {
-        if (const uint64_t va = guest_window::resolve_window_va(srw_lock); va != 0) {
+        bool is_bounce = false;
+        if (const uint64_t va = guest_window::resolve_window_va(srw_lock, &is_bounce); va != 0) {
+            if (is_bounce) [[unlikely]] {
+                // Host-table locks never mutate the guest SRWLOCK bytes: skip a racy writeback of
+                // the stale split-page bounce copy after the lock was handed to another thread.
+                guest_window::disarm_bounce_writeback(srw_lock, sizeof(SrwLock));
+            }
             return va | guest_window::kSyncKeyWindowTag;
         }
     }
@@ -1687,6 +1693,12 @@ void InitializeSRWLock(SrwLock* srw_lock) {
         std::atomic_ref<uint64_t>(srw_lock->reserved).store(0, std::memory_order_relaxed);
     } else {
         srw_lock->reserved = 0;
+        bool is_bounce = false;
+        if (const uint64_t va = guest_window::resolve_window_va(srw_lock, &is_bounce); is_bounce) {
+            // The bounce writeback is disarmed (see srw_host_table_key): publish the zero now.
+            const guest_window::WritePin pin(va, sizeof(SrwLock));
+            guest_window::copy_to_guest(va, &srw_lock->reserved, sizeof(srw_lock->reserved));
+        }
     }
 }
 
@@ -1896,6 +1908,9 @@ void acquire_cs_word_contended(uint64_t& word, uint64_t self, uint32_t spin) {
         cpu_pause_hint();
     }
 
+    // About to park: suspend this thread's guest_window WritePins (e.g. the generated thunk's pin on
+    // this very CRITICAL_SECTION) so a window run relocation never waits on a sleeping thread.
+    const guest_window::ScopedSuspendWritePins suspend_pins;
     for (;;) {
         uint64_t cur = state.load(std::memory_order_acquire);
         if ((cur & ~kCsWaitersBit) == 0) {
@@ -1926,7 +1941,19 @@ void mirror_cs_guest_fields(CriticalSection* cs,
                             int32_t recursion_count,
                             uint64_t owning_thread) {
     const int32_t lock_count = recursion_count - 1;
-    if (window_va != 0 && !is_bounce) {
+    if (window_va != 0) {
+        guest_window::WritePin bounce_pin;
+        if (is_bounce) [[unlikely]] {
+            // A split-page bounce copy: keep the caller's copy coherent, but write the live guest
+            // bytes now (under a pin, so a run relocation cannot copy the frame mid-write) and
+            // disarm the bounce writeback so Buffers::finish() never overwrites ownership fields
+            // another thread has set since.
+            cs->recursion_count = recursion_count;
+            cs->lock_count = lock_count;
+            cs->owning_thread = owning_thread;
+            guest_window::disarm_bounce_writeback(cs, sizeof(CriticalSection));
+            bounce_pin = guest_window::WritePin(window_va, sizeof(CriticalSection));
+        }
         if (void* live = guest_window::contiguous(window_va, sizeof(CriticalSection))) [[likely]] {
             auto* live_cs = static_cast<CriticalSection*>(live);
             live_cs->recursion_count = recursion_count;
@@ -1951,6 +1978,18 @@ void mirror_cs_guest_fields(CriticalSection* cs,
     cs->owning_thread = owning_thread;
 }
 
+// Initialize/Delete on a split-page bounce copy: publish the whole section to live guest memory
+// now and disarm the bounce writeback, so a later Buffers::finish() cannot clobber fields another
+// thread has mirrored since (e.g. the next owner entering right after initialization).
+void publish_cs_bounce(const CriticalSection* cs, uint64_t window_va, bool is_bounce) {
+    if (!is_bounce || window_va == 0) [[likely]] {
+        return;
+    }
+    guest_window::disarm_bounce_writeback(cs, sizeof(CriticalSection));
+    const guest_window::WritePin pin(window_va, sizeof(CriticalSection));
+    guest_window::copy_to_guest(window_va, cs, sizeof(CriticalSection));
+}
+
 }  // namespace
 
 void InitializeCriticalSectionWithSpinCount(CriticalSection* critical_section, uint32_t spin_count) {
@@ -1970,6 +2009,7 @@ void InitializeCriticalSectionWithSpinCount(CriticalSection* critical_section, u
             g_host_cs_generation.fetch_add(1, std::memory_order_acq_rel);
         }
         entry = std::make_shared<HostCriticalSection>(spin_count & 0xFFFFFFu);
+        publish_cs_bounce(critical_section, window_va, is_bounce);
     }
 }
 
@@ -2006,6 +2046,7 @@ void DeleteCriticalSection(CriticalSection* critical_section) {
     critical_section->owning_thread = 0;
     critical_section->lock_semaphore = 0;
     critical_section->spin_count = 0;
+    publish_cs_bounce(critical_section, window_va, is_bounce);
 }
 
 void EnterCriticalSection(CriticalSection* critical_section) {

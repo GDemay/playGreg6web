@@ -1,4 +1,5 @@
 #include "os/threading.h"
+#include "os/guest_window.h"
 #include "os/thread_name.h"
 
 #include <chrono>
@@ -230,6 +231,9 @@ void lock_exclusive_slow(std::atomic_ref<uint64_t> state) noexcept {
         cpu_pause_hint();
     }
 
+    // About to park: suspend this thread's guest_window WritePins so a window run relocation
+    // never waits on a thread that is itself waiting (possibly on the relocating thread).
+    const guest_window::ScopedSuspendWritePins suspend_pins;
     // Announce waiting writer so incoming readers yield rather than starving us.
     state.fetch_add(kWriterWaitOne, std::memory_order_relaxed);
     for (;;) {
@@ -269,6 +273,7 @@ void lock_shared_slow(std::atomic_ref<uint64_t> state) noexcept {
         cpu_pause_hint();
     }
 
+    const guest_window::ScopedSuspendWritePins suspend_pins;
     for (;;) {
         uint64_t cur = state.load(std::memory_order_acquire);
         if ((cur & (kExclusive | kWriterWaitMask)) == 0) {
@@ -676,19 +681,26 @@ bool XTaskQueue::submit_completion_raw(RawCallback cb, void* context, bool invok
 
 bool XTaskQueue::dispatch_from_port(Port& port, uint32_t timeout_ms) {
     TaskEntry entry;
+    bool have_entry = false;
     {
         std::unique_lock<std::mutex> lock(port.mutex);
-        if (port.queue.empty()) {
-            if (timeout_ms == 0 || port.terminated) {
-                return false;
-            }
-            const bool ready = port.cv.wait_for(
-                lock,
-                std::chrono::milliseconds(timeout_ms),
-                [&]() { return !port.queue.empty() || port.terminated; });
-            if (!ready || port.queue.empty()) {
-                return false;
-            }
+        if (!port.queue.empty()) {
+            entry = port.queue.pop_front();
+            ++port.active_callbacks;
+            have_entry = true;
+        } else if (timeout_ms == 0 || port.terminated) {
+            return false;
+        }
+    }
+    if (!have_entry) {
+        const guest_window::ScopedSuspendWritePins suspend_pins;
+        std::unique_lock<std::mutex> lock(port.mutex);
+        const bool ready = port.cv.wait_for(
+            lock,
+            std::chrono::milliseconds(timeout_ms),
+            [&]() { return !port.queue.empty() || port.terminated; });
+        if (!ready || port.queue.empty()) {
+            return false;
         }
         entry = port.queue.pop_front();
         ++port.active_callbacks;
@@ -756,6 +768,8 @@ void XTaskQueue::terminate_port(Port& port, bool wait, bool cancel_pending) {
     if (!wait) {
         return;
     }
+
+    const guest_window::ScopedSuspendWritePins suspend_pins;
 
     std::vector<std::thread> to_join;
     bool called_from_worker = false;
