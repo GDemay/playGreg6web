@@ -338,7 +338,7 @@ class _InterstageSidecarCache:
 
     Keys identify a source file and its metadata. Coalescing happens before
     opening, and a global per-cache limit bounds concurrent source handles.
-    On Windows the cache is bypassed: each request reparses the full source.
+    On Windows every request fingerprints the source before reusing a result.
     Metadata checks detect observed writes during parsing but cannot guarantee
     a coherent snapshot of concurrent in-place writes with unchanged metadata.
     """
@@ -353,6 +353,8 @@ class _InterstageSidecarCache:
         self._misses = 0
 
     def get_or_build(self, reflect_path: Path) -> tuple[bytes, os.stat_result]:
+        if not _INTERSTAGE_METADATA_CACHE_RELIABLE and self._max_entries > 0:
+            return self._get_by_content(reflect_path)
         path_key = str(reflect_path)
         while True:
             observed = reflect_path.stat()
@@ -415,6 +417,58 @@ class _InterstageSidecarCache:
                 with self._lock:
                     self._inflight.pop(cache_key, None)
                     inflight_ev.set()
+
+    def _get_by_content(self, reflect_path: Path) -> tuple[bytes, os.stat_result]:
+        # Metadata alone cannot detect restored-timestamp rewrites on Windows.
+        # Read in bounded chunks on every request; only compact results are cached.
+        # Do not coalesce misses here: a new request must not wait behind a slow
+        # parse of the same metadata generation whose bytes may already differ.
+        with self._open_slots, reflect_path.open("rb") as source:
+            st = os.fstat(source.fileno())
+            if not stat.S_ISREG(st.st_mode):
+                raise OSError("reflection source is not a regular file")
+            identity = _reflection_identity(st)
+            digest = self._fingerprint(source)
+            if identity != _reflection_identity(os.fstat(source.fileno())):
+                raise _ReflectionSourceChanged("reflection source changed while fingerprinting")
+            key = (str(reflect_path), *identity, digest)
+            with self._lock:
+                cached = self._entries.get(key)
+                if cached is not None:
+                    self._entries.move_to_end(key)
+                    self._hits += 1
+                    return cached, st
+
+            # A miss parses a bounded-memory snapshot, never a second unverified
+            # read of mutable source bytes. Check that it matches the lookup digest.
+            # Snapshot bytes live in a temporary file, closed on every exit.
+            source.seek(0)
+            with tempfile.TemporaryFile(mode="w+b") as snapshot:
+                captured = self._fingerprint(source, snapshot)
+                if (captured != digest
+                        or identity != _reflection_identity(os.fstat(source.fileno()))):
+                    raise _ReflectionSourceChanged("reflection source changed while snapshotting")
+                snapshot.seek(0)
+                with io.TextIOWrapper(snapshot, encoding="utf-8-sig") as text:
+                    data = extract_interstage_sidecar_bytes(text)
+                if identity != _reflection_identity(os.fstat(source.fileno())):
+                    raise _ReflectionSourceChanged("reflection source changed while parsing")
+            with self._lock:
+                self._misses += 1
+                self._entries[key] = data
+                self._entries.move_to_end(key)
+                while len(self._entries) > self._max_entries:
+                    self._entries.popitem(last=False)
+            return data, st
+
+    @staticmethod
+    def _fingerprint(source: Any, snapshot: Any = None) -> bytes:
+        digest = hashlib.sha256()
+        while chunk := source.read(1024 * 1024):
+            digest.update(chunk)
+            if snapshot is not None:
+                snapshot.write(chunk)
+        return digest.digest()
 
     def clear(self) -> None:
         with self._lock:

@@ -84,9 +84,6 @@ jobs:
         with:
           path: .fc-cache
           key: fc-dawn-7435fd87c506-dxc-1.9.2609-${{ github.event.repository.name }}
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
       - name: Test dynamic interstage sidecars on Windows
         env:
           PG6_TEST_REQUIRE_WINDOWS: "1"

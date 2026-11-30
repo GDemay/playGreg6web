@@ -2128,11 +2128,12 @@ class TestServeLocalRangeFastpath(unittest.TestCase):
             second, _ = cache.get_or_build(reflect)
         self.assertNotEqual(first, second)
         self.assertEqual(json.loads(second)["stages"]["0x0000000000000001"]["vs_outputs"][0]["location"], 1)
-        self.assertEqual(cache.stats()["entries"], 0)
+        self.assertEqual(cache.stats()["entries"],
+                         0 if serve_local._INTERSTAGE_METADATA_CACHE_RELIABLE else 2)
 
     def test_interstage_concurrent_waiters_do_not_open_source(self) -> None:
         if not serve_local._INTERSTAGE_METADATA_CACHE_RELIABLE:
-            self.skipTest("Windows uses the uncached, globally bounded path")
+            self.skipTest("Windows uses content verification before cache lookup")
         reflect = self.data_root / "waiters.reflect.json"
         reflect.write_text(json.dumps({"schema": "playgta6-stage-reflection", "stages": {
             "0x1": {"stage": "vertex", "vs_outputs": [{"semantic_reg": 0, "location": 0}]}}}), encoding="utf-8")
@@ -2244,9 +2245,10 @@ class TestServeLocalRangeFastpath(unittest.TestCase):
                 finally:
                     release.set()
                 outputs = [request.result(timeout=10)[0] for request in requests]
-        self.assertEqual(calls, 8)
+        self.assertGreaterEqual(calls, 2, "a later parse must progress independently")
+        self.assertLessEqual(calls, 8)
         self.assertTrue(all(output == outputs[0] for output in outputs))
-        self.assertEqual(cache.stats()["entries"], 0)
+        self.assertEqual(cache.stats()["entries"], 1)
 
     def _assert_interstage_same_inode_rewrite(self, *, require_file_id: bool = False) -> None:
         shaders_dir = self.data_root / "shaders"
@@ -2274,7 +2276,48 @@ class TestServeLocalRangeFastpath(unittest.TestCase):
         self.assertNotEqual(new_headers["ETag"], headers["ETag"])
         self.assertNotEqual(before, after)
         self.assertEqual(json.loads(after)["stages"]["0x1"]["vs_outputs"][0]["location"], 1)
-        self.assertEqual(self.httpd.interstage_sidecar_cache.stats()["entries"], 0)
+        self.assertEqual(self.httpd.interstage_sidecar_cache.stats()["entries"], 2)
+
+    def test_interstage_content_hit_checks_bytes_without_reparsing(self) -> None:
+        reflect = self.data_root / "content-hit.reflect.json"
+        reflect.write_text(json.dumps({"schema": "playgta6-stage-reflection", "stages": {}}),
+                           encoding="utf-8")
+        cache = serve_local._InterstageSidecarCache()
+        extractor = serve_local.extract_interstage_sidecar_bytes
+        with mock.patch.object(serve_local, "_INTERSTAGE_METADATA_CACHE_RELIABLE", False), \
+             mock.patch.object(serve_local, "extract_interstage_sidecar_bytes", wraps=extractor) as extract:
+            first, _ = cache.get_or_build(reflect)
+            second, _ = cache.get_or_build(reflect)
+        self.assertEqual(first, second)
+        self.assertEqual(extract.call_count, 1)
+        self.assertEqual(cache.stats(), {"entries": 1, "hits": 1, "misses": 1})
+
+    def test_interstage_content_snapshot_change_does_not_publish(self) -> None:
+        reflect = self.data_root / "content-race.reflect.json"
+        def document(location: int) -> str:
+            return json.dumps({"schema": "playgta6-stage-reflection", "stages": {
+                "0x1": {"stage": "vertex", "vs_outputs": [{"semantic_reg": 0, "location": location}]}}})
+        reflect.write_text(document(0), encoding="utf-8")
+        cache = serve_local._InterstageSidecarCache()
+        fingerprint = cache._fingerprint
+        calls = 0
+        def change_after_lookup(source, snapshot=None):
+            nonlocal calls
+            result = fingerprint(source, snapshot)
+            calls += 1
+            if calls == 1:
+                reflect.write_text(document(1), encoding="utf-8")
+            return result
+        # Hold all observable metadata constant, as a Windows rewrite can do.
+        with mock.patch.object(serve_local, "_INTERSTAGE_METADATA_CACHE_RELIABLE", False), \
+             mock.patch.object(serve_local, "_reflection_identity", return_value=(1, 2, 3, 4, 5)), \
+             mock.patch.object(cache, "_fingerprint", side_effect=change_after_lookup):
+            with self.assertRaises(serve_local._ReflectionSourceChanged):
+                cache.get_or_build(reflect)
+        self.assertEqual(cache.stats(), {"entries": 0, "hits": 0, "misses": 0})
+        with mock.patch.object(serve_local, "_INTERSTAGE_METADATA_CACHE_RELIABLE", False):
+            data, _ = cache.get_or_build(reflect)
+        self.assertEqual(json.loads(data)["stages"]["0x1"]["vs_outputs"][0]["location"], 1)
 
     def test_interstage_windows_mode_reparses_same_inode_same_mtime(self) -> None:
         with mock.patch.object(serve_local, "_INTERSTAGE_METADATA_CACHE_RELIABLE", False):
