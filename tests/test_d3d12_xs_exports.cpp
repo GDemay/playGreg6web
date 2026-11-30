@@ -6524,6 +6524,73 @@ void test_g51_slot70_address_only_buffer_view() {
     scene.release_all({heap});
 }
 
+// A table CBV V# whose address is in no ID3D12Resource (readable guest / GPU-alias memory: the 3D
+// scene's camera constants) reads from descriptor memory as a relocated uniform home holding its
+// bytes (it was bound null: the visibility pass read zero cameras); GPU-only memory stays null.
+void test_table_cbv_address_only_relocated() {
+    namespace hw = playgta6::gpu::gfx10;
+
+    Fixture fx;
+    Scene scene(fx);
+    dg::Device* dev = host_device(scene.device);
+    const d3d::DescriptorSlotSource* source = dev->state_bridge().options().slot_source;
+    CHECK(source != nullptr);
+
+    std::vector<uint8_t> camera(256);
+    for (size_t i = 0; i < camera.size(); ++i) {
+        camera[i] = static_cast<uint8_t>(0x23u + i * 5u);
+    }
+    const uint64_t cpu_va = put_aligned(camera, 64);
+    const uint64_t gpu_alias_base = 0x0000'0001'D70A'0000ull;
+    const uint64_t gpu_va = gpu_alias_base + 0x40u;  // 16-byte aligned, as console CBVs are
+    dev->register_gpu_alias(gpu_alias_base, cpu_va - 0x40u, 0x10000u);
+
+    const uint64_t heap = fx.create(scene.device, Slot::CreateDescriptorHeap,
+                                    {I(put(dg::GuestDescriptorHeapDesc{0, 8, 1, 0}))}, dg::IID_ID3D12DescriptorHeap);
+    CHECK(heap != 0);
+    const auto* visible = host_object<dg::DescriptorHeap, dg::IDescriptorHeapHost>(heap)->heap();
+    const uint64_t cpu0 = visible->cpu_handle(0).ptr;
+
+    auto write_cbv = [&](uint32_t slot, uint64_t base) {
+        hw::BufferResource b{};
+        b.base = base;
+        b.stride = 16;
+        b.num_records = 16;  // 256 bytes
+        b.format = 77;       // a 32_32_32_32 buffer format (any valid one: classify_slot only needs a V#)
+        uint32_t words[8] = {};
+        hw::encode(b, words);
+        CHECK(hw::classify_slot(words) == hw::SlotContent::Buffer);
+        CHECK(com::write_guest(cpu0 + uint64_t{slot} * 32u, words, sizeof(words)));
+    };
+    write_cbv(2, gpu_va);
+    const size_t mark = fx.captured.size();
+    const d3d::ViewDescriptor v = source->view(*visible, 2, d3d::DescriptorRangeType::Cbv);
+    dev->submit(gpu::CommandEncoder{});
+    CHECK(v.kind == d3d::DescriptorKind::Cbv && v.first_element_or_address == gpu_va);
+    CHECK(v.resource_id != 0 && v.counter_offset_in_bytes % 256u == 0 && v.num_elements_or_size == camera.size());
+    const auto reads = dev->descriptor_slot_reads();
+    CHECK(reads[0][static_cast<size_t>(playgta6::gpu::bridge::DecodeStatus::Ok)] == 1);
+    CHECK(reads[0][static_cast<size_t>(playgta6::gpu::bridge::DecodeStatus::UnresolvedAddress)] == 0);
+    // The home is a uniform buffer and holds the CBV's bytes (refreshed at the next flush).
+    bool saw_uniform = false;
+    for (const Packet& p : packets_since(fx, mark)) {
+        if (p.opcode == GpuOpcode::CreateBuffer) {
+            const auto cb = payload_as<GpuCreateBufferPayload>(p);
+            saw_uniform = saw_uniform || (cb.id == v.resource_id && (cb.usage_flags & GpuBufferUsage::Uniform) != 0);
+        }
+    }
+    CHECK(saw_uniform);
+
+    // GPU-only memory (no bytes to copy) still binds null and counts as unresolved.
+    write_cbv(3, 0x0000'0BAD'0000'0000ull);
+    const d3d::ViewDescriptor bad = source->view(*visible, 3, d3d::DescriptorRangeType::Cbv);
+    CHECK(bad.resource_id == 0);
+    CHECK(dev->descriptor_slot_reads()[0][static_cast<size_t>(playgta6::gpu::bridge::DecodeStatus::UnresolvedAddress)] == 1);
+
+    CHECK(t_balanced);
+    scene.release_all({heap});
+}
+
 // G53: Real Xbox Series compute .meta blobs store their 16-byte DXIL HASH digest at
 // meta.size() - 28 (e.g. offset 252 of 280, 316 of 344, 124 of 152), NOT on the graphics
 // kNativeDigestFirst + n * kNativeDigestStride grid. Verify Slot 67 and Slot 57 index the tail-28
@@ -7025,6 +7092,39 @@ void test_storage_relocation_upload_goes_with_next_submission() {
     const size_t again = fx.captured.size();
     dev->submit(marker);
     CHECK(!write_to(fx.captured, again, id, static_cast<uint32_t>(offset), &got, &batch));
+    scene.release_all();
+}
+
+// A storage relocation home (pooled or dedicated) is created with uniform usage too: the scene's
+// camera constants are read as uniforms through table slots the root signature declares as SRVs,
+// so they are relocated as SRVs, and a uniform entry over a buffer without the usage is bound to a
+// zero dummy by the consumer (the 3D visibility pass got no camera and no coverage).
+void test_storage_relocation_home_is_uniform_capable() {
+    Fixture fx;
+    Scene scene(fx);
+    dg::Device* dev = host_device(scene.device);
+    std::vector<uint8_t> bytes(512, 0x5a);
+    const uint64_t va = put_aligned(bytes, 256) + 0x60;  // unaligned: a relocated range
+    const size_t mark = fx.captured.size();
+    uint32_t pooled = 0, dedicated = 0;
+    uint64_t offset = 0;
+    CHECK(dev->relocate_storage_buffer(va, 200, &pooled, &offset, false));
+    CHECK(dev->relocate_storage_buffer(va + 0x10, 160, &dedicated, &offset, true));
+    CHECK(pooled != 0 && dedicated != 0 && pooled != dedicated);
+    dev->submit(gpu::CommandEncoder{});
+    uint32_t seen = 0;
+    for (const Packet& p : packets_since(fx, mark)) {
+        if (p.opcode != GpuOpcode::CreateBuffer) {
+            continue;
+        }
+        const auto cb = payload_as<GpuCreateBufferPayload>(p);
+        if (cb.id == pooled || cb.id == dedicated) {
+            ++seen;
+            CHECK((cb.usage_flags & GpuBufferUsage::Storage) != 0);
+            CHECK((cb.usage_flags & GpuBufferUsage::Uniform) != 0);
+        }
+    }
+    CHECK(seen == 2);
     scene.release_all();
 }
 
@@ -10685,6 +10785,116 @@ void test_native_flush_page_index() {
     dg::set_flush_mode(dg::FlushMode::Index);
 }
 
+// Relocated storage ranges written and bound (relocate_storage_buffer hits, plus misses placing new
+// ranges) on another thread while indexed flushes run: the flush takes the ranges' write tracking and
+// hashes them without storage_relocation_mutex_, yet every write still reaches its home. A shadow of
+// each home rebuilt from the flushes' uploads ends up equal to the guest bytes.
+void test_storage_flush_concurrent_relocate() {
+    constexpr uint64_t k64K = 64ull << 10;
+    constexpr size_t kRanges = 64, kSize = 256, kStride = 1024;
+    playgta6::os::set_write_tracking(true);
+    dg::set_flush_mode(dg::FlushMode::Index);
+    Fixture fx;
+    Scene scene(fx);
+    dg::Device* dev = host_device(scene.device);
+    const uint64_t mem = com::guest_alloc(4 * k64K);
+    CHECK(mem != 0);
+    std::vector<uint64_t> vas(kRanges);
+    std::vector<std::pair<uint32_t, uint64_t>> homes(kRanges);
+    std::vector<std::vector<uint8_t>> shadow(kRanges);
+    for (size_t i = 0; i < kRanges; ++i) {
+        vas[i] = mem + i * kStride + 0x40;
+        std::vector<uint8_t> bytes(kSize);
+        for (size_t k = 0; k < kSize; ++k) {
+            bytes[k] = static_cast<uint8_t>(i * 7u + k);
+        }
+        CHECK(com::write_guest(vas[i], bytes.data(), bytes.size()));
+        CHECK(dev->relocate_storage_buffer(vas[i], kSize, &homes[i].first, &homes[i].second, false));
+        shadow[i] = bytes;  // uploaded when placed
+    }
+    for (size_t i = 0; i < kRanges; ++i) {
+        for (size_t j = i + 1; j < kRanges; ++j) {
+            CHECK(homes[i] != homes[j]);
+        }
+    }
+    dev->submit(gpu::CommandEncoder{});
+    const uint64_t misses0 = dg::work_total(dg::Work::FlushCrosscheckMisses);
+    auto flush = [&] {
+        gpu::CommandEncoder enc;
+        dev->begin_submission();
+        dev->flush_cpu_buffers(enc);
+        dev->end_submission();
+        size_t off = 0;
+        while (off + sizeof(GpuPacketHeader) <= enc.size()) {
+            GpuPacketHeader h{};
+            std::memcpy(&h, enc.data() + off, sizeof(h));
+            off += sizeof(h);
+            if (static_cast<GpuOpcode>(h.opcode) == GpuOpcode::WriteBuffer) {
+                GpuWriteBufferPayload w{};
+                std::memcpy(&w, enc.data() + off, sizeof(w));
+                for (size_t i = 0; i < kRanges; ++i) {
+                    if (w.id == homes[i].first && w.dst_offset == homes[i].second && w.data_len >= kSize) {
+                        const uint8_t* data = enc.data() + off + sizeof(w);
+                        shadow[i].assign(data, data + kSize);
+                    }
+                }
+            }
+            off += h.payload_bytes;
+        }
+    };
+    flush();  // index
+    flush();  // prime
+    std::atomic<bool> stop{false};
+    std::atomic<uint64_t> hits{0}, hit_ns{0}, hit_max_ns{0};
+    std::thread writer([&] {
+        uint32_t rng = 12345;
+        size_t extra = 0;
+        while (!stop.load(std::memory_order_relaxed)) {
+            rng = rng * 1664525u + 1013904223u;
+            const size_t i = (rng >> 8) % kRanges;
+            const uint32_t value = rng;
+            CHECK(com::write_guest(vas[i] + ((rng >> 4) % (kSize / 4)) * 4, value));
+            uint32_t id = 0;
+            uint64_t offset = 0;
+            const auto t0 = std::chrono::steady_clock::now();
+            CHECK(dev->relocate_storage_buffer(vas[i], kSize, &id, &offset, false));
+            const uint64_t ns = static_cast<uint64_t>(
+                std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
+            CHECK(id == homes[i].first && offset == homes[i].second);
+            hits.fetch_add(1, std::memory_order_relaxed);
+            hit_ns.fetch_add(ns, std::memory_order_relaxed);
+            if (ns > hit_max_ns.load(std::memory_order_relaxed)) {
+                hit_max_ns.store(ns, std::memory_order_relaxed);
+            }
+            if ((rng & 63u) == 0 && extra < 128) {
+                // A miss: a new range in the last 64 KiB places a home while flushes run.
+                CHECK(dev->relocate_storage_buffer(mem + 3 * k64K + (extra++) * 384 + 0x20, 200, &id, &offset, false));
+            }
+        }
+    });
+    // At least 400 flushes, and long enough for the writer to bind ranges between them.
+    for (int n = 0; n < 400 || (hits.load() < 400 && n < 100000); ++n) {
+        flush();
+    }
+    stop.store(true);
+    writer.join();
+    flush();  // a write racing the last concurrent flush is reported to this one
+    flush();
+    for (size_t i = 0; i < kRanges; ++i) {
+        std::vector<uint8_t> live(kSize);
+        CHECK(com::read_guest(vas[i], live.data(), live.size()));
+        CHECK(shadow[i] == live);
+    }
+    CHECK(dg::work_total(dg::Work::FlushCrosscheckMisses) == misses0);
+    CHECK(hits.load() != 0);
+    std::printf("storage flush vs relocate: %llu hits, mean %.2f us, max %.1f us\n",
+                static_cast<unsigned long long>(hits.load()),
+                hits.load() != 0 ? static_cast<double>(hit_ns.load()) / static_cast<double>(hits.load()) / 1000.0 : 0.0,
+                static_cast<double>(hit_max_ns.load()) / 1000.0);
+    scene.release_all();
+    com::guest_free(mem);
+}
+
 // #1963 edge cases: a buffer destroyed and re-created at the same address, a vmem remap / decommit
 // of a primed buffer's pages, an unchanged remap, a one-byte buffer at a page edge, overlapping
 // buffers, and writes racing the flush (the shadow a consumer rebuilds from the uploads must end up
@@ -11347,6 +11557,7 @@ int main() {
     test_shared_view_write_tracking_flush();
     test_native_flush_page_index();
     test_native_flush_edge_cases();
+    test_storage_flush_concurrent_relocate();
     test_flush_shadow_dirty_indices_and_ia_index();
     test_export_registration();
     test_create_device();
@@ -11413,12 +11624,14 @@ int main() {
     test_texture_host_realloc_orders_with_other_submissions();
     test_g51_slot70_unaligned_buffer_views();
     test_g51_slot70_address_only_buffer_view();
+    test_table_cbv_address_only_relocated();
     test_g53_compute_meta_tail_28_digest_join();
     test_g54_copy_texture_region_x_slot85();
     test_g55_root_sig_layout_caps();
     test_g58_relocate_ia_vb_ib();
     test_storage_relocation_reuse_waits_for_presents();
     test_storage_relocation_upload_goes_with_next_submission();
+    test_storage_relocation_home_is_uniform_capable();
     test_storage_relocation_keeps_large_frame_working_set();
     test_storage_relocation_evicted_chunks_are_released();
     test_g84_readback_ring_hardening();

@@ -161,6 +161,30 @@ if(PLAYGTA6_OPUS)
     target_compile_definitions(playgta6_core PUBLIC PLAYGTA6_HAVE_OPUS=1)
 endif()
 
+# Native Windows harness: the host's C++ allocations (the runtime's and the statically linked Dawn's
+# containers) go through mimalloc instead of the process heap. The live executor thread spent ~15% of a
+# heavy frame in NT-heap malloc/free. Only operator new / delete are replaced (os/host_new_delete.cpp,
+# linked through playgta6_host_alloc); malloc and the guest's memory are untouched.
+option(PLAYGTA6_MIMALLOC "Route the native harness's operator new / delete through mimalloc (Windows)" ON)
+if(PLAYGTA6_MIMALLOC AND WIN32 AND NOT EMSCRIPTEN)
+    include(FetchContent)
+    set(MI_OVERRIDE OFF CACHE BOOL "" FORCE)
+    set(MI_BUILD_SHARED OFF CACHE BOOL "" FORCE)
+    set(MI_BUILD_OBJECT OFF CACHE BOOL "" FORCE)
+    set(MI_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+    set(MI_BUILD_STATIC ON CACHE BOOL "" FORCE)
+    FetchContent_Declare(mimalloc
+        URL https://github.com/microsoft/mimalloc/archive/refs/tags/v2.1.7.tar.gz
+        URL_HASH SHA256=0eed39319f139afde8515010ff59baf24de9e47ea316a315398e8027d198202d
+        DOWNLOAD_EXTRACT_TIMESTAMP TRUE
+    )
+    FetchContent_MakeAvailable(mimalloc)
+    # An object library: the replacement operators must be linked in, not left in an archive the CRT's
+    # own operator new already satisfies.
+    add_library(playgta6_host_alloc OBJECT os/host_new_delete.cpp)
+    target_link_libraries(playgta6_host_alloc PUBLIC mimalloc-static)
+endif()
+
 # Build metadata for the browser build's boot report (`build` block, wasm_boot.cpp). Configure-time
 # git state: the commit and whether the tree had uncommitted changes.
 find_package(Git QUIET)
@@ -416,6 +440,12 @@ else()
     # Native first-boot harness without lifted code (tools/build_native_boot.py links the full one).
     add_executable(playgta6_boot guest/boot_main.cpp os/audio_out_wasapi.cpp)
     target_link_libraries(playgta6_boot PRIVATE playgta6_core)
+    if(TARGET playgta6_host_alloc)
+        target_link_libraries(playgta6_boot PRIVATE playgta6_host_alloc)
+        add_executable(test_host_alloc ../tests/test_host_alloc.cpp)
+        target_link_libraries(test_host_alloc PRIVATE playgta6_host_alloc)
+        add_test(NAME playgta6_host_alloc_tests COMMAND test_host_alloc)
+    endif()
     if(WIN32)
         target_link_libraries(playgta6_boot PRIVATE ole32)
     endif()
@@ -439,6 +469,9 @@ else()
     add_executable(test_present_pacing ../tests/test_present_pacing.cpp)
     target_link_libraries(test_present_pacing PRIVATE playgta6_core)
     add_test(NAME playgta6_present_pacing_tests COMMAND test_present_pacing)
+    add_executable(test_profile_windows ../tests/test_profile_windows.cpp)
+    target_include_directories(test_profile_windows PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+    add_test(NAME playgta6_profile_windows_tests COMMAND test_profile_windows)
     add_executable(test_flush_page_index ../tests/test_flush_page_index.cpp)
     target_link_libraries(test_flush_page_index PRIVATE playgta6_core)
     add_test(NAME playgta6_flush_page_index_tests COMMAND test_flush_page_index)
@@ -492,6 +525,9 @@ else()
         add_test(NAME playgta6_minidump_fault_tests COMMAND test_minidump_fault)
         set_tests_properties(playgta6_minidump_fault_tests PROPERTIES
             ENVIRONMENT "PG6_MINIDUMP_STACK_PY=${CMAKE_CURRENT_SOURCE_DIR}/../tools/minidump_stack.py;PG6_MINIDUMP_NO_CDB=1")
+        # Guest memory in the dump: present with the provider, absent without it (--no-dump-guest-memory).
+        add_test(NAME playgta6_minidump_guest_memory_tests COMMAND test_minidump_fault --region)
+        add_test(NAME playgta6_minidump_no_guest_memory_tests COMMAND test_minidump_fault --region-optout)
         add_test(NAME playgta6_minidump_guest_fault_tests COMMAND test_minidump_fault --guest)
         set_tests_properties(playgta6_minidump_guest_fault_tests PROPERTIES
             ENVIRONMENT "PG6_MINIDUMP_STACK_PY=${CMAKE_CURRENT_SOURCE_DIR}/../tools/minidump_stack.py;PG6_MINIDUMP_NO_CDB=1")

@@ -1682,8 +1682,90 @@ void test_clear_texture(NativeExecutor& ex) {
     CHECK(ex.stats().clears_missing == before.clears_missing + 1);
     CHECK(mem[6144] == 0x11 && mem[6159] == 0x11);
     CHECK(ex.stats().device_errors == before.device_errors);
+
+    // A texture nothing wrote since it was created is zero already: its clear is skipped (counted, no
+    // copy) and it still reads back zero. The same texture after a write is cleared, and reads zero again.
+    std::memset(mem.data() + 16, 0, 16);
+    const ExecutorStats s0 = ex.stats();
+    GpuCreateTexture2Payload clean = texture2(121, 4, 4, GpuTextureUsage::CopySrc | GpuTextureUsage::CopyDst, 22);
+    gpu::CommandEncoder enc4;
+    emit(enc4, GpuOpcode::CreateTexture2, bytes_of(clean));
+    emit(enc4, kGpuOpcodeClearTexture, bytes_of(GpuClearTexturePayload{121, 0}));
+    readback(enc4, 121, 0, 4, 4, 7000, 16);
+    CHECK(run(ex, enc4) == 0);
+    ex.wait_idle();
+    ex.poll();
+    bool zero_clean = u32_at(mem, 16) == 1;
+    for (int i = 0; i < 64; ++i) zero_clean &= mem[7000 + i] == 0;
+    CHECK(zero_clean);
+    CHECK(ex.stats().clears_skipped_clean == s0.clears_skipped_clean + 1);
+    CHECK(ex.stats().clear_bytes_skipped == s0.clear_bytes_skipped + 64);
+    CHECK(ex.stats().textures_cleared == s0.textures_cleared);
+    CHECK(ex.stats().clear_copies == s0.clear_copies);
+    gpu::CommandEncoder enc5;
+    write(enc5, 121, 0, 0, 0, 4, 4, 0x66);
+    CHECK(run(ex, enc5) == 0);
+    gpu::CommandEncoder enc6;
+    emit(enc6, kGpuOpcodeClearTexture, bytes_of(GpuClearTexturePayload{121, 0}));
+    emit(enc6, kGpuOpcodeClearTexture, bytes_of(GpuClearTexturePayload{121, 0}));  // clean again: skipped
+    readback(enc6, 121, 0, 4, 4, 7200, 20);
+    CHECK(run(ex, enc6) == 0);
+    ex.wait_idle();
+    ex.poll();
+    zero_clean = u32_at(mem, 20) == 1;
+    for (int i = 0; i < 64; ++i) zero_clean &= mem[7200 + i] == 0;
+    CHECK(zero_clean);
+    CHECK(ex.stats().textures_cleared == s0.textures_cleared + 1);
+    CHECK(ex.stats().clear_reason_count[0] == s0.clear_reason_count[0] + 1);  // dirtied by a write
+    CHECK(ex.stats().clears_skipped_clean == s0.clears_skipped_clean + 2);
+
+    // A texture filled by CopyTexture (recorded at the readback flush) is dirty too.
+    std::memset(mem.data() + 24, 0, 8);
+    gpu::CommandEncoder enc7;
+    emit(enc7, GpuOpcode::CreateTexture2,
+         bytes_of(texture2(122, 4, 4, GpuTextureUsage::CopySrc | GpuTextureUsage::CopyDst, 22)));
+    write(enc7, 121, 0, 0, 0, 4, 4, 0x44);
+    GpuCopyTexturePayload cp;
+    std::memset(&cp, 0, sizeof cp);
+    cp.dst_id = 122;
+    cp.src_id = 121;
+    cp.width = 4;
+    cp.height = 4;
+    cp.depth_or_layers = 1;
+    emit(enc7, kGpuOpcodeCopyTexture, bytes_of(cp));
+    readback(enc7, 122, 0, 4, 4, 7400, 24);
+    CHECK(run(ex, enc7) == 0);
+    ex.wait_idle();
+    ex.poll();
+    CHECK(u32_at(mem, 24) == 1 && mem[7400] == 0x44);
+    gpu::CommandEncoder enc8;
+    emit(enc8, kGpuOpcodeClearTexture, bytes_of(GpuClearTexturePayload{122, 0}));
+    readback(enc8, 122, 0, 4, 4, 7600, 28);
+    CHECK(run(ex, enc8) == 0);
+    ex.wait_idle();
+    ex.poll();
+    zero_clean = u32_at(mem, 28) == 1;
+    for (int i = 0; i < 64; ++i) zero_clean &= mem[7600 + i] == 0;
+    CHECK(zero_clean);
+    CHECK(ex.stats().clear_reason_count[1] == s0.clear_reason_count[1] + 1);  // dirtied by a copy
+
+    // A texture a pass or a dispatch can write is never provably clean: cleared even if never written here.
+    gpu::CommandEncoder enc9;
+    emit(enc9, GpuOpcode::CreateTexture2,
+         bytes_of(texture2(123, 4, 4,
+                           GpuTextureUsage::CopySrc | GpuTextureUsage::CopyDst | GpuTextureUsage::StorageBinding, 22)));
+    emit(enc9, kGpuOpcodeClearTexture, bytes_of(GpuClearTexturePayload{123, 0}));
+    readback(enc9, 123, 0, 4, 4, 7800, 12);
+    CHECK(run(ex, enc9) == 0);
+    ex.wait_idle();
+    ex.poll();
+    CHECK(ex.stats().clear_reason_count[2] == s0.clear_reason_count[2] + 1);
+    CHECK(ex.stats().device_errors == before.device_errors);
     gpu::CommandEncoder done;
     done.destroy_resource(120);
+    done.destroy_resource(121);
+    done.destroy_resource(122);
+    done.destroy_resource(123);
     run(ex, done);
 }
 
@@ -2641,18 +2723,24 @@ void test_timers() {
         again.dispatch_compute(64);
         again.present();
         run(*ex, again);
+        const std::string inflight_before = ex->stats().device_lost_inflight;
         ex->debug_force_device_lost("simulated hang: Device removed reason: DXGI_ERROR_DEVICE_HUNG (0x887A0006)");
         timed_frame();
         ex->wait_idle();
         CHECK(!ex->faulted());
         CHECK(ex->stats().device_removed_reason == "DXGI_ERROR_DEVICE_HUNG");
         const std::string& inflight = ex->stats().device_lost_inflight;
-        if (!inflight.empty() && inflight != "[]") {
+        // The record is kept from an earlier loss when nothing was in flight at this one, and it holds only the
+        // submits the GPU had not finished: `again` is in it only if the GPU was still busy with it. The checks
+        // about `again` run when its submit is part of a record this loss wrote.
+        if (!inflight.empty() && inflight != "[]" && inflight != inflight_before) {
             CHECK(inflight.find("\"est_gpu_ms\": ") != std::string::npos);
-            CHECK(inflight.find("\"top_pass\": {\"hash\": \"0x00c0ffee0badf00d\"") != std::string::npos);
-            // Every compute shader of the submit, with its dispatch counts (the timing key is only the first).
-            CHECK(inflight.find("\"compute_shaders\": [{\"cs\": \"0x00c0ffee0badf00d\", \"dispatches\": 1, \"indirect\": 0, "
-                                "\"direct_groups\": 64, \"max_groups\": 64}]") != std::string::npos);
+            if (inflight.find("\"compute_shaders\": [{") != std::string::npos) {
+                CHECK(inflight.find("\"top_pass\": {\"hash\": \"0x00c0ffee0badf00d\"") != std::string::npos);
+                // Every compute shader of the submit, with its dispatch counts (the timing key is only the first).
+                CHECK(inflight.find("\"compute_shaders\": [{\"cs\": \"0x00c0ffee0badf00d\", \"dispatches\": 1, \"indirect\": 0, "
+                                    "\"direct_groups\": 64, \"max_groups\": 64}]") != std::string::npos);
+            }
         }
         CHECK(ex->stats_json().find("\"recovery_timeline\": {\"prepare_ms\": ") != std::string::npos);
     }
@@ -2732,6 +2820,17 @@ void test_timer_split() {
     emit(setup, GpuOpcode::CreateComputePipeline2, bytes_of(cp));
     create_bind_group(setup, 205, 202, {bg_entry(0, GpuBindResourceType::Buffer, 200)});
     run(*ex, setup);
+    // A frame is timed only if the previous frame's query slot was read back (timer_frames_skipped otherwise), and
+    // the readback resolves through async buffer-map callbacks: after each frame wait (bounded) until the table has
+    // its stats, instead of reading the table once right after the last frame.
+    auto timers_resolved = [&](uint64_t frames) {  // one readback records every pass of its frame
+        for (const auto& e : table.top(16)) {
+            if (e.hash == kHeavy && e.kind == gpu::d3d12_guest::GpuPassKind::Compute && e.stats.passes >= frames) {
+                return true;
+            }
+        }
+        return false;
+    };
     for (int f = 0; f < 3; ++f) {
         gpu::CommandEncoder frame;
         frame.begin_frame();
@@ -2744,8 +2843,12 @@ void test_timer_split() {
         frame.present();
         run(*ex, frame);
         ex->wait_idle();
+        ex->poll();
+        for (int i = 0; i < 1000 && !timers_resolved(static_cast<uint64_t>(f) + 1); ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            ex->poll();
+        }
     }
-    ex->poll();
     CHECK(ex->stats().device_errors == 0);
     if (ex->stats().timer_segments == 0) {
         std::printf("test_native_executor: adapter lacks timestamp-query-inside-passes: split checks skipped\n");
@@ -2759,7 +2862,9 @@ void test_timer_split() {
             }
             if (e.hash == kLight && e.kind == gpu::d3d12_guest::GpuPassKind::Compute) {
                 light_ns = e.stats.total_ns;
-                CHECK(e.stats.passes == 3);
+                // A segment whose end tick does not exceed its begin tick (a trivial pass on a coarse GPU clock) is
+                // counted as a skipped pass, not recorded: the light pass's sample count is 1..3, not exactly 3.
+                CHECK(e.stats.passes >= 1 && e.stats.passes <= 3);
             }
         }
         CHECK(heavy_ns > 0);
@@ -3028,6 +3133,10 @@ void test_async_pipelines_and_blob_cache() {
     opts.blob_cache_root = root.string();
     opts.blob_cache_title = "native-exec-test";
     opts.async_pipelines = true;
+    // This test checks pixels and results, not the frame budget: wait for a compiling pipeline instead of
+    // dropping its draw/dispatch at the default 500 ms (a cold WARP compile on a loaded CI runner can take longer).
+    opts.pipeline_wait_frame_ns = 60000ull * 1000000ull;
+    opts.pipeline_wait_fullscreen_ns = 60000ull * 1000000ull;
     uint64_t first_stores = 0;
     for (int run_index = 0; run_index < 2; ++run_index) {
         NativeExecutor::CreateStatus status;
@@ -3061,6 +3170,17 @@ void test_async_pipelines_and_blob_cache() {
         } else if (first_stores > 0) {
             // The backend wrote blobs the first time: the second device must be served from disk.
             CHECK(st.blob_hits > 0);
+            // A recovery makes its new device with the same blob cache: the replayed pipelines are served from it.
+            const uint64_t hits_before = st.blob_hits;
+            ex->debug_force_device_lost("blob cache recovery");
+            gpu::CommandEncoder after_loss;
+            after_loss.begin_frame();
+            after_loss.present();
+            run(*ex, after_loss);
+            ex->wait_idle();
+            CHECK(ex->stats().recoveries == 1 && !ex->faulted());
+            CHECK(ex->stats().blob_cache_on_device);
+            CHECK(ex->stats().recovery_blob_hits > 0 && ex->stats().blob_hits > hits_before);
         }
     }
     fs::remove_all(root, ec);
@@ -4639,6 +4759,78 @@ void test_device_loss_lazy_bind_groups() {
     CHECK(tl.find("\"bind_groups_deferred\": 2") != std::string::npos);
 }
 
+// A recovery queues its pipelines by recent use and counts them as recompiles, not as creations the title
+// asked for: the pipeline counters stay what the stream created, the replay lands in recovery_*.
+void test_device_loss_pipeline_replay() {
+    ExecutorOptions opts;
+    opts.width = kW;
+    opts.height = kH;
+    NativeExecutor::CreateStatus status;
+    std::string error;
+    auto ex = NativeExecutor::create(opts, &status, &error);
+    CHECK(ex != nullptr);
+    if (!ex) return;
+    gpu::CommandEncoder setup;
+    setup.create_buffer(70, GpuBufferUsage::Storage | GpuBufferUsage::CopySrc, 16);
+    setup.create_shader_module(72, GpuShaderStage::Compute, kCompute);
+    create_layouts(setup, 73, 74, {layout_entry(0, GpuShaderStageBits::Compute, GpuBindingLayoutType::Buffer, 1)});
+    for (uint32_t id : {75u, 85u}) {  // 85 is never dispatched
+        GpuCreateComputePipeline2Payload cp;
+        std::memset(&cp, 0, sizeof cp);
+        cp.id = id;
+        cp.cs_module_id = 72;
+        cp.pipeline_layout_id = 74;
+        emit(setup, GpuOpcode::CreateComputePipeline2, bytes_of(cp));
+    }
+    create_bind_group(setup, 76, 73, {bg_entry(0, GpuBindResourceType::Buffer, 70)});
+    run(*ex, setup);
+    gpu::CommandEncoder first;
+    first.begin_frame();
+    first.set_compute_pipeline(75);
+    set_bind_group2(first, 0, 76);
+    first.dispatch_compute(1, 1, 1);
+    first.present();
+    run(*ex, first);
+    ex->wait_idle();
+    const ExecutorStats before = ex->stats();
+    CHECK(before.compute_pipelines == 2 && before.recoveries == 0);
+    ex->debug_force_device_lost("simulated driver reset");
+    gpu::CommandEncoder again;
+    again.begin_frame();
+    again.set_compute_pipeline(75);
+    set_bind_group2(again, 0, 76);
+    again.dispatch_compute(1, 1, 1);
+    again.present();
+    run(*ex, again);
+    ex->wait_idle();
+    const ExecutorStats st = ex->stats();
+    CHECK(st.recoveries == 1 && !ex->faulted());
+    CHECK(st.compute_pipelines == 2);  // not 4: the replay is not a creation the title asked for
+    CHECK(st.recovery_compute_pipelines == 2 && st.recovery_render_pipelines == 0);
+    CHECK(st.recovery_pipelines_hot == 1 && st.recovery_pipelines_warm == 0 && st.recovery_pipelines_unused == 1);
+    CHECK(st.recovery_hot_unfinished == 0);
+    CHECK(st.blob_cache_on_device == false);  // no blob_cache_root in this test
+    CHECK(st.recovery_timeline.find("\"pipelines\": {\"hot\": 1, \"warm\": 0, \"unused\": 1, ") != std::string::npos);
+    const std::string js = ex->stats_json();
+    CHECK(js.find("\"recovery_compute_pipelines\": 2") != std::string::npos);
+    CHECK(js.find("\"recovery_pipelines_hot\": 1") != std::string::npos);
+    std::vector<uint8_t> out;
+    std::string err;
+    CHECK(ex->read_buffer(70, 0, 16, &out, &err));
+    const uint32_t want[4] = {1, 3, 5, 7};
+    CHECK(out.size() == 16 && std::memcmp(out.data(), want, 16) == 0);
+    // A second loss: the pipelines keep their history through the first recovery, so 75 is still hot.
+    ex->debug_force_device_lost("second reset");
+    gpu::CommandEncoder third;
+    third.begin_frame();
+    third.present();
+    run(*ex, third);
+    ex->wait_idle();
+    CHECK(ex->stats().recoveries == 2 && !ex->faulted());
+    CHECK(ex->stats().compute_pipelines == 2 && ex->stats().recovery_compute_pipelines == 4);
+    CHECK(ex->stats().recovery_pipelines_hot == 2 && ex->stats().recovery_pipelines_unused == 2);
+}
+
 // PG6_TEST_REAL_TDR=1 only (it resets the GPU for every process on the machine): a dispatch that never ends,
 // the driver's TDR (DXGI_ERROR_DEVICE_HUNG) and the recovery, timed; it has to finish well within the
 // title's ~30 s watchdog. Prints the recovery timeline.
@@ -5839,6 +6031,8 @@ void test_pipeline_pass_formats(NativeExecutor& ex) {
 
 // --dump-targets-at: at present 1 every render target of the frame is written as a PNG with an index line; a
 // cleared-black target is reported BLACK, a green one ok and green in its PNG, a depth target through its twin.
+// Each run of passes is also copied when it ends: tex 100, green in pass 0 and cleared black again in pass 3,
+// is BLACK at the end of the frame but green in pass 0's run-end copy.
 void test_dump_targets() {
     const std::filesystem::path dir = std::filesystem::temp_directory_path() / "pg6_dump_targets_gpu_test";
     std::error_code ec;
@@ -5873,25 +6067,30 @@ void test_dump_targets() {
         dp.depth_stencil.depth_store_op = static_cast<uint8_t>(GpuStoreOp::Store);
         dp.depth_stencil.depth_clear_value = 0.5f;
         end_pass(e, dp);
-        end_pass(e, swapchain_pass(GpuLoadOp::Clear, 1, 0, 0, 1));  // pass 3: the swapchain
+        end_pass(e, texture_pass(100, 0, 0, 0, 0));                 // pass 3: tex 100 again, black
+        end_pass(e, swapchain_pass(GpuLoadOp::Clear, 1, 0, 0, 1));  // pass 4: the swapchain
         e.present();
         run(*ex, e);
     }
     ex->wait_idle();
-    CHECK(ex->stats().targets_dumped == 3 && ex->stats().targets_dump_failed == 0);
+    CHECK(ex->stats().targets_dumped == 7 && ex->stats().targets_dump_failed == 0);  // 3 at frame end + 4 run ends
     CHECK(frame_is(*ex, {0, 0, 255, 255}));  // the guest's frame is untouched
     std::ifstream idx(dir / "present-1" / "index.txt", std::ios::binary);
     const std::string text((std::istreambuf_iterator<char>(idx)), std::istreambuf_iterator<char>());
-    CHECK(text.find("present 1: 4 render passes") == 0);
-    CHECK(text.find("pass 3 (swapchain)") != std::string::npos);
+    CHECK(text.find("present 1: 5 render passes") == 0);
+    CHECK(text.find("pass 4 (swapchain)") != std::string::npos);
     const size_t p0 = text.find("colour 0 tex 100 rgba8unorm 64x32");
-    CHECK(p0 != std::string::npos && text.find("FLAT", p0) < text.find('\n', p0));
+    CHECK(p0 != std::string::npos && text.find("BLACK", p0) < text.find('\n', p0));
+    const size_t r0 = text.find("at run end: colour 0 tex 100 rgba8unorm 64x32");
+    CHECK(r0 != std::string::npos && r0 < text.find("pass 1:") && text.find("FLAT", r0) < text.find('\n', r0));
+    const size_t r3 = text.find("at run end: colour 0 tex 100 ", text.find("pass 3:"));
+    CHECK(r3 != std::string::npos && text.find("BLACK", r3) < text.find('\n', r3));
     const size_t p1 = text.find("colour 0 tex 101 ");
     CHECK(p1 != std::string::npos && text.find("BLACK", p1) < text.find('\n', p1));
     const size_t p2 = text.find("depth tex 103 depth");
     CHECK(p2 != std::string::npos && text.find("rgb max 0.5", p2) < text.find('\n', p2));
     CHECK(text.find("pass-002-tex-103-depth.png") != std::string::npos);
-    std::ifstream in(dir / "present-1" / "pass-000-tex-100.png", std::ios::binary);
+    std::ifstream in(dir / "present-1" / "end-pass-000-tex-100.png", std::ios::binary);
     std::vector<uint8_t> png((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
     uint32_t w = 0, h = 0;
     std::vector<uint8_t> rgb;
@@ -6643,6 +6842,22 @@ diagnostic(off, derivative_uniformity);
     }
 }
 
+// An executor the harness drops right before the process exits (skip_host_teardown) is destroyed
+// without freeing its host caches; the device is still destroyed, so another executor keeps working.
+void test_skip_host_teardown(const ExecutorOptions& opts) {
+    NativeExecutor::CreateStatus status;
+    std::string error;
+    auto exiting = NativeExecutor::create(opts, &status, &error);
+    CHECK(exiting != nullptr);
+    if (!exiting) return;
+    test_clear_present(*exiting);
+    exiting->skip_host_teardown();
+    exiting.reset();
+    auto next = NativeExecutor::create(opts, &status, &error);
+    CHECK(next != nullptr);
+    if (next) test_clear_present(*next);
+}
+
 int main() {
     if (const char* v = std::getenv("PG6_TEST_REAL_TDR"); v && *v == '1') return test_real_tdr();
     ExecutorOptions opts;
@@ -6711,6 +6926,7 @@ int main() {
     test_dispatch_clamp_and_removed_reason();
     test_device_loss();
     test_device_loss_lazy_bind_groups();
+    test_device_loss_pipeline_replay();
     test_device_loss_journal();
     test_async_pipelines_and_blob_cache();
     test_shader_workers("0");
@@ -6738,6 +6954,7 @@ int main() {
     test_usage_snapshots(*ex);
     test_usage_scope_skips(*ex);
     test_rt_bvh_prelude_compute();
+    test_skip_host_teardown(opts);
     if (g_failures) {
         std::fprintf(stderr, "%d failure(s)\n", g_failures);
         return 1;
