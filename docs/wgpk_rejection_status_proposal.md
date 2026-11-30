@@ -86,6 +86,11 @@ with resolved hash, stage and pack-generation identity. Only an ordinary proven
 produce an explicit pipeline error before any builtin or compile-error fallback.
 `Pending` waits or reports pending; `LoadFailed` reports loading failure. Neither
 may be converted to an ordinary miss. Stage mismatch is an explicit error.
+Classification precedes dynamic WGSL registrations, cached successful modules,
+inline overrides and router recovery. None may erase a rejection for a hash-only
+request in the current generation. An explicit inline-source shader has its own
+source identity; it must not register that source as a repair for the rejected
+pack hash. Only activating a replacement generation can change that pack status.
 
 Activate a pack set transactionally only after its complete index, rejection
 records and collision checks have passed. Before that boundary, requests use the
@@ -94,6 +99,12 @@ generation. Ranged WGSL fetches may remain lazy after classification. An initial
 failed activation leaves the pack unavailable with an explicit load error; it
 does not activate an empty pack. A failed replacement leaves the old generation
 active and reports failure rather than pretending replacement succeeded.
+All ranges belong to one immutable artifact snapshot: use immutable content URLs
+or a strong validator with conditional range requests and verified responses.
+Changed or missing validators, unexpected full responses and mismatched ranges
+must not combine a prior index with new bytes. If a server cannot prove snapshot
+consistency, fetch one validated whole artifact instead. A consistency failure
+reports loading failure and requires a new activation, never a missing shader.
 
 Cache keys include generation, resolved hash and validated stage. Replacement
 invalidates dependent module/pipeline/error caches atomically. Late async replies
@@ -142,7 +153,8 @@ packets and HASH_ONLY identity remain unchanged under this proposal.
    and async, and failure after previously binding a valid pipeline.
 3. Repeat with delayed index/payload ranges, failed activation, pack-set collisions,
    replacement during outstanding requests, source-byte release and device
-   recovery. Verify no stale success/fallback resurrects a rejected current hash,
+   recovery, dynamic-source overrides and HTTP artifact replacement between
+   ranges. Verify no stale success/fallback resurrects a rejected current hash,
    while unrelated valid work survives. Record actual errors and unexecuted work.
 4. Run equivalent real native executor pack-to-pipeline/readback controls (Dawn on
    Windows and available local backend), including shared-VS collateral rejection
