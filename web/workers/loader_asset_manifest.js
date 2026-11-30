@@ -730,6 +730,12 @@
         ? msg.enableShadowBufferReplay
         : false;
     const gpuExtra = {};
+    if (msg && typeof msg.memoryProfile === 'string') {
+      const profile = msg.memoryProfile.trim().toLowerCase();
+      if (['default', 'balanced', 'high', 'low', 'low-ram', '16gb'].includes(profile)) {
+        gpuExtra.memoryProfile = profile;
+      }
+    }
     if (
       msg &&
       typeof msg === 'object' &&
