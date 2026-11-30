@@ -2277,6 +2277,11 @@ class TestServeLocalRangeFastpath(unittest.TestCase):
         self.assertNotEqual(before, after)
         self.assertEqual(json.loads(after)["stages"]["0x1"]["vs_outputs"][0]["location"], 1)
         self.assertEqual(self.httpd.interstage_sidecar_cache.stats()["entries"], 2)
+        status, cached_headers, cached_body = self._request(
+            "GET", url, {"If-None-Match": new_headers["ETag"]})
+        self.assertEqual((status, cached_headers["ETag"], cached_body),
+                         (304, new_headers["ETag"], b""))
+        self.assertEqual(self.httpd.interstage_sidecar_cache.stats()["hits"], 1)
 
     def test_interstage_content_hit_checks_bytes_without_reparsing(self) -> None:
         reflect = self.data_root / "content-hit.reflect.json"
