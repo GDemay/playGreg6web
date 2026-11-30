@@ -2151,10 +2151,40 @@ void test_wait_profile() {
         pg6_win32_sleep(2);
     }
     const Handle ev = CreateEventW(nullptr, false, false, nullptr);
-    std::thread waiter([&]() { CHECK(WaitForSingleObject(ev, kLongWait) == WAIT_OBJECT_0); });
-    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    std::atomic<uint32_t> waiter_tid{0};
+    uint32_t waiter_result = WAIT_FAILED;
+    std::thread waiter([&]() {
+        waiter_tid.store(GetCurrentThreadId(), std::memory_order_release);
+        waiter_result = WaitForSingleObject(ev, kLongWait);
+    });
+    char handle_key[64];
+    std::snprintf(handle_key, sizeof(handle_key), "\"handle\": \"0x%llx\"",
+                  static_cast<unsigned long long>(ev));
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    bool registered = false;
+    while (std::chrono::steady_clock::now() < deadline) {
+        const uint32_t tid = waiter_tid.load(std::memory_order_acquire);
+        if (tid != 0) {
+            const std::string report = blocked_waits_json(0);
+            const std::string key = "\"thread_id\": " + std::to_string(tid) + ",";
+            const size_t entry = report.find(key);
+            const size_t end = entry == std::string::npos ? std::string::npos : report.find("]}", entry);
+            const size_t object = entry == std::string::npos ? std::string::npos : report.find(handle_key, entry);
+            const size_t object_end = object == std::string::npos ? std::string::npos : report.find('}', object);
+            const size_t queued = object == std::string::npos ? std::string::npos : report.find("\"queued\": true", object);
+            if (end != std::string::npos && object_end < end && queued < object_end) {
+                registered = true;
+                break;
+            }
+        }
+        std::this_thread::yield();
+    }
+    // The census snapshots this waiter's queue entry under the event lock;
+    // SetEvent subsequently takes the same lock before handing it off.
+    CHECK(registered);
     CHECK(SetEvent(ev));
     waiter.join();
+    CHECK(waiter_result == WAIT_OBJECT_0);
     CHECK(WaitForSingleObject(ev, 1) == WAIT_TIMEOUT);
     const std::string report = wait_profile_take_report();
     CHECK(report.find("[wait-profile] window") == 0);
